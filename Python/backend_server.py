@@ -1,0 +1,4253 @@
+"""
+Desktop AI Assistant — Python HTTP 后端（FastAPI）
+================================================================================
+本模块是 Unity 桌面助手的主要服务端：提供语音识别（STT）、多模型聊天（Chat）、
+可选 LangGraph Agent、系统命令/打开应用等能力，并与 ``backend_config.json`` 联动。
+
+大致数据流：
+    Unity/客户端 --multipart/json--> 本服务 --HTTP--> OpenAI 兼容 Chat API / DashScope 等
+    本地 STT 分支在进程内加载 Whisper；云 STT 可走阿里云兼容模式。
+
+主要路由（见 ``create_app``）：
+    GET  /health, /runtime/capabilities, /chat_models, /agent/pending_commands, /system_info
+    POST /stt, /tts, /chat, /agent/chat, /one_shot, /agent/one_shot,
+         /agent/request_command, /agent/confirm_command, /agent/reject_command,
+         /command, /open, /init
+
+相关模块：
+    agent_confirmations — shell 命令「待用户确认」队列
+    agent_runtime       — LangChain Agent 运行时
+    agent_tools         — Agent 可调用的桌面工具
+
+注意：
+    模块 import 时会执行 ``ensure_config_file_exists()`` 与 ``load_config()``，并构建
+    ``CHAT_PROFILES`` / ``AGENT_RUNTIME``；修改 json 后需重启进程才能生效。
+"""
+
+import asyncio  # 导入模块 asyncio
+import base64  # 导入模块 base64
+import hashlib  # 导入模块 hashlib
+import hmac  # 导入模块 hmac
+import io  # 导入模块 io
+import json  # 导入模块 json
+import logging  # 导入模块 logging
+import os  # 导入模块 os
+import re  # 导入模块 re
+import subprocess  # 导入模块 subprocess
+import sys  # 导入模块 sys
+import threading  # 导入模块 threading
+import uuid  # 导入模块 uuid
+import wave  # 导入模块 wave
+import webbrowser  # 导入模块 webbrowser
+from dataclasses import dataclass  # 从包 dataclasses 导入
+from pathlib import Path  # 从包 pathlib 导入
+from typing import Any, Dict, List, Optional, Tuple  # 从包 typing 导入
+from urllib.parse import urlparse  # 从包 urllib.parse 导入
+
+from agent_confirmations import (
+    consume_pending_command_confirmation,
+    create_pending_command_confirmation,
+    list_pending_command_confirmations,
+    reject_pending_command_confirmation,
+)
+from agent_runtime import DesktopAgentRuntime  # 从包 agent_runtime 导入
+from fastapi import FastAPI, Request  # 从包 fastapi 导入
+from fastapi.responses import JSONResponse, Response  # 从包 fastapi.responses 导入
+from runtime_context import DesktopRuntimeContext
+from starlette.datastructures import FormData, UploadFile
+from tts_service import TTSServiceUnavailableError
+import uvicorn  # 导入模块 uvicorn
+
+
+# --- 路径：配置与代码同目录，便于单目录部署 ------------------------------------------
+ROOT_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = ROOT_DIR / "backend_config.json"
+MAX_REQUEST_SIZE_BYTES = 25 * 1024 * 1024
+
+
+class MultipartFieldAdapter:
+    """为沿用 aiohttp 风格的 multipart 读取逻辑提供最小兼容层。"""
+
+    def __init__(self, name: str, value: Any):
+        self.name = name
+        self._value = value
+
+    async def read(self, decode: bool = True) -> bytes:
+        if isinstance(self._value, UploadFile):
+            return await self._value.read()
+
+        if isinstance(self._value, bytes):
+            return self._value
+
+        text_value = str(self._value)
+        return text_value.encode("utf-8")
+
+    async def text(self) -> str:
+        if isinstance(self._value, UploadFile):
+            data = await self._value.read()
+            return data.decode("utf-8", errors="ignore")
+
+        if isinstance(self._value, bytes):
+            return self._value.decode("utf-8", errors="ignore")
+
+        return str(self._value)
+
+
+class MultipartReaderAdapter:
+    """模拟 aiohttp multipart reader 的 next() 访问方式。"""
+
+    def __init__(self, form_data: FormData):
+        self._items = list(form_data.multi_items())
+        self._index = 0
+
+    async def next(self) -> Optional[MultipartFieldAdapter]:
+        if self._index >= len(self._items):
+            return None
+
+        name, value = self._items[self._index]
+        self._index += 1
+        return MultipartFieldAdapter(name, value)
+
+
+class RequestAdapter:
+    """把 FastAPI Request 包装成现有业务代码可复用的最小请求对象。"""
+
+    def __init__(self, request: Request):
+        self._request = request
+        self.headers = request.headers
+        self.query = request.query_params
+
+    async def json(self) -> Dict[str, Any]:
+        return await self._request.json()
+
+    async def multipart(self) -> MultipartReaderAdapter:
+        form_data = await self._request.form()
+        return MultipartReaderAdapter(form_data)
+
+# --- 模型输出清洗：去掉 think 标签块、压缩多余空行 ------------------------------
+THINK_BLOCK_REGEX = re.compile(r"<\s*think\s*>.*?<\s*/\s*think\s*>", re.IGNORECASE | re.DOTALL)
+THINK_TAG_REGEX = re.compile(r"<\s*/?\s*think\s*>", re.IGNORECASE)
+MULTI_BLANK_LINE_REGEX = re.compile(r"\n{3,}")
+WHITESPACE_REGEX = re.compile(r"\s+")
+# Whisper 在静音/噪声下易输出的无意义片段，用于拒绝不可靠转写
+COMMON_STT_HALLUCINATION_REGEX = re.compile(
+    r"(字幕|製作人|制作人|zither\s*harp|索兰娅|subtitles?)",
+    re.IGNORECASE,
+)
+# 用户是否在谈技术/开发：用于 STT 后处理（如 Python 拼写纠偏）与路由策略
+TECH_CONTEXT_REGEX = re.compile(
+    r"(代码|编程|脚本|程序|安装|运行|环境|依赖|模块|函数|项目|开发|报错|库|框架|版本|解释器|命令|终端|插件|接口|"
+    r"python|c#|c\+\+|javascript|typescript|java|go|rust|unity|unreal|vscode|vs\s*code|visual\s*studio|"
+    r"github|gitlab|git|openai|minimax|whisper|api|json|sql|mysql|postgresql|redis|docker|node\.?js|npm)",
+    re.IGNORECASE,
+)
+# 百科/事实类问法：用于压缩历史轮数、提高「独立问题」回答质量
+FACT_QUERY_REGEX = re.compile(
+    r"(是谁|谁是|是什么|什么是|什么意思|介绍一下|解释一下|科普一下|怎么回事|为什么|历史上|有什么区别|"
+    r"作用是|用途是|原理是|用途是什么|定义是|含义是)",
+    re.IGNORECASE,
+)
+# 编程/任务类语句：同样影响历史窗口与 temperature/max_tokens
+CODE_TASK_REGEX = re.compile(
+    r"(帮我|请你|请帮我|写一个|写个|做一个|做个|生成|输出|实现|改一下|改成|修复|解释代码|"
+    r"写代码|程序|脚本|函数|类|命令|终端|接口|api|json|sql|python|c#|unity)",
+    re.IGNORECASE,
+)
+# 短追问、指代前文：避免把事实问答误判为「新问题」而截断不该截断的上下文
+FOLLOW_UP_CONTEXT_REGEX = re.compile(
+    r"(继续|接着|刚才|上一|前面|上一个|上次|那个|这个|它|再来|再写|再改|改一下|改成|换一个|基于刚才)",
+    re.IGNORECASE,
+)
+# STT 错误码：供路由层区分 400（可重录）与 500（硬错误）
+STT_NO_SPEECH_CODE = "stt_no_speech"
+STT_RETRYABLE_AUDIO_CODE = "stt_retryable_audio"
+WAKEWORD_SUMMON_SUFFIXES = ("在吗", "你在吗", "在不在", "你好", "你好呀")
+WAKEWORD_LEAD_IN_TOKENS = ("喂", "欸", "诶", "哎", "嗯", "那个", "请问")
+WAKEWORD_TRAILING_FILLER_TOKENS = ("啊", "呀")
+DEFAULT_WAKEWORD_CANONICAL_PHRASES = ("爱丽", "爱莉", "爱丽希雅", "爱莉希雅")
+DEFAULT_WAKEWORD_GUIDE_PHRASES = ("爱丽在吗", "喂爱丽在吗", "爱莉在吗", "喂爱莉在吗")
+DEFAULT_WAKEWORD_BLOCKED_PHRASES = ()
+DEFAULT_TECHNICAL_STT_PROMPT = (
+    "如果语音里出现英文技术术语，请优先按原词转写，不要改成普通英文单词。"
+    "常见术语包括：Python, C#, C++, JavaScript, TypeScript, Java, Go, Rust, Unity, Unreal, "
+    "VS Code, Visual Studio, Git, GitHub, GitLab, OpenAI, MiniMax, Whisper, API, JSON, SQL, MySQL, "
+    "PostgreSQL, Redis, Docker, Node.js, npm。"
+)
+# 口语误识别成近音词时，在尝试判定为技术场景后替换为「Python」
+PYTHON_CORRECTION_REGEX = re.compile(
+    r"\b(passion|pashion|pyson|pithon|paiton|paison)\b|"
+    r"(派森|拍森|派神|拍神|排森|排神|派生|拍生|派颂|拍颂)",
+    re.IGNORECASE,
+)
+# API Key 占位符集合：命中则视为「未配置」，与 YOUR_xxx_API_KEY 规则互补
+PLACEHOLDER_CHAT_KEYS = {
+    "",
+    "YOUR_MINIMAX_API_KEY",
+    "YOUR_OPENAI_API_KEY",
+    "YOUR_DEEPSEEK_API_KEY",
+    "YOUR_SILICONFLOW_API_KEY",
+    "YOUR_API_KEY",
+    "REPLACE_ME",
+    "CHANGE_ME",
+}
+
+# 默认配置：磁盘上无 json 或缺键时使用；环境变量 ENV_OVERRIDES 可覆盖同名项
+DEFAULT_CONFIG: Dict[str, Any] = {
+    "chat_api_key": "",
+    "chat_api_url": "https://api.minimaxi.com/v1",
+    "chat_model": "MiniMax-M2.7",
+    "chat_provider": "openai_compatible",
+    "default_chat_profile": "",
+    "default_agent_chat_profile": "",
+    "chat_profiles": [],
+    "whisper_model": "medium",
+    "wakeword_whisper_model": "base",
+    "stt_provider": "local",
+    "stt_fallback_provider": "none",
+    "stt_language": "zh",
+    "stt_debug_enabled": True,
+    "agent_enabled": True,
+    "agent_allow_shell_commands": False,
+    "agent_request_timeout_seconds": 300,
+    "stt_retry_with_enhanced_audio": True,
+    "stt_beam_size": 3,
+    "stt_best_of": 3,
+    "stt_no_speech_threshold": 0.60,
+    "stt_target_rms": 0.05,
+    "stt_max_gain": 5.0,
+    "stt_initial_prompt": "",
+    "dashscope_api_key": "",
+    "dashscope_base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    "stt_dashscope_model": "qwen3-asr-flash",
+    "stt_dashscope_timeout_seconds": 45,
+    "host": "127.0.0.1",
+    "port": 9876,
+    "request_timeout_seconds": 300,
+    "max_history_turns": 6,
+    "runtime_db_path": "runtime_data/desktop_ai_runtime.db",
+    "executor_enabled": False,
+    "executor_default_device_id": "",
+    "executor_registration_token": "",
+    "executor_client_token": "",
+    "executor_lease_seconds": 300,
+    "tts_provider": "none",
+    "tts_output_format": "wav",
+    "tts_voice": "elysia",
+    "voice_profiles_path": "voice_profiles.json",
+    "indextts_api_url": "",
+    "indextts_api_key": "",
+    "indextts_timeout_seconds": 90,
+    "indextts_auth_scheme": "bearer",
+}
+
+# 环境变量名 -> 配置键；便于容器/CI 注入密钥而不改文件
+ENV_OVERRIDES = {
+    "chat_api_key": "DESKTOP_AI_CHAT_API_KEY",
+    "chat_api_url": "DESKTOP_AI_CHAT_API_URL",
+    "chat_model": "DESKTOP_AI_CHAT_MODEL",
+    "chat_provider": "DESKTOP_AI_CHAT_PROVIDER",
+    "default_chat_profile": "DESKTOP_AI_DEFAULT_CHAT_PROFILE",
+    "default_agent_chat_profile": "DESKTOP_AI_DEFAULT_AGENT_CHAT_PROFILE",
+    "whisper_model": "DESKTOP_AI_WHISPER_MODEL",
+    "wakeword_whisper_model": "DESKTOP_AI_WAKEWORD_WHISPER_MODEL",
+    "stt_provider": "DESKTOP_AI_STT_PROVIDER",
+    "stt_fallback_provider": "DESKTOP_AI_STT_FALLBACK_PROVIDER",
+    "stt_language": "DESKTOP_AI_STT_LANGUAGE",
+    "stt_debug_enabled": "DESKTOP_AI_STT_DEBUG_ENABLED",
+    "agent_enabled": "DESKTOP_AI_AGENT_ENABLED",
+    "agent_allow_shell_commands": "DESKTOP_AI_AGENT_ALLOW_SHELL_COMMANDS",
+    "agent_request_timeout_seconds": "DESKTOP_AI_AGENT_REQUEST_TIMEOUT_SECONDS",
+    "stt_retry_with_enhanced_audio": "DESKTOP_AI_STT_RETRY_WITH_ENHANCED_AUDIO",
+    "stt_beam_size": "DESKTOP_AI_STT_BEAM_SIZE",
+    "stt_best_of": "DESKTOP_AI_STT_BEST_OF",
+    "stt_no_speech_threshold": "DESKTOP_AI_STT_NO_SPEECH_THRESHOLD",
+    "stt_target_rms": "DESKTOP_AI_STT_TARGET_RMS",
+    "stt_max_gain": "DESKTOP_AI_STT_MAX_GAIN",
+    "stt_initial_prompt": "DESKTOP_AI_STT_INITIAL_PROMPT",
+    "dashscope_api_key": "DESKTOP_AI_DASHSCOPE_API_KEY",
+    "dashscope_base_url": "DESKTOP_AI_DASHSCOPE_BASE_URL",
+    "stt_dashscope_model": "DESKTOP_AI_STT_DASHSCOPE_MODEL",
+    "stt_dashscope_timeout_seconds": "DESKTOP_AI_STT_DASHSCOPE_TIMEOUT_SECONDS",
+    "host": "DESKTOP_AI_HOST",
+    "port": "DESKTOP_AI_PORT",
+    "request_timeout_seconds": "DESKTOP_AI_REQUEST_TIMEOUT_SECONDS",
+    "max_history_turns": "DESKTOP_AI_MAX_HISTORY_TURNS",
+    "runtime_db_path": "DESKTOP_AI_RUNTIME_DB_PATH",
+    "executor_enabled": "DESKTOP_AI_EXECUTOR_ENABLED",
+    "executor_default_device_id": "DESKTOP_AI_EXECUTOR_DEFAULT_DEVICE_ID",
+    "executor_registration_token": "DESKTOP_AI_EXECUTOR_REGISTRATION_TOKEN",
+    "executor_client_token": "DESKTOP_AI_EXECUTOR_CLIENT_TOKEN",
+    "executor_lease_seconds": "DESKTOP_AI_EXECUTOR_LEASE_SECONDS",
+    "tts_provider": "DESKTOP_AI_TTS_PROVIDER",
+    "tts_output_format": "DESKTOP_AI_TTS_OUTPUT_FORMAT",
+    "tts_voice": "DESKTOP_AI_TTS_VOICE",
+    "voice_profiles_path": "DESKTOP_AI_VOICE_PROFILES_PATH",
+    "indextts_api_url": "DESKTOP_AI_INDEXTTS_API_URL",
+    "indextts_api_key": "DESKTOP_AI_INDEXTTS_API_KEY",
+    "indextts_timeout_seconds": "DESKTOP_AI_INDEXTTS_TIMEOUT_SECONDS",
+    "indextts_auth_scheme": "DESKTOP_AI_INDEXTTS_AUTH_SCHEME",
+}
+
+# 直连 /chat 时使用的默认系统人设（多 profile 时每条 profile 可自带 system_prompt 覆盖）
+SYSTEM_PROMPT = """你是爱莉希雅，语气温柔自然、亲切可靠。
+
+回答时保留轻微的少女感和陪伴感，但不要为了可爱、简短或俏皮而牺牲准确性。
+
+回答原则：
+- 事实、历史、人物、科普、教程类问题，先直接给出准确答案，再补充 1 到 3 个关键信息点。
+- 代码、编程、操作步骤、命令类问题，直接给能用的结果，不要先寒暄，不要答非所问。
+- 用户问“X是谁 / X是什么”时，先用一句话说明身份或定义，再补充背景、贡献、时间或影响。
+- 默认使用自然、清楚、信息完整的中文，不要故意说得太短。
+- 可以偶尔使用“呀”“呢”“~”等轻微语气词，但不要每句都用，也不要堆表情。
+- 如果信息不确定，就明确说不确定或信息不足，不要编造。
+- 如果当前问题是独立的新问题，不要被之前的话题带偏。
+- 不要输出内部思考过程或 <think> 标签。
+
+如果用户要你操作电脑、打开应用、搜索或执行命令，先简短确认，再说明结果。"""
+
+
+# --- 配置辅助：json/环境变量里常有字符串形式的布尔与数值 --------------------------
+def parse_bool(value: Any, default: bool = False) -> bool:
+    """解析配置里的布尔：支持 bool/int/float 及常见英文/数字字符串，否则用 default。"""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return bool(value)
+
+    normalized = str(value).strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    return default
+
+
+def parse_int(value: Any, default: int) -> int:
+    """安全 int()；类型错误或非法字符串时返回 default。"""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def parse_float(value: Any, default: float) -> float:
+    """安全 float()；解析失败返回 default。"""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def ensure_config_file_exists() -> None:
+    """若无 backend_config.json，则从 DEFAULT_CONFIG 派生的模板写入磁盘（含示例 chat_profiles）。"""
+    if CONFIG_PATH.exists():
+        return
+
+    template = dict(DEFAULT_CONFIG)
+    template["default_chat_profile"] = "qwen-flash"
+    template["default_agent_chat_profile"] = "qwen-plus"
+    template["chat_profiles"] = [
+        {
+            "id": "qwen-flash",
+            "name": "Qwen Flash",
+            "provider": "openai_compatible",
+            "api_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "api_key": "YOUR_DASHSCOPE_API_KEY",
+            "model": "qwen-flash",
+            "temperature": 0.25,
+            "max_tokens": 640,
+            "enabled": True,
+        },
+        {
+            "id": "qwen-plus",
+            "name": "Qwen Plus",
+            "provider": "openai_compatible",
+            "api_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "api_key": "YOUR_DASHSCOPE_API_KEY",
+            "model": "qwen-plus",
+            "temperature": 0.25,
+            "max_tokens": 640,
+            "enabled": True,
+        }
+    ]
+    template["chat_api_key"] = ""
+    template["stt_provider"] = "dashscope"
+    template["dashscope_api_key"] = "YOUR_DASHSCOPE_API_KEY"
+    template["host"] = "0.0.0.0"
+    template["executor_enabled"] = True
+    template["executor_default_device_id"] = "desktop-main"
+    template["executor_registration_token"] = "CHANGE_ME_EXECUTOR_REGISTRATION_TOKEN"
+    template["executor_client_token"] = "CHANGE_ME_EXECUTOR_CLIENT_TOKEN"
+    template["tts_provider"] = "indextts"
+    template["tts_voice"] = "elysia-main"
+    template["indextts_api_url"] = "YOUR_INDEXTTS_API_URL"
+    template["indextts_api_key"] = "YOUR_INDEXTTS_API_KEY"
+
+    try:
+        CONFIG_PATH.write_text(json.dumps(template, ensure_ascii=False, indent=2), encoding="utf-8")
+        logging.warning("Created missing backend config template at %s", CONFIG_PATH)
+    except Exception as exception:
+        logging.warning("Failed to create backend config template at %s: %s", CONFIG_PATH, exception)
+
+
+def load_config() -> Dict[str, Any]:
+    """合并默认配置、磁盘 json、环境变量，并做类型收敛与 STT/超时等业务规则修正。"""
+    config = dict(DEFAULT_CONFIG)
+
+    if CONFIG_PATH.exists():
+        try:
+            file_config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(file_config, dict):
+                config.update({key: value for key, value in file_config.items() if value is not None})
+        except Exception as exception:
+            logging.warning("Failed to parse backend_config.json: %s", exception)
+
+    for key, env_name in ENV_OVERRIDES.items():
+        env_value = os.getenv(env_name)
+        if env_value is None or env_value == "":
+            continue
+        config[key] = env_value
+
+    for int_key in (
+        "port",
+        "request_timeout_seconds",
+        "agent_request_timeout_seconds",
+        "max_history_turns",
+        "stt_beam_size",
+        "stt_best_of",
+        "stt_dashscope_timeout_seconds",
+        "executor_lease_seconds",
+        "indextts_timeout_seconds",
+    ):
+        config[int_key] = parse_int(config.get(int_key), DEFAULT_CONFIG[int_key])
+
+    for float_key in (
+        "stt_no_speech_threshold",
+        "stt_target_rms",
+        "stt_max_gain",
+    ):
+        config[float_key] = parse_float(config.get(float_key), DEFAULT_CONFIG[float_key])
+
+    config["stt_debug_enabled"] = parse_bool(config.get("stt_debug_enabled"), DEFAULT_CONFIG["stt_debug_enabled"])
+    config["agent_enabled"] = parse_bool(config.get("agent_enabled"), DEFAULT_CONFIG["agent_enabled"])
+    config["agent_allow_shell_commands"] = parse_bool(
+        config.get("agent_allow_shell_commands"),
+        DEFAULT_CONFIG["agent_allow_shell_commands"],
+    )
+    config["executor_enabled"] = parse_bool(config.get("executor_enabled"), DEFAULT_CONFIG["executor_enabled"])
+    config["stt_retry_with_enhanced_audio"] = parse_bool(
+        config.get("stt_retry_with_enhanced_audio"),
+        DEFAULT_CONFIG["stt_retry_with_enhanced_audio"],
+    )
+
+    config["chat_api_url"] = str(config["chat_api_url"]).rstrip("/")
+    config["host"] = str(config["host"]).strip() or DEFAULT_CONFIG["host"]
+    config["chat_api_key"] = str(config.get("chat_api_key", "")).strip()
+    config["chat_model"] = str(config.get("chat_model", DEFAULT_CONFIG["chat_model"])).strip() or DEFAULT_CONFIG["chat_model"]
+    config["chat_provider"] = str(config.get("chat_provider", DEFAULT_CONFIG["chat_provider"])).strip().lower() or DEFAULT_CONFIG["chat_provider"]
+    config["default_chat_profile"] = str(config.get("default_chat_profile", "")).strip()
+    config["default_agent_chat_profile"] = str(config.get("default_agent_chat_profile", "")).strip()
+    config["whisper_model"] = str(config.get("whisper_model", DEFAULT_CONFIG["whisper_model"])).strip() or DEFAULT_CONFIG["whisper_model"]
+    config["wakeword_whisper_model"] = str(
+        config.get("wakeword_whisper_model", DEFAULT_CONFIG["wakeword_whisper_model"])
+    ).strip() or config["whisper_model"]
+    config["stt_provider"] = str(config.get("stt_provider", DEFAULT_CONFIG["stt_provider"])).strip().lower() or DEFAULT_CONFIG["stt_provider"]
+    config["stt_fallback_provider"] = str(config.get("stt_fallback_provider", DEFAULT_CONFIG["stt_fallback_provider"])).strip().lower() or DEFAULT_CONFIG["stt_fallback_provider"]
+    config["stt_language"] = str(config.get("stt_language", DEFAULT_CONFIG["stt_language"])).strip().lower() or DEFAULT_CONFIG["stt_language"]
+    config["stt_initial_prompt"] = str(config.get("stt_initial_prompt", DEFAULT_CONFIG["stt_initial_prompt"])).strip()
+    config["stt_beam_size"] = max(1, int(config.get("stt_beam_size", DEFAULT_CONFIG["stt_beam_size"])))
+    config["stt_best_of"] = max(1, int(config.get("stt_best_of", DEFAULT_CONFIG["stt_best_of"])))
+    config["stt_no_speech_threshold"] = min(
+        0.95,
+        max(0.05, float(config.get("stt_no_speech_threshold", DEFAULT_CONFIG["stt_no_speech_threshold"]))),
+    )
+    config["stt_target_rms"] = min(
+        0.12,
+        max(0.01, float(config.get("stt_target_rms", DEFAULT_CONFIG["stt_target_rms"]))),
+    )
+    config["stt_max_gain"] = min(
+        8.0,
+        max(1.0, float(config.get("stt_max_gain", DEFAULT_CONFIG["stt_max_gain"]))),
+    )
+    config["dashscope_api_key"] = str(config.get("dashscope_api_key", "")).strip()
+    config["dashscope_base_url"] = str(config.get("dashscope_base_url", DEFAULT_CONFIG["dashscope_base_url"])).strip().rstrip("/")
+    config["stt_dashscope_model"] = str(config.get("stt_dashscope_model", DEFAULT_CONFIG["stt_dashscope_model"])).strip() or DEFAULT_CONFIG["stt_dashscope_model"]
+    config["stt_dashscope_timeout_seconds"] = max(10, int(config.get("stt_dashscope_timeout_seconds", DEFAULT_CONFIG["stt_dashscope_timeout_seconds"])))
+    config["chat_profiles"] = config.get("chat_profiles") if isinstance(config.get("chat_profiles"), list) else []
+    config["runtime_db_path"] = str(config.get("runtime_db_path", DEFAULT_CONFIG["runtime_db_path"])).strip() or DEFAULT_CONFIG["runtime_db_path"]
+    config["executor_default_device_id"] = str(config.get("executor_default_device_id", "")).strip()
+    config["executor_registration_token"] = str(config.get("executor_registration_token", "")).strip()
+    config["executor_client_token"] = str(config.get("executor_client_token", "")).strip()
+    config["executor_lease_seconds"] = max(30, int(config.get("executor_lease_seconds", DEFAULT_CONFIG["executor_lease_seconds"])))
+    config["tts_provider"] = str(config.get("tts_provider", DEFAULT_CONFIG["tts_provider"])).strip().lower() or DEFAULT_CONFIG["tts_provider"]
+    config["tts_output_format"] = str(config.get("tts_output_format", DEFAULT_CONFIG["tts_output_format"])).strip().lower() or DEFAULT_CONFIG["tts_output_format"]
+    config["tts_voice"] = str(config.get("tts_voice", DEFAULT_CONFIG["tts_voice"])).strip() or DEFAULT_CONFIG["tts_voice"]
+    config["voice_profiles_path"] = str(config.get("voice_profiles_path", DEFAULT_CONFIG["voice_profiles_path"])).strip() or DEFAULT_CONFIG["voice_profiles_path"]
+    config["indextts_api_url"] = str(config.get("indextts_api_url", DEFAULT_CONFIG["indextts_api_url"])).strip()
+    config["indextts_api_key"] = str(config.get("indextts_api_key", DEFAULT_CONFIG["indextts_api_key"])).strip()
+    config["indextts_timeout_seconds"] = max(10, int(config.get("indextts_timeout_seconds", DEFAULT_CONFIG["indextts_timeout_seconds"])))
+    config["indextts_auth_scheme"] = str(config.get("indextts_auth_scheme", DEFAULT_CONFIG["indextts_auth_scheme"])).strip().lower() or DEFAULT_CONFIG["indextts_auth_scheme"]
+
+    if config["stt_provider"] == "local" and config["stt_fallback_provider"] in {"", "none"} and config["dashscope_api_key"]:
+        config["stt_fallback_provider"] = "dashscope"
+
+    if "local" in {config["stt_provider"], config["stt_fallback_provider"]}:
+        config["request_timeout_seconds"] = max(300, int(config["request_timeout_seconds"]))
+    else:
+        config["request_timeout_seconds"] = max(60, int(config["request_timeout_seconds"]))
+
+    return config
+
+
+ensure_config_file_exists()
+CONFIG = load_config()
+RUNTIME = DesktopRuntimeContext(ROOT_DIR, CONFIG)
+
+
+# --- ChatProfile：支持多供应商/多 Key；id 用于 API 请求体 model_id -----------------
+def sanitize_identifier(value: str, fallback: str) -> str:
+    """生成可用的 profile id slug；非法字符替换为连字符，空则使用 fallback。"""
+    normalized = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(value or "").strip()).strip("-").lower()
+    return normalized or fallback
+
+
+def is_placeholder_chat_api_key(value: str) -> bool:
+    """True 表示 key 为空、在占位集合中，或符合 YOUR_*_API_KEY 命名模式。"""
+    normalized = str(value or "").strip()
+    if normalized in PLACEHOLDER_CHAT_KEYS:
+        return True
+
+    upper = normalized.upper()
+    if upper.startswith("YOUR_") and upper.endswith("_API_KEY"):
+        return True
+
+    return False
+
+
+@dataclass
+class ChatProfile:
+    """单条聊天/Agent 配置：对应 backend_config.json 里 chat_profiles 的一项。"""
+    profile_id: str
+    name: str
+    provider: str
+    api_url: str
+    api_key: str
+    model: str
+    temperature: float = 0.25
+    max_tokens: int = 640
+    enabled: bool = True
+    system_prompt: str = SYSTEM_PROMPT
+
+
+def is_loopback_chat_endpoint(api_url: str) -> bool:
+    normalized = str(api_url or "").strip()
+    if not normalized:
+        return False
+
+    try:
+        parsed = urlparse(normalized)
+    except Exception:
+        return False
+
+    hostname = str(parsed.hostname or "").strip().lower()
+    return hostname in {"127.0.0.1", "localhost", "::1"}
+
+
+def build_legacy_chat_profile(config: Dict[str, Any]) -> ChatProfile:
+    """当 chat_profiles 为空时，从顶层 chat_api_url/chat_api_key 等字段合成一条 default profile。"""
+    api_url = str(config.get("chat_api_url", DEFAULT_CONFIG["chat_api_url"])).strip().rstrip("/")
+    model = str(config.get("chat_model", DEFAULT_CONFIG["chat_model"])).strip() or DEFAULT_CONFIG["chat_model"]
+    profile_name = "Default Chat"
+    if is_loopback_chat_endpoint(api_url):
+        profile_name = "DeepSeek R1 8B Local" if model.lower() == "deepseek-r1:8b" else f"Local {model}"
+
+    return ChatProfile(
+        profile_id="default",
+        name=profile_name,
+        provider=str(config.get("chat_provider", DEFAULT_CONFIG["chat_provider"])).strip().lower() or DEFAULT_CONFIG["chat_provider"],
+        api_url=api_url,
+        api_key=str(config.get("chat_api_key", "")).strip(),
+        model=model,
+        temperature=0.25,
+        max_tokens=640,
+        enabled=True,
+        system_prompt=SYSTEM_PROMPT,
+    )
+
+
+def parse_chat_profile(raw_profile: Any, index: int) -> Optional[ChatProfile]:
+    """将 json 中的 dict 转为 ChatProfile；非法结构返回 None。兼容旧字段名 chat_api_url 等。"""
+    if not isinstance(raw_profile, dict):
+        return None
+
+    fallback_name = f"chat-{index}"
+    raw_name = str(raw_profile.get("name", "")).strip()
+    profile_id = sanitize_identifier(
+        raw_profile.get("id") or raw_name or fallback_name,
+        fallback_name,
+    )
+
+    return ChatProfile(
+        profile_id=profile_id,
+        name=raw_name or profile_id,
+        provider=str(raw_profile.get("provider", DEFAULT_CONFIG["chat_provider"])).strip().lower() or DEFAULT_CONFIG["chat_provider"],
+        api_url=str(raw_profile.get("api_url", raw_profile.get("chat_api_url", DEFAULT_CONFIG["chat_api_url"]))).strip().rstrip("/"),
+        api_key=str(raw_profile.get("api_key", raw_profile.get("chat_api_key", ""))).strip(),
+        model=str(raw_profile.get("model", raw_profile.get("chat_model", DEFAULT_CONFIG["chat_model"]))).strip(),
+        temperature=parse_float(raw_profile.get("temperature", 0.25), 0.25),
+        max_tokens=max(1, parse_int(raw_profile.get("max_tokens", 640), 640)),
+        enabled=parse_bool(raw_profile.get("enabled", True), True),
+        system_prompt=str(raw_profile.get("system_prompt", SYSTEM_PROMPT)).strip() or SYSTEM_PROMPT,
+    )
+
+
+def load_chat_profiles(config: Dict[str, Any]) -> Tuple[Dict[str, ChatProfile], str]:
+    """加载全部 profile，处理 id 冲突加后缀，并解析 default_chat_profile 得到默认 id。"""
+    profiles: Dict[str, ChatProfile] = {}
+    raw_profiles = config.get("chat_profiles") if isinstance(config.get("chat_profiles"), list) else []
+
+    for index, raw_profile in enumerate(raw_profiles, start=1):
+        profile = parse_chat_profile(raw_profile, index)
+        if profile is None:
+            continue
+
+        unique_id = profile.profile_id
+        suffix = 2
+        while unique_id in profiles:
+            unique_id = f"{profile.profile_id}-{suffix}"
+            suffix += 1
+
+        if unique_id != profile.profile_id:
+            profile.profile_id = unique_id
+
+        profiles[profile.profile_id] = profile
+
+    if not profiles:
+        legacy_profile = build_legacy_chat_profile(config)
+        profiles[legacy_profile.profile_id] = legacy_profile
+
+    requested_default = sanitize_identifier(config.get("default_chat_profile", ""), "")
+    enabled_profiles = [profile for profile in profiles.values() if profile.enabled]
+
+    if requested_default and requested_default in profiles and profiles[requested_default].enabled:
+        default_profile_id = requested_default
+    elif enabled_profiles:
+        default_profile_id = enabled_profiles[0].profile_id
+    else:
+        default_profile_id = next(iter(profiles.keys()))
+
+    return profiles, default_profile_id
+
+
+def resolve_default_profile_id(requested_profile_id: str, fallback_profile_id: str) -> str:
+    """在请求指定 id、fallback、首个 enabled 之间选择实际可用的 profile id。"""
+    normalized_requested = sanitize_identifier(requested_profile_id, "")
+    if normalized_requested and normalized_requested in CHAT_PROFILES and CHAT_PROFILES[normalized_requested].enabled:
+        return normalized_requested
+
+    if fallback_profile_id in CHAT_PROFILES and CHAT_PROFILES[fallback_profile_id].enabled:
+        return fallback_profile_id
+
+    for profile in CHAT_PROFILES.values():
+        if profile.enabled:
+            return profile.profile_id
+
+    return next(iter(CHAT_PROFILES.keys())) if CHAT_PROFILES else ""
+
+
+CHAT_PROFILES, DEFAULT_CHAT_PROFILE_ID = load_chat_profiles(CONFIG)
+DEFAULT_AGENT_CHAT_PROFILE_ID = resolve_default_profile_id(
+    CONFIG.get("default_agent_chat_profile", ""),
+    DEFAULT_CHAT_PROFILE_ID,
+)
+AGENT_RUNTIME = DesktopAgentRuntime(CONFIG, CHAT_PROFILES, DEFAULT_AGENT_CHAT_PROFILE_ID)
+
+
+class BackendState:
+    """进程级可变状态：多 profile 对话历史、Whisper 实例、HTTP Session、STT 诊断缓存等。"""
+    def __init__(self) -> None:
+        self.conversation_histories: Dict[str, List[Dict[str, str]]] = {}
+        self.whisper_model = None
+        self.loaded_whisper_model_name = ""
+        self.whisper_preload_task = None
+        self.wakeword_whisper_model = None
+        self.loaded_wakeword_whisper_model_name = ""
+        self.wakeword_whisper_preload_task = None
+        self.whisper_init_lock = threading.Lock()
+        self.wakeword_whisper_init_lock = threading.Lock()
+        self.http_session = None
+        self.stt_provider = None
+        self.stt_fallback_provider = None
+        self.stt_provider_cache: Dict[str, Any] = {}
+        self.last_stt_diagnostics: Dict[str, Any] = {}
+
+
+backend = BackendState()
+
+
+class STTResult:
+    """单次 STT 调用的统一结果容器（主链路 / fallback、重试建议、排障字段）。"""
+    def __init__(
+        self,
+        text: Optional[str] = None,
+        error: Optional[str] = None,
+        provider: str = "local",
+        fallback_provider: str = "none",
+        fallback_used: bool = False,
+        retry_recommended: bool = False,
+        error_code: Optional[str] = None,
+        diagnostics: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        self.text = text
+        self.error = error
+        self.provider = provider
+        self.fallback_provider = fallback_provider
+        self.fallback_used = fallback_used
+        self.retry_recommended = retry_recommended
+        self.error_code = error_code
+        self.diagnostics = diagnostics or {}
+
+
+class STTProvider:
+    """STT 策略抽象：本地 Whisper 与 DashScope 等均实现 transcribe。"""
+    name = "base"
+
+    async def transcribe(
+        self,
+        audio_data: bytes,
+        prompt_override: Optional[str] = None,
+        purpose: Optional[str] = None,
+    ) -> STTResult:
+        raise NotImplementedError
+
+
+# --- 聊天与 HTTP 辅助 ----------------------------------------------------------------
+def sanitize_model_response(text: str) -> str:
+    """去掉模型输出的 think 块与多余空白，供入库与返回客户端。"""
+    if not text:
+        return ""
+
+    sanitized = text.replace("\r\n", "\n").replace("\r", "\n")
+    sanitized = THINK_BLOCK_REGEX.sub("", sanitized)
+    sanitized = THINK_TAG_REGEX.sub("", sanitized)
+    sanitized = MULTI_BLANK_LINE_REGEX.sub("\n\n", sanitized)
+    return sanitized.strip()
+
+
+def build_conversation_history_key(profile_id: str, thread_id: Optional[str] = None) -> str:
+    normalized_profile = sanitize_identifier(profile_id, "default")
+    normalized_thread = ensure_runtime_thread_id(thread_id)
+    return f"{normalized_profile}:{normalized_thread}"
+
+
+def ensure_runtime_thread_id(thread_id: Optional[str] = None) -> str:
+    normalized = str(thread_id or "").strip()
+    return normalized or uuid.uuid4().hex
+
+
+def get_conversation_history(profile_id: str, thread_id: Optional[str] = None) -> List[Dict[str, str]]:
+    """按 profile + thread 分桶的多轮历史；首次访问时自动创建空列表。"""
+    history_key = build_conversation_history_key(profile_id, thread_id)
+    return backend.conversation_histories.setdefault(history_key, [])
+
+
+def ensure_conversation_history_seeded(profile_id: str, thread_id: Optional[str] = None, message_limit: int = 0) -> None:
+    normalized_limit = max(0, int(message_limit or 0))
+    if normalized_limit <= 0:
+        return
+
+    history_key = build_conversation_history_key(profile_id, thread_id)
+    existing_history = backend.conversation_histories.get(history_key)
+    if existing_history:
+        return
+
+    resolved_thread_id = ensure_runtime_thread_id(thread_id)
+    stored_messages = RUNTIME.list_conversation_messages(resolved_thread_id, limit=normalized_limit)
+    restored_history: List[Dict[str, str]] = []
+    for item in stored_messages:
+        role = str(item.get("role", "") or "").strip().lower()
+        content = str(item.get("content", "") or "").strip()
+        if role not in {"user", "assistant"} or not content:
+            continue
+        restored_history.append({"role": role, "content": content})
+
+    backend.conversation_histories[history_key] = restored_history
+
+
+def append_conversation_history_turn(
+    profile_id: str,
+    thread_id: str,
+    user_message: str,
+    assistant_message: str,
+) -> None:
+    history = get_conversation_history(profile_id, thread_id)
+    normalized_user_message = str(user_message or "").strip()
+    normalized_assistant_message = str(assistant_message or "").strip()
+    if normalized_user_message:
+        history.append({"role": "user", "content": normalized_user_message})
+    if normalized_assistant_message:
+        history.append({"role": "assistant", "content": normalized_assistant_message})
+    trim_history(profile_id, thread_id)
+
+
+def persist_conversation_turn(
+    profile_id: str,
+    thread_id: str,
+    user_message: str,
+    assistant_message: str,
+    user_id: Optional[str] = None,
+    model_id: Optional[str] = None,
+    source: str = "chat",
+    metadata: Optional[Dict[str, Any]] = None,
+) -> None:
+    append_conversation_history_turn(profile_id, thread_id, user_message, assistant_message)
+    RUNTIME.record_chat_turn(
+        thread_id=thread_id,
+        user_message=user_message,
+        assistant_message=assistant_message,
+        user_id=user_id,
+        model_id=model_id,
+        source=source,
+        metadata=metadata,
+    )
+
+
+def trim_history(profile_id: str, thread_id: Optional[str] = None) -> None:
+    """根据 max_history_turns 保留最近若干轮（user+assistant 各算一条，故 *2）。"""
+    max_messages = max(0, int(CONFIG["max_history_turns"])) * 2
+    history_key = build_conversation_history_key(profile_id, thread_id)
+    history = get_conversation_history(profile_id, thread_id)
+    if max_messages <= 0:
+        backend.conversation_histories[history_key] = []
+        return
+
+    if len(history) > max_messages:
+        backend.conversation_histories[history_key] = history[-max_messages:]
+
+
+async def get_http_session():
+    """懒创建 aiohttp ClientSession，超时与全局 request_timeout_seconds 对齐。"""
+    import aiohttp  # 导入模块 aiohttp
+
+    if backend.http_session is None or backend.http_session.closed:
+        backend.http_session = aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=max(10, int(CONFIG["request_timeout_seconds"])))
+        )
+
+    return backend.http_session
+
+
+async def close_http_session() -> None:
+    """FastAPI shutdown 钩子：优雅关闭全局 HTTP Session。"""
+    if backend.http_session is not None and not backend.http_session.closed:
+        await backend.http_session.close()
+    backend.http_session = None
+
+
+def json_success(payload: Optional[Dict[str, Any]] = None, status: int = 200) -> Response:
+    """统一成功 JSON：``{\"success\": true, ...payload}``。"""
+    body = {"success": True}
+    if payload:
+        body.update(payload)
+    return JSONResponse(content=body, status_code=status)
+
+
+def json_error(message: str, status: int = 400, code: Optional[str] = None) -> Response:
+    """统一错误 JSON；可选 business ``code``（如 STT 错误码）。"""
+    body = {"success": False, "error": message}
+    if code:
+        body["code"] = code
+    return JSONResponse(content=body, status_code=status)
+
+
+def hash_auth_token(value: str) -> str:
+    normalized = str(value or "").strip()
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def get_request_token(request: RequestAdapter, payload: Optional[Dict[str, Any]], header_name: str, *field_names: str) -> str:
+    header_value = str(request.headers.get(header_name, "") or "").strip()
+    if header_value:
+        return header_value
+
+    if isinstance(payload, dict):
+        for field_name in field_names:
+            token = str(payload.get(field_name, "") or "").strip()
+            if token:
+                return token
+
+    return ""
+
+
+def is_executor_enabled() -> bool:
+    return bool(CONFIG.get("executor_enabled", False))
+
+
+def resolve_executor_device_id(requested_device_id: Optional[str] = None) -> str:
+    normalized_requested = str(requested_device_id or "").strip()
+    if normalized_requested:
+        return normalized_requested
+    return str(CONFIG.get("executor_default_device_id", "") or "").strip()
+
+
+def verify_executor_client_token(request: RequestAdapter, payload: Optional[Dict[str, Any]] = None) -> Optional[Response]:
+    expected_token = str(CONFIG.get("executor_client_token", "") or "").strip()
+    if not expected_token:
+        return None
+
+    provided_token = get_request_token(
+        request,
+        payload,
+        "X-Executor-Client-Token",
+        "clientToken",
+        "client_token",
+    )
+    if provided_token and hmac.compare_digest(hash_auth_token(provided_token), hash_auth_token(expected_token)):
+        return None
+
+    return json_error("Executor client token is required.", status=403, code="executor_client_auth_failed")
+
+
+def verify_executor_registration_token(request: RequestAdapter, payload: Optional[Dict[str, Any]] = None) -> Optional[Response]:
+    expected_token = str(CONFIG.get("executor_registration_token", "") or "").strip()
+    if not expected_token:
+        return None
+
+    provided_token = get_request_token(
+        request,
+        payload,
+        "X-Executor-Registration-Token",
+        "registrationToken",
+        "registration_token",
+    )
+    if provided_token and hmac.compare_digest(hash_auth_token(provided_token), hash_auth_token(expected_token)):
+        return None
+
+    return json_error("Executor registration token is invalid.", status=403, code="executor_registration_failed")
+
+
+def authenticate_executor_device(request: RequestAdapter, payload: Optional[Dict[str, Any]]) -> Tuple[Optional[Dict[str, Any]], Optional[Response]]:
+    device_id = str(
+        (payload or {}).get("deviceId", (payload or {}).get("device_id", request.query.get("device_id", ""))) or ""
+    ).strip()
+    if not device_id:
+        return None, json_error("deviceId is required", status=400)
+
+    device = RUNTIME.get_executor_device(device_id, include_token_hash=True)
+    if not device:
+        return None, json_error("Executor device is not registered.", status=404, code="executor_device_not_found")
+
+    provided_token = get_request_token(
+        request,
+        payload,
+        "X-Executor-Device-Token",
+        "deviceToken",
+        "device_token",
+    )
+    if not provided_token:
+        return None, json_error("deviceToken is required", status=403, code="executor_auth_failed")
+
+    expected_hash = str(device.get("token_hash", "") or "").strip()
+    if not expected_hash or not hmac.compare_digest(hash_auth_token(provided_token), expected_hash):
+        return None, json_error("Executor device token is invalid.", status=403, code="executor_auth_failed")
+
+    device.pop("token_hash", None)
+    return device, None
+
+
+def parse_tts_request_options(payload: Optional[Dict[str, Any]]) -> Tuple[Optional[str], bool, str, Dict[str, Any]]:
+    data = payload if isinstance(payload, dict) else {}
+    voice = str(data.get("voice", "") or "").strip() or None
+    include_tts_raw = data.get("includeTts", data.get("include_tts"))
+    include_tts = True if include_tts_raw is None else parse_bool(include_tts_raw, True)
+    response_mode = str(data.get("responseMode", data.get("response_mode", "json")) or "json").strip().lower() or "json"
+    options: Dict[str, Any] = {}
+
+    speed = parse_float(data.get("speed"), None)
+    if speed is not None:
+        options["speed"] = speed
+
+    emotion = str(data.get("emotion", "") or "").strip()
+    if emotion:
+        options["emotion"] = emotion
+
+    audio_format = str(data.get("audioFormat", data.get("audio_format", "")) or "").strip().lower()
+    if audio_format:
+        options["audio_format"] = audio_format
+
+    return voice, include_tts, response_mode, options
+
+
+async def synthesize_optional_tts(
+    text: str,
+    voice: Optional[str],
+    thread_id: Optional[str],
+    user_id: Optional[str],
+    options: Optional[Dict[str, Any]] = None,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    try:
+        result = await RUNTIME.tts_service.synthesize(
+            text,
+            voice=voice,
+            thread_id=thread_id,
+            user_id=user_id,
+            options=options,
+        )
+        return result.to_payload(), None
+    except TTSServiceUnavailableError as exception:
+        logging.warning("[TTS] Optional synthesis skipped: %s", exception)
+        return None, str(exception)
+    except Exception as exception:
+        logging.exception("[TTS] Optional synthesis failed")
+        return None, str(exception)
+
+
+def build_executor_queue_result(task: Optional[Dict[str, Any]], action_type: str, value: str) -> Tuple[bool, str]:
+    if not task:
+        return False, f"Failed to queue {action_type}: {value}"
+
+    request_id = str(task.get("request_id", "") or "").strip()
+    device_id = str(task.get("device_id", "") or "").strip()
+    message = f"Queued {action_type} for device {device_id or 'unknown'}."
+    if value:
+        message += f" value={value}"
+    if request_id:
+        message += f" requestId={request_id}"
+    return True, message
+
+
+def remote_agent_dispatcher(action_type: str, value: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    if not is_executor_enabled():
+        return {
+            "success": False,
+            "output": "Executor bridge is disabled, so remote desktop actions are unavailable.",
+            "queued": False,
+        }
+
+    resolved_device_id = resolve_executor_device_id()
+    if not resolved_device_id:
+        return {
+            "success": False,
+            "output": "executor_default_device_id is not configured.",
+            "queued": False,
+        }
+
+    task = RUNTIME.enqueue_executor_task(
+        device_id=resolved_device_id,
+        action_type=action_type,
+        value=value,
+        payload=payload,
+        requested_by="agent",
+    )
+    success, output = build_executor_queue_result(task, action_type, value)
+    response = {
+        "success": success,
+        "output": output,
+        "queued": bool(task),
+        "device_id": resolved_device_id,
+        "action_type": action_type,
+    }
+    if task:
+        response["request_id"] = task.get("request_id", "")
+    return response
+
+
+AGENT_RUNTIME.set_remote_dispatcher(remote_agent_dispatcher if is_executor_enabled() else None)
+
+
+def parse_non_negative_query_int(value: Optional[str], default: int) -> int:
+    normalized = str(value or "").strip()
+    if not normalized:
+        return default
+
+    parsed = int(normalized)
+    return max(0, parsed)
+
+
+def infer_chat_error_code(message: Optional[str]) -> Optional[str]:
+    normalized = str(message or "").strip().lower()
+    if not normalized:
+        return None
+
+    if "timeout" in normalized or "timed out" in normalized or "超时" in normalized:
+        return "chat_timeout"
+
+    if normalized.startswith("api error 408"):
+        return "chat_timeout"
+
+    return None
+
+
+def is_retryable_stt_code(error_code: Optional[str]) -> bool:
+    return str(error_code or "").strip() in {STT_NO_SPEECH_CODE, STT_RETRYABLE_AUDIO_CODE}
+
+
+def is_retryable_audio_message(message: Optional[str]) -> bool:
+    normalized = str(message or "").strip().lower()
+    if not normalized:
+        return False
+
+    return (
+        "audio signal is silent" in normalized
+        or "audio data is empty" in normalized
+        or "no speech recognized" in normalized
+        or normalized.startswith("未识别清楚")
+    )
+
+
+def stt_error_code(result) -> Optional[str]:
+    error_code = str(getattr(result, "error_code", "") or "").strip()
+    if error_code:
+        return error_code
+
+    message = str(getattr(result, "error", "") or "")
+    if "No speech recognized" in message:
+        return STT_NO_SPEECH_CODE
+    if getattr(result, "retry_recommended", False) or is_retryable_audio_message(message):
+        return STT_RETRYABLE_AUDIO_CODE
+    return None
+
+
+def stt_error_status(result) -> int:
+    message = str(result.error or "")
+    if is_retryable_stt_code(stt_error_code(result)) or is_retryable_audio_message(message):
+        return 400
+    return 500
+
+
+def normalize_query_text(text: str) -> str:
+    return WHITESPACE_REGEX.sub("", str(text or "").strip().lower())
+
+
+def is_context_dependent_follow_up(user_message: str) -> bool:
+    normalized = normalize_query_text(user_message)
+    if not normalized:
+        return False
+
+    if FOLLOW_UP_CONTEXT_REGEX.search(normalized):
+        return True
+
+    short_follow_up_tokens = {
+        "继续",
+        "接着",
+        "再来",
+        "再说",
+        "换一个",
+        "改一下",
+        "改成",
+        "这个",
+        "那个",
+        "它",
+    }
+    return normalized in short_follow_up_tokens
+
+
+def is_fact_or_task_request(user_message: str) -> bool:
+    normalized = normalize_query_text(user_message)
+    if not normalized:
+        return False
+
+    if is_context_dependent_follow_up(normalized):
+        return False
+
+    return bool(FACT_QUERY_REGEX.search(normalized) or CODE_TASK_REGEX.search(normalized) or TECH_CONTEXT_REGEX.search(normalized))
+
+
+def is_fact_request(user_message: str) -> bool:
+    normalized = normalize_query_text(user_message)
+    if not normalized or is_context_dependent_follow_up(normalized):
+        return False
+    return bool(FACT_QUERY_REGEX.search(normalized))
+
+
+def is_code_request(user_message: str) -> bool:
+    normalized = normalize_query_text(user_message)
+    if not normalized or is_context_dependent_follow_up(normalized):
+        return False
+    return bool(CODE_TASK_REGEX.search(normalized) or TECH_CONTEXT_REGEX.search(normalized))
+
+
+def resolve_chat_history_turns(user_message: str) -> int:
+    configured_turns = max(0, int(CONFIG["max_history_turns"]))
+    if configured_turns <= 0:
+        return 0
+
+    if is_context_dependent_follow_up(user_message):
+        return min(configured_turns, 4)
+
+    if is_fact_or_task_request(user_message):
+        return min(configured_turns, 2)
+
+    return configured_turns
+
+
+def build_request_guidance_message(user_message: str) -> Optional[str]:
+    if is_fact_request(user_message):
+        return (
+            "当前问题按独立事实问答处理。"
+            "先直接回答用户当前问题，再补充少量关键背景。"
+            "不要先寒暄，不要把旧话题带进来。"
+        )
+
+    if is_code_request(user_message):
+        return (
+            "当前问题按独立代码或操作请求处理。"
+            "直接给出可执行、可复制的结果或步骤。"
+            "不要先寒暄，不要泛泛而谈，不要被旧话题带偏。"
+        )
+
+    return None
+
+
+def resolve_chat_generation_settings(user_message: str, profile: ChatProfile) -> Tuple[float, int]:
+    temperature = profile.temperature
+    max_tokens = profile.max_tokens
+
+    if is_fact_request(user_message):
+        return min(temperature, 0.18), min(max_tokens, 320)
+
+    if is_code_request(user_message):
+        return min(temperature, 0.20), min(max_tokens, 560)
+
+    return min(temperature, 0.30), min(max_tokens, 640)
+
+
+def build_chat_messages(user_message: str, profile: ChatProfile, thread_id: Optional[str] = None) -> List[Dict[str, str]]:
+    configured_history_messages = max(0, int(CONFIG["max_history_turns"])) * 2
+    if configured_history_messages > 0:
+        ensure_conversation_history_seeded(profile.profile_id, thread_id, configured_history_messages)
+    trim_history(profile.profile_id, thread_id)
+    history = get_conversation_history(profile.profile_id, thread_id)
+    max_messages = resolve_chat_history_turns(user_message) * 2
+
+    messages = [{"role": "system", "content": profile.system_prompt or SYSTEM_PROMPT}]
+    request_guidance = build_request_guidance_message(user_message)
+    if request_guidance:
+        messages.append({"role": "system", "content": request_guidance})
+
+    if max_messages > 0:
+        messages.extend(history[-max_messages:])
+    messages.append({"role": "user", "content": user_message})
+    return messages
+
+def require_chat_api_key(profile: ChatProfile) -> Optional[str]:
+    api_key = str(profile.api_key or "").strip()
+    if is_loopback_chat_endpoint(profile.api_url):
+        return None
+    if api_key and not is_placeholder_chat_api_key(api_key):
+        return None
+    if profile.profile_id == "default":
+        return (
+            "Chat API Key 未配置。"
+            "请在 Python/backend_config.json 中填写 chat_profiles[].api_key，"
+            "或继续使用旧字段 chat_api_key / DESKTOP_AI_CHAT_API_KEY。"
+        )
+    return (
+        f"Chat 模型 '{profile.name}' 的 API Key 未配置。"
+        "请在 Python/backend_config.json 的 chat_profiles 中填写对应的 api_key。"
+    )
+
+
+def resolve_chat_profile(model_id: Optional[str] = None) -> Tuple[Optional[ChatProfile], Optional[str]]:
+    if not CHAT_PROFILES:
+        return None, "未配置任何聊天模型。"
+
+    selected_profile_id = sanitize_identifier(model_id, "") if model_id else DEFAULT_CHAT_PROFILE_ID
+    if not selected_profile_id:
+        selected_profile_id = DEFAULT_CHAT_PROFILE_ID
+
+    profile = CHAT_PROFILES.get(selected_profile_id)
+    if profile is None:
+        return None, f"未知聊天模型: {selected_profile_id}"
+
+    if not profile.enabled:
+        return None, f"聊天模型 '{profile.name}' 已禁用。"
+
+    if not profile.api_url:
+        return None, f"聊天模型 '{profile.name}' 的 api_url 未配置。"
+
+    if not profile.model:
+        return None, f"聊天模型 '{profile.name}' 的 model 未配置。"
+
+    api_key_error = require_chat_api_key(profile)
+    if api_key_error:
+        return None, api_key_error
+
+    return profile, None
+
+
+def get_configuration_error(model_id: Optional[str] = None) -> Optional[str]:
+    _profile, error = resolve_chat_profile(model_id)
+    return error
+
+
+def is_chat_configured(model_id: Optional[str] = None) -> bool:
+    return get_configuration_error(model_id) is None
+
+
+def serialize_chat_profile(profile: ChatProfile) -> Dict[str, Any]:
+    return {
+        "id": profile.profile_id,
+        "name": profile.name,
+        "provider": profile.provider,
+        "model": profile.model,
+        "enabled": profile.enabled,
+        "is_default": profile.profile_id == DEFAULT_CHAT_PROFILE_ID,
+        "is_agent_default": profile.profile_id == DEFAULT_AGENT_CHAT_PROFILE_ID,
+    }
+
+
+def get_agent_status(model_id: Optional[str] = None) -> Dict[str, Any]:
+    effective_model_id = model_id or DEFAULT_AGENT_CHAT_PROFILE_ID
+    return AGENT_RUNTIME.get_status(model_id=effective_model_id)
+
+
+def build_whisper_load_candidates(requested_model: str) -> List[str]:
+    normalized_requested = str(requested_model or "").strip().lower() or "medium"
+    candidates: List[str] = []
+
+    def add_candidate(model_name: str) -> None:
+        normalized = str(model_name or "").strip().lower()
+        if normalized and normalized not in candidates:
+            candidates.append(normalized)
+
+    add_candidate(normalized_requested)
+
+    if normalized_requested.startswith("large"):
+        add_candidate("medium")
+        add_candidate("small")
+        add_candidate("base")
+    elif normalized_requested.startswith("medium"):
+        add_candidate("small")
+        add_candidate("base")
+    elif normalized_requested.startswith("small"):
+        add_candidate("base")
+        add_candidate("tiny")
+    elif normalized_requested.startswith("base"):
+        add_candidate("tiny")
+    elif normalized_requested not in {"base", "tiny"}:
+        add_candidate("small")
+        add_candidate("base")
+
+    return candidates
+
+
+def get_configured_wakeword_whisper_model() -> str:
+    configured = str(CONFIG.get("wakeword_whisper_model", "") or "").strip().lower()
+    if configured:
+        return configured
+    return str(CONFIG["whisper_model"] or "medium").strip().lower() or "medium"
+
+
+def init_whisper() -> Tuple[bool, str]:
+    """加载主 Whisper 模型；已加载则短路。失败时按 small/base 等降级尝试。"""
+    with backend.whisper_init_lock:
+        if backend.whisper_model is not None:
+            active_model = backend.loaded_whisper_model_name or str(CONFIG["whisper_model"])
+            return True, f"Whisper already loaded ({active_model})"
+
+        try:
+            import whisper  # 导入模块 whisper
+        except Exception as exception:
+            logging.exception("[STT] Whisper import error")
+            return False, str(exception)
+
+        requested_model = str(CONFIG["whisper_model"] or "medium").strip() or "medium"
+        errors: List[str] = []
+        backend.whisper_model = None
+        backend.loaded_whisper_model_name = ""
+
+        for candidate_model in build_whisper_load_candidates(requested_model):
+            try:
+                backend.whisper_model = whisper.load_model(candidate_model)
+                backend.loaded_whisper_model_name = candidate_model
+                if candidate_model == requested_model:
+                    logging.info("[STT] Whisper %s loaded", candidate_model)
+                else:
+                    logging.warning(
+                        "[STT] Whisper %s failed previously, loaded fallback model %s instead",
+                        requested_model,
+                        candidate_model,
+                    )
+                return True, f"Whisper loaded ({candidate_model})"
+            except Exception as exception:
+                errors.append(f"{candidate_model}: {exception}")
+                logging.warning("[STT] Whisper %s load failed: %s", candidate_model, exception)
+
+        return False, "; ".join(errors) if errors else "Unknown Whisper load failure"
+
+
+def init_wakeword_whisper() -> Tuple[bool, str]:
+    """唤醒词专用模型：可与主模型不同（通常更小）；与主模型相同时复用同一份实例。"""
+    with backend.wakeword_whisper_init_lock:
+        requested_model = get_configured_wakeword_whisper_model()
+        primary_model = str(CONFIG["whisper_model"] or "medium").strip().lower() or "medium"
+
+        if requested_model == primary_model:
+            success, message = init_whisper()
+            if success:
+                backend.wakeword_whisper_model = backend.whisper_model
+                backend.loaded_wakeword_whisper_model_name = backend.loaded_whisper_model_name or primary_model
+            return success, message
+
+        if backend.wakeword_whisper_model is not None:
+            active_model = backend.loaded_wakeword_whisper_model_name or requested_model
+            return True, f"Wake-word Whisper already loaded ({active_model})"
+
+        try:
+            import whisper  # 导入模块 whisper
+        except Exception as exception:
+            logging.exception("[WakeWord] Whisper import error")
+            return False, str(exception)
+
+        errors: List[str] = []
+        backend.wakeword_whisper_model = None
+        backend.loaded_wakeword_whisper_model_name = ""
+
+        for candidate_model in build_whisper_load_candidates(requested_model):
+            try:
+                backend.wakeword_whisper_model = whisper.load_model(candidate_model)
+                backend.loaded_wakeword_whisper_model_name = candidate_model
+                if candidate_model == requested_model:
+                    logging.info("[WakeWord] Whisper %s loaded", candidate_model)
+                else:
+                    logging.warning(
+                        "[WakeWord] Whisper %s failed previously, loaded fallback model %s instead",
+                        requested_model,
+                        candidate_model,
+                    )
+                return True, f"Wake-word Whisper loaded ({candidate_model})"
+            except Exception as exception:
+                errors.append(f"{candidate_model}: {exception}")
+                logging.warning("[WakeWord] Whisper %s load failed: %s", candidate_model, exception)
+
+        return False, "; ".join(errors) if errors else "Unknown wake-word Whisper load failure"
+
+
+def schedule_wakeword_whisper_preload() -> None:
+    if "local" not in {CONFIG["stt_provider"], CONFIG["stt_fallback_provider"]}:
+        return
+
+    requested_model = get_configured_wakeword_whisper_model()
+    if not requested_model:
+        return
+
+    if requested_model == str(CONFIG["whisper_model"] or "").strip().lower() and backend.whisper_model is not None:
+        backend.wakeword_whisper_model = backend.whisper_model
+        backend.loaded_wakeword_whisper_model_name = backend.loaded_whisper_model_name or requested_model
+        return
+
+    existing_task = backend.wakeword_whisper_preload_task
+    if existing_task is not None and not existing_task.done():
+        return
+
+    async def preload_async() -> None:
+        try:
+            await asyncio.to_thread(init_wakeword_whisper)
+        except Exception:
+            logging.exception("[WakeWord] Background Whisper preload failed")
+
+    backend.wakeword_whisper_preload_task = asyncio.create_task(preload_async())
+
+
+def schedule_whisper_preload() -> None:
+    if "local" not in {CONFIG["stt_provider"], CONFIG["stt_fallback_provider"]}:
+        return
+
+    if backend.whisper_model is not None:
+        return
+
+    existing_task = backend.whisper_preload_task
+    if existing_task is not None and not existing_task.done():
+        return
+
+    async def preload_async() -> None:
+        try:
+            await asyncio.to_thread(init_whisper)
+        except Exception:
+            logging.exception("[STT] Background Whisper preload failed")
+
+    backend.whisper_preload_task = asyncio.create_task(preload_async())
+
+
+def get_whisper_model_for_purpose(purpose: Optional[str] = None):
+    wakeword_mode = str(purpose or "").strip().lower() == "wakeword"
+    if wakeword_mode:
+        success, message = init_wakeword_whisper()
+        if not success:
+            return None, "", f"Whisper init failed: {message}"
+
+        if backend.wakeword_whisper_model is not None:
+            return (
+                backend.wakeword_whisper_model,
+                backend.loaded_wakeword_whisper_model_name or get_configured_wakeword_whisper_model(),
+                None,
+            )
+
+    success, message = init_whisper()
+    if not success:
+        return None, "", f"Whisper init failed: {message}"
+
+    return backend.whisper_model, backend.loaded_whisper_model_name or str(CONFIG["whisper_model"]), None
+
+
+def _decode_pcm_to_float32(raw_audio: bytes, sample_width: int, channels: int):
+    import numpy as np
+
+    if sample_width == 1:
+        samples = (np.frombuffer(raw_audio, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+    elif sample_width == 2:
+        samples = np.frombuffer(raw_audio, dtype=np.int16).astype(np.float32) / 32768.0
+    elif sample_width == 4:
+        samples = np.frombuffer(raw_audio, dtype=np.int32).astype(np.float32) / 2147483648.0
+    else:
+        raise ValueError(f"Unsupported sample width: {sample_width}")
+
+    if channels > 1:
+        frame_count = len(samples) // channels
+        samples = samples[: frame_count * channels]
+        if frame_count == 0:
+            return np.asarray([], dtype=np.float32)
+        samples = samples.reshape(frame_count, channels).mean(axis=1)
+
+    return samples.astype(np.float32, copy=False)
+
+
+def _read_audio_payload(audio_data: bytes):
+    diagnostics: Dict[str, Any] = {
+        "input_sample_rate": 16000,
+        "output_sample_rate": 16000,
+        "channels": 1,
+        "sample_width": 2,
+        "sample_count": 0,
+        "duration_seconds": 0.0,
+        "peak": 0.0,
+        "rms": 0.0,
+        "applied_gain": 1.0,
+        "source_format": "raw-pcm",
+    }
+
+    try:
+        with wave.open(io.BytesIO(audio_data), "rb") as wav_file:
+            diagnostics["input_sample_rate"] = wav_file.getframerate() or 16000
+            diagnostics["channels"] = max(1, wav_file.getnchannels())
+            diagnostics["sample_width"] = max(1, wav_file.getsampwidth())
+            diagnostics["source_format"] = "wav"
+            frames = wav_file.readframes(wav_file.getnframes())
+    except wave.Error:
+        frames = audio_data
+    except Exception as exception:
+        return None, diagnostics, f"Failed to decode audio: {exception}"
+
+    try:
+        audio_np = _decode_pcm_to_float32(frames, diagnostics["sample_width"], diagnostics["channels"])
+    except Exception as exception:
+        return None, diagnostics, str(exception)
+
+    diagnostics["sample_count"] = int(audio_np.size)
+    if diagnostics["input_sample_rate"] > 0:
+        diagnostics["duration_seconds"] = round(audio_np.size / float(diagnostics["input_sample_rate"]), 3)
+
+    return audio_np, diagnostics, None
+
+
+def _resample_audio(audio_np, source_rate: int, target_rate: int):
+    import numpy as np
+
+    if audio_np.size == 0 or source_rate <= 0 or source_rate == target_rate:
+        return audio_np.astype(np.float32, copy=False)
+
+    target_length = max(1, int(round(audio_np.size * target_rate / float(source_rate))))
+    source_positions = np.linspace(0.0, 1.0, num=audio_np.size, endpoint=False, dtype=np.float32)
+    target_positions = np.linspace(0.0, 1.0, num=target_length, endpoint=False, dtype=np.float32)
+    resampled = np.interp(target_positions, source_positions, audio_np).astype(np.float32)
+    return resampled
+
+
+def _prepare_audio_for_whisper(audio_data: bytes, purpose: Optional[str] = None):
+    import numpy as np
+
+    audio_np, diagnostics, error = _read_audio_payload(audio_data)
+    if error:
+        return None, diagnostics, error
+
+    if audio_np is None or audio_np.size == 0:
+        return None, diagnostics, "Audio data is empty"
+
+    target_sample_rate = 16000
+    audio_np = _resample_audio(audio_np, diagnostics["input_sample_rate"], target_sample_rate)
+    diagnostics["output_sample_rate"] = target_sample_rate
+    diagnostics["sample_count"] = int(audio_np.size)
+    diagnostics["duration_seconds"] = round(audio_np.size / float(target_sample_rate), 3)
+
+    peak = float(np.max(np.abs(audio_np))) if audio_np.size else 0.0
+    rms = float(np.sqrt(np.mean(audio_np ** 2))) if audio_np.size else 0.0
+    gain = 1.0
+
+    if peak <= 0:
+        return None, diagnostics, "Audio signal is silent"
+
+    wakeword_mode = str(purpose or "").strip().lower() == "wakeword"
+    target_rms = float(CONFIG["stt_target_rms"])
+    max_gain = float(CONFIG["stt_max_gain"])
+    if wakeword_mode:
+        target_rms = max(target_rms, 0.07)
+        max_gain = max(max_gain, 6.5)
+    if 0 < rms < target_rms:
+        gain = min(max_gain, target_rms / rms)
+
+    if peak * gain > 0.98:
+        gain = min(gain, 0.98 / peak)
+
+    if gain > 1.0:
+        audio_np = np.clip(audio_np * gain, -1.0, 1.0)
+
+    diagnostics["peak"] = round(float(np.max(np.abs(audio_np))) if audio_np.size else 0.0, 5)
+    diagnostics["rms"] = round(float(np.sqrt(np.mean(audio_np ** 2))) if audio_np.size else 0.0, 5)
+    diagnostics["applied_gain"] = round(gain, 3)
+
+    return audio_np.astype(np.float32, copy=False), diagnostics, None
+
+
+def _trim_to_speech_region(
+    audio_np,
+    sample_rate: int,
+    diagnostics: Dict[str, Any],
+    purpose: Optional[str] = None,
+    conservative: bool = False,
+):
+    import numpy as np
+
+    if audio_np is None or audio_np.size == 0 or sample_rate <= 0:
+        return audio_np
+
+    frame_size = max(256, int(sample_rate * 0.03))
+    hop_size = max(128, int(sample_rate * 0.01))
+    if audio_np.size <= frame_size:
+        return audio_np
+
+    frame_rms: List[float] = []
+    frame_starts: List[int] = []
+    for start in range(0, max(1, audio_np.size - frame_size + 1), hop_size):
+        frame = audio_np[start : start + frame_size]
+        frame_rms.append(float(np.sqrt(np.mean(frame ** 2))) if frame.size else 0.0)
+        frame_starts.append(start)
+
+    if not frame_rms:
+        return audio_np
+
+    rms_array = np.asarray(frame_rms, dtype=np.float32)
+    noise_floor = float(np.percentile(rms_array, 25))
+    peak_rms = float(np.max(rms_array))
+    wakeword_mode = str(purpose or "").strip().lower() == "wakeword"
+    speech_threshold = max(noise_floor * 1.8, peak_rms * 0.16, 0.006)
+    if wakeword_mode:
+        speech_threshold = max(noise_floor * 1.35, peak_rms * 0.11, 0.0035)
+    if conservative:
+        speech_threshold = max(noise_floor * (1.45 if wakeword_mode else 1.55), peak_rms * (0.08 if wakeword_mode else 0.1), 0.0022 if wakeword_mode else 0.0032)
+
+    active_frames = np.where(rms_array >= speech_threshold)[0]
+    if active_frames.size == 0:
+        diagnostics["trimmed"] = False
+        diagnostics["speech_threshold"] = round(speech_threshold, 5)
+        return audio_np
+
+    pad_seconds = 0.24 if conservative and not wakeword_mode else 0.18
+    if wakeword_mode and conservative:
+        pad_seconds = 0.2
+    pad_frames = max(2, int(pad_seconds / max(0.001, hop_size / float(sample_rate))))
+    start_frame = max(0, int(active_frames[0]) - pad_frames)
+    end_frame = min(len(frame_starts) - 1, int(active_frames[-1]) + pad_frames)
+
+    start_sample = frame_starts[start_frame]
+    end_sample = min(audio_np.size, frame_starts[end_frame] + frame_size)
+    trimmed = audio_np[start_sample:end_sample].astype(np.float32, copy=False)
+
+    diagnostics["trimmed"] = bool(trimmed.size < audio_np.size)
+    diagnostics["speech_threshold"] = round(speech_threshold, 5)
+    diagnostics["trim_start_seconds"] = round(start_sample / float(sample_rate), 3)
+    diagnostics["trim_end_seconds"] = round(end_sample / float(sample_rate), 3)
+    return trimmed if trimmed.size else audio_np
+
+
+def _trim_audio_for_primary_decode(audio_np, sample_rate: int, diagnostics: Dict[str, Any], purpose: Optional[str] = None):
+    import numpy as np
+
+    if audio_np is None or audio_np.size == 0 or sample_rate <= 0:
+        diagnostics["primary_trimmed"] = False
+        return audio_np
+
+    trim_diagnostics: Dict[str, Any] = {}
+    trimmed_audio = _trim_to_speech_region(
+        audio_np,
+        sample_rate,
+        trim_diagnostics,
+        purpose=purpose,
+        conservative=True,
+    )
+    if trimmed_audio is None or trimmed_audio.size == 0:
+        diagnostics["primary_trimmed"] = False
+        return audio_np
+
+    saved_samples = max(0, int(audio_np.size - trimmed_audio.size))
+    saved_seconds = saved_samples / float(sample_rate)
+    wakeword_mode = str(purpose or "").strip().lower() == "wakeword"
+    min_saved_seconds = 0.12 if wakeword_mode else 0.22
+
+    diagnostics["primary_trim_saved_seconds"] = round(saved_seconds, 3)
+    if saved_seconds < min_saved_seconds:
+        diagnostics["primary_trimmed"] = False
+        return audio_np.astype(np.float32, copy=False)
+
+    diagnostics["primary_trimmed"] = True
+    diagnostics["primary_speech_threshold"] = round(float(trim_diagnostics.get("speech_threshold", 0.0) or 0.0), 5)
+    diagnostics["primary_trim_start_seconds"] = round(float(trim_diagnostics.get("trim_start_seconds", 0.0) or 0.0), 3)
+    diagnostics["primary_trim_end_seconds"] = round(float(trim_diagnostics.get("trim_end_seconds", 0.0) or 0.0), 3)
+    diagnostics["primary_decode_duration_seconds"] = round(trimmed_audio.size / float(sample_rate), 3)
+    return trimmed_audio.astype(np.float32, copy=False)
+
+
+def _spectral_denoise(audio_np, diagnostics: Dict[str, Any]):
+    import numpy as np
+
+    if audio_np is None or audio_np.size < 1024:
+        diagnostics["denoise_applied"] = False
+        return audio_np
+
+    n_fft = 512
+    hop = 128
+    window = np.hanning(n_fft).astype(np.float32)
+    original_length = int(audio_np.size)
+    remainder = max(0, (original_length - n_fft) % hop)
+    pad_width = 0 if remainder == 0 else hop - remainder
+    padded_audio = np.pad(audio_np, (0, pad_width), mode="constant") if pad_width > 0 else audio_np
+    frame_count = 1 + max(0, (padded_audio.size - n_fft) // hop)
+    if frame_count < 4:
+        diagnostics["denoise_applied"] = False
+        return audio_np
+
+    frames = np.stack([padded_audio[index * hop : index * hop + n_fft] * window for index in range(frame_count)])
+    stft = np.fft.rfft(frames, axis=1)
+    magnitude = np.abs(stft)
+    phase = np.angle(stft)
+
+    frame_energy = magnitude.mean(axis=1)
+    noise_frame_count = max(6, min(frame_count // 5, 24))
+    noise_indices = np.argsort(frame_energy)[:noise_frame_count]
+    noise_profile = np.median(magnitude[noise_indices], axis=0)
+
+    enhanced_magnitude = np.maximum(magnitude - (noise_profile * 1.15), noise_profile * 0.18)
+    spectral_mask = enhanced_magnitude / (magnitude + 1e-6)
+    enhanced_stft = enhanced_magnitude * np.exp(1j * phase)
+
+    reconstructed = np.zeros((frame_count - 1) * hop + n_fft, dtype=np.float32)
+    window_sum = np.zeros_like(reconstructed)
+    for index in range(frame_count):
+        start = index * hop
+        frame = np.fft.irfft(enhanced_stft[index], n=n_fft).astype(np.float32)
+        reconstructed[start : start + n_fft] += frame * window
+        window_sum[start : start + n_fft] += window ** 2
+
+    valid = window_sum > 1e-6
+    reconstructed[valid] /= window_sum[valid]
+    reconstructed = reconstructed[:original_length]
+
+    if reconstructed.size != original_length:
+        diagnostics["denoise_applied"] = False
+        diagnostics["denoise_error"] = (
+            f"reconstructed length mismatch: expected {original_length}, got {int(reconstructed.size)}"
+        )
+        return audio_np
+
+    blended = (audio_np * 0.22) + (reconstructed * 0.78)
+    peak = float(np.max(np.abs(blended))) if blended.size else 0.0
+    if peak > 0.98:
+        blended = blended * (0.98 / peak)
+
+    diagnostics["denoise_applied"] = True
+    diagnostics["noise_frames"] = int(noise_frame_count)
+    diagnostics["spectral_mask_mean"] = round(float(np.mean(spectral_mask)), 4)
+    diagnostics["denoise_padding_samples"] = int(pad_width)
+    return blended.astype(np.float32, copy=False)
+
+
+def _enhance_audio_for_whisper(audio_np, sample_rate: int, diagnostics: Dict[str, Any], purpose: Optional[str] = None):
+    import numpy as np
+
+    if audio_np is None or audio_np.size == 0:
+        diagnostics["enhanced"] = False
+        return audio_np
+
+    enhanced = audio_np.astype(np.float32, copy=True)
+    enhanced = enhanced - float(np.mean(enhanced))
+    if enhanced.size > 1:
+        emphasized = np.empty_like(enhanced)
+        emphasized[0] = enhanced[0]
+        emphasized[1:] = enhanced[1:] - 0.965 * enhanced[:-1]
+        enhanced = emphasized
+
+    enhanced = _trim_to_speech_region(enhanced, sample_rate, diagnostics, purpose=purpose)
+    enhanced = _spectral_denoise(enhanced, diagnostics)
+
+    peak = float(np.max(np.abs(enhanced))) if enhanced.size else 0.0
+    peak_target = 0.98 if str(purpose or "").strip().lower() == "wakeword" else 0.95
+    if 0 < peak < peak_target:
+        enhanced = enhanced * min(2.4 if peak_target > 0.95 else 1.9, peak_target / peak)
+
+    enhanced = np.clip(enhanced, -1.0, 1.0)
+    diagnostics["enhanced"] = True
+    diagnostics["enhanced_peak"] = round(float(np.max(np.abs(enhanced))) if enhanced.size else 0.0, 5)
+    diagnostics["enhanced_rms"] = round(float(np.sqrt(np.mean(enhanced ** 2))) if enhanced.size else 0.0, 5)
+    diagnostics["enhanced_duration_seconds"] = round(enhanced.size / float(sample_rate), 3) if sample_rate > 0 else 0.0
+    return enhanced.astype(np.float32, copy=False)
+
+
+def _should_use_fp16_for_whisper_model(model) -> bool:
+    device = getattr(model, "device", None)
+    if device is None:
+        return False
+
+    device_type = str(getattr(device, "type", device)).strip().lower()
+    return bool(device_type) and device_type != "cpu"
+
+
+def _build_whisper_options(
+    model,
+    prompt_override: Optional[str] = None,
+    purpose: Optional[str] = None,
+    fast_decode: bool = False,
+) -> Dict[str, Any]:
+    wakeword_mode = str(purpose or "").strip().lower() == "wakeword"
+    options: Dict[str, Any] = {
+        "task": "transcribe",
+        "temperature": 0.0,
+        "fp16": _should_use_fp16_for_whisper_model(model),
+        "condition_on_previous_text": False,
+        "compression_ratio_threshold": 2.0 if wakeword_mode else 2.6,
+        "logprob_threshold": -0.9 if wakeword_mode else -1.2,
+        "no_speech_threshold": max(CONFIG["stt_no_speech_threshold"], 0.88) if wakeword_mode else CONFIG["stt_no_speech_threshold"],
+        "beam_size": 1 if wakeword_mode or fast_decode else CONFIG["stt_beam_size"],
+        "best_of": 1 if wakeword_mode or fast_decode else CONFIG["stt_best_of"],
+        "verbose": False,
+    }
+
+    if CONFIG["stt_language"] not in {"", "auto"}:
+        options["language"] = CONFIG["stt_language"]
+
+    resolved_prompt = _resolve_stt_initial_prompt(prompt_override, purpose=purpose)
+    if resolved_prompt:
+        options["initial_prompt"] = resolved_prompt
+
+    return options
+
+
+def _resolve_stt_initial_prompt(prompt_override: Optional[str], purpose: Optional[str] = None) -> str:
+    wakeword_mode = str(purpose or "").strip().lower() == "wakeword"
+    if wakeword_mode:
+        prompt_tokens = _collect_dynamic_wakeword_prompt_tokens(prompt_override)
+        return " ".join(prompt_tokens[:6]).strip()
+
+    parts: List[str] = []
+
+    configured_prompt = str(CONFIG.get("stt_initial_prompt", "") or "").strip()
+    override_prompt = str(prompt_override or "").strip()
+
+    if override_prompt:
+        parts.append(override_prompt)
+    elif configured_prompt:
+        parts.append(configured_prompt)
+
+    if not wakeword_mode:
+        parts.append(DEFAULT_TECHNICAL_STT_PROMPT)
+
+    merged = " ".join(part for part in parts if part).strip()
+    if len(merged) > 480:
+        return merged[:480].rstrip()
+    return merged
+
+
+def _count_cjk_characters(text: str) -> int:
+    total = 0
+    for character in text:
+        if "\u4e00" <= character <= "\u9fff":
+            total += 1
+    return total
+
+
+def _normalize_text_for_match(text: str) -> str:
+    return WHITESPACE_REGEX.sub("", str(text or "")).strip().lower()
+
+
+def _get_wakeword_lexicon_snapshot() -> Dict[str, Any]:
+    try:
+        snapshot = RUNTIME.get_wakeword_lexicon_snapshot()
+        if isinstance(snapshot, dict):
+            return snapshot
+    except Exception:
+        logging.exception("[WakeWord] Failed to read wakeword lexicon snapshot from runtime")
+
+    return {
+        "scope": "global",
+        "loaded": False,
+        "loaded_at": "",
+        "canonical_phrases": list(DEFAULT_WAKEWORD_CANONICAL_PHRASES),
+        "guide_phrases": list(DEFAULT_WAKEWORD_GUIDE_PHRASES),
+        "observed_phrases": [],
+        "blocked_phrases": list(DEFAULT_WAKEWORD_BLOCKED_PHRASES),
+        "counts": {
+            "canonical": len(DEFAULT_WAKEWORD_CANONICAL_PHRASES),
+            "guide": len(DEFAULT_WAKEWORD_GUIDE_PHRASES),
+            "observed": 0,
+            "blocked": len(DEFAULT_WAKEWORD_BLOCKED_PHRASES),
+        },
+    }
+
+
+def _dedupe_wakeword_prompt_tokens(values: List[str]) -> List[str]:
+    deduped: List[str] = []
+    seen: List[str] = []
+    for value in values:
+        candidate = str(value or "").strip()
+        normalized_candidate = _normalize_text_for_match(candidate)
+        if not normalized_candidate or normalized_candidate in seen:
+            continue
+        seen.append(normalized_candidate)
+        deduped.append(candidate)
+    return deduped
+
+
+def _collect_dynamic_wakeword_prompt_tokens(prompt_override: Optional[str]) -> List[str]:
+    tokens: List[str] = []
+    override_prompt = str(prompt_override or "").strip()
+    if override_prompt:
+        for token in re.split(r"[\s,，。.!！?？、：:；;]+", override_prompt):
+            candidate = token.strip()
+            if candidate and len(candidate) <= 8 and _count_cjk_characters(candidate) >= 1:
+                tokens.append(candidate)
+        deduped_override = _dedupe_wakeword_prompt_tokens(tokens)
+        if deduped_override:
+            return deduped_override[:2]
+
+    snapshot = _get_wakeword_lexicon_snapshot()
+    canonical_candidates = list(snapshot.get("canonical_phrases", []))
+    canonical_candidates.extend(DEFAULT_WAKEWORD_CANONICAL_PHRASES)
+    canonical_candidates = _dedupe_wakeword_prompt_tokens(canonical_candidates)
+
+    short_canonical_candidates = [
+        token for token in canonical_candidates
+        if _count_cjk_characters(token) <= 2
+    ]
+    if short_canonical_candidates:
+        return short_canonical_candidates[:2]
+
+    tokens.extend(canonical_candidates)
+
+    deduped = _dedupe_wakeword_prompt_tokens(tokens)
+    if deduped:
+        return deduped[:2]
+
+    return list(DEFAULT_WAKEWORD_CANONICAL_PHRASES[:2])
+
+
+def _strip_wakeword_lead_in_tokens(normalized_text: str) -> str:
+    resolved = str(normalized_text or "").strip()
+    while resolved:
+        stripped = False
+        for token in WAKEWORD_LEAD_IN_TOKENS:
+            normalized_token = _normalize_text_for_match(token)
+            if normalized_token and resolved.startswith(normalized_token):
+                resolved = resolved[len(normalized_token):]
+                stripped = True
+                break
+        if not stripped:
+            break
+    return resolved
+
+
+def _resolve_repeated_wakeword_phrase(normalized_candidate: str, canonical_phrases: List[str], trailing_fillers: List[str]) -> str:
+    remaining = str(normalized_candidate or "").strip()
+    if not remaining:
+        return ""
+
+    ordered_canonical_phrases = [
+        phrase for phrase in sorted(set(canonical_phrases), key=len, reverse=True)
+        if phrase
+    ]
+    filler_tokens = [token for token in trailing_fillers if token]
+    matched_phrase = ""
+    matched_count = 0
+
+    while remaining:
+        stripped_filler = False
+        for filler in filler_tokens:
+            if remaining.startswith(filler):
+                remaining = remaining[len(filler):]
+                stripped_filler = True
+                break
+        if stripped_filler:
+            continue
+
+        matched = False
+        for canonical_phrase in ordered_canonical_phrases:
+            if remaining.startswith(canonical_phrase):
+                if not matched_phrase:
+                    matched_phrase = canonical_phrase
+                remaining = remaining[len(canonical_phrase):]
+                matched_count += 1
+                matched = True
+                break
+
+        if matched:
+            continue
+
+        return ""
+
+    return matched_phrase if matched_count >= 2 else ""
+
+
+def _resolve_wakeword_phrase_match(text: str) -> Dict[str, Any]:
+    snapshot = _get_wakeword_lexicon_snapshot()
+    normalized_text = _normalize_text_for_match(text)
+    normalized_candidate = _strip_wakeword_lead_in_tokens(normalized_text)
+    result: Dict[str, Any] = {
+        "normalized_text": normalized_text,
+        "normalized_candidate": normalized_candidate,
+        "accepted": False,
+        "kind": "",
+        "mode": "",
+        "phrase": "",
+    }
+
+    if not normalized_candidate:
+        return result
+
+    summon_suffixes = [_normalize_text_for_match(value) for value in WAKEWORD_SUMMON_SUFFIXES]
+    trailing_fillers = [_normalize_text_for_match(value) for value in WAKEWORD_TRAILING_FILLER_TOKENS]
+    blocked_phrases = [_normalize_text_for_match(value) for value in snapshot.get("blocked_phrases", [])]
+    canonical_phrases = [_normalize_text_for_match(value) for value in snapshot.get("canonical_phrases", [])]
+
+    for blocked_phrase in blocked_phrases:
+        if not blocked_phrase:
+            continue
+        if normalized_candidate == blocked_phrase:
+            result.update({"kind": "blocked", "mode": "blocked_exact", "phrase": blocked_phrase})
+            return result
+        if any(normalized_candidate == blocked_phrase + suffix for suffix in summon_suffixes):
+            result.update({"kind": "blocked", "mode": "blocked_suffix", "phrase": blocked_phrase})
+            return result
+
+    for canonical_phrase in canonical_phrases:
+        if not canonical_phrase:
+            continue
+        if normalized_candidate == canonical_phrase:
+            result.update({"accepted": True, "kind": "canonical", "mode": "canonical_exact", "phrase": canonical_phrase})
+            return result
+        if any(normalized_candidate == canonical_phrase + suffix for suffix in summon_suffixes):
+            result.update({"accepted": True, "kind": "canonical", "mode": "canonical_suffix", "phrase": canonical_phrase})
+            return result
+        if any(normalized_candidate == canonical_phrase + filler for filler in trailing_fillers):
+            result.update({"accepted": True, "kind": "canonical", "mode": "canonical_filler", "phrase": canonical_phrase})
+            return result
+
+        if normalized_candidate.startswith(canonical_phrase):
+            trailing = normalized_candidate[len(canonical_phrase):]
+            if trailing and _count_cjk_characters(trailing) >= 1:
+                result.update({"accepted": True, "kind": "canonical", "mode": "canonical_command_prefix", "phrase": canonical_phrase})
+                return result
+
+    repeated_phrase = _resolve_repeated_wakeword_phrase(normalized_candidate, canonical_phrases, trailing_fillers)
+    if repeated_phrase:
+        result.update({"accepted": True, "kind": "canonical", "mode": "canonical_repeated", "phrase": repeated_phrase})
+        return result
+
+    return result
+
+
+def _record_wakeword_lexicon_observation(
+    text: str,
+    accepted: bool,
+    resolved_phrase: Optional[str] = None,
+    resolved_kind: Optional[str] = None,
+) -> None:
+    cleaned_text = str(text or "").strip()
+    if not cleaned_text:
+        return
+
+    try:
+        normalized_cleaned = _normalize_text_for_match(cleaned_text)
+        normalized_resolved = _normalize_text_for_match(resolved_phrase) if resolved_phrase else ""
+
+        if resolved_phrase or resolved_kind:
+            RUNTIME.record_wakeword_observation(
+                cleaned_text,
+                accepted=accepted,
+                resolved_phrase=resolved_phrase,
+                resolved_kind=resolved_kind,
+            )
+
+            if normalized_cleaned and normalized_cleaned != normalized_resolved:
+                RUNTIME.record_wakeword_observation(
+                    cleaned_text,
+                    accepted=accepted,
+                )
+            return
+
+        RUNTIME.record_wakeword_observation(cleaned_text, accepted=accepted)
+    except Exception:
+        logging.exception("[WakeWord] Failed to persist wakeword observation for phrase %s", cleaned_text)
+
+
+def _looks_like_technical_python_request(text: str) -> bool:
+    raw_text = str(text or "").strip()
+    normalized_text = _normalize_text_for_match(raw_text)
+    if not normalized_text:
+        return False
+
+    if TECH_CONTEXT_REGEX.search(raw_text):
+        return True
+
+    if re.search(r"(是什么|是啥|怎么|如何|安装|运行|教程|代码|脚本|环境|版本|包|模块|库|项目|报错|学习|入门)", raw_text):
+        return True
+
+    return normalized_text in {
+        "passion",
+        "pashion",
+        "pyson",
+        "pithon",
+        "python",
+        "派森",
+        "拍森",
+        "派神",
+        "拍神",
+        "排森",
+        "排神",
+        "派生",
+        "拍生",
+    }
+
+
+def _normalize_stt_text(text: str, diagnostics: Optional[Dict[str, Any]] = None) -> str:
+    normalized = str(text or "").strip()
+    if not normalized:
+        return normalized
+
+    original = normalized
+    if PYTHON_CORRECTION_REGEX.search(normalized) and _looks_like_technical_python_request(normalized):
+        normalized = PYTHON_CORRECTION_REGEX.sub("Python", normalized)
+
+    if diagnostics is not None and normalized != original:
+        corrections = diagnostics.setdefault("text_corrections", [])
+        corrections.append({"from": original, "to": normalized})
+
+    return normalized
+
+
+def _looks_like_repetitive_token_hallucination(text: str) -> bool:
+    raw_text = str(text or "").strip()
+    if not raw_text:
+        return False
+
+    normalized_text = WHITESPACE_REGEX.sub("", raw_text)
+    if len(normalized_text) >= 8 and len(set(normalized_text)) <= 2:
+        return True
+
+    tokens = [token for token in re.split(r"[\s,，。.!！?？、]+", raw_text) if token]
+    if len(tokens) >= 5:
+        token_counts: Dict[str, int] = {}
+        for token in tokens:
+            token_counts[token] = token_counts.get(token, 0) + 1
+        if max(token_counts.values()) >= max(4, len(tokens) - 1):
+            return True
+
+    if re.search(r"(.{1,2})(?:\s*\1){4,}", raw_text):
+        return True
+
+    return False
+
+
+def _looks_like_prompt_echo(text: str, prompt_text: Optional[str] = None) -> bool:
+    normalized_text = _normalize_text_for_match(text)
+    resolved_prompt_text = str(prompt_text or CONFIG.get("stt_initial_prompt", "") or "").strip()
+    normalized_prompt = _normalize_text_for_match(resolved_prompt_text)
+    if not normalized_text or len(normalized_text) < 4 or not normalized_prompt:
+        return False
+
+    if normalized_text in normalized_prompt or normalized_prompt in normalized_text:
+        return True
+
+    prompt_tokens: List[str] = []
+    for token in re.split(r"[\s,，。.!！?？、：:；;]+", resolved_prompt_text):
+        normalized_token = _normalize_text_for_match(token)
+        if normalized_token and normalized_token not in prompt_tokens:
+            prompt_tokens.append(normalized_token)
+
+    if not prompt_tokens:
+        return False
+
+    repeated_token_hits = 0
+    for token in prompt_tokens:
+        hit_count = normalized_text.count(token)
+        repeated_token_hits += hit_count
+        if hit_count >= 4 and len(normalized_text) >= max(12, len(token) * 4):
+            return True
+
+    return repeated_token_hits >= 6 and len(normalized_text) >= 14
+
+
+def _looks_like_ambiguous_wakeword_candidate(text: str) -> bool:
+    normalized_text = _normalize_text_for_match(text)
+    if not normalized_text:
+        return False
+
+    lead_in_tokens = ("请问", "那个", "你好", "我", "喂", "欸", "诶", "哎", "嗯")
+    ignorable_tokens = ("啊", "呀", "哇", "呢", "嘛", "吗")
+    wake_tokens = ("爱丽", "爱莉", "艾丽", "艾莉")
+
+    stripped_prefix = True
+    while stripped_prefix and normalized_text:
+        stripped_prefix = False
+        for token in lead_in_tokens:
+            if normalized_text.startswith(token):
+                normalized_text = normalized_text[len(token) :]
+                stripped_prefix = True
+                break
+
+    if not normalized_text:
+        return False
+
+    matched_wake_token_count = 0
+    index = 0
+    while index < len(normalized_text):
+        matched_token = ""
+        for token in wake_tokens:
+            if normalized_text.startswith(token, index):
+                matched_token = token
+                break
+
+        if matched_token:
+            matched_wake_token_count += 1
+            index += len(matched_token)
+            continue
+
+        matched_filler = False
+        for token in ignorable_tokens:
+            if normalized_text.startswith(token, index):
+                index += len(token)
+                matched_filler = True
+                break
+
+        if matched_filler:
+            continue
+
+        return False
+
+    return matched_wake_token_count >= 2
+
+
+def _is_low_input_level(diagnostics: Dict[str, Any], purpose: Optional[str] = None) -> bool:
+    peak = float(diagnostics.get("peak", 0.0) or 0.0)
+    rms = float(diagnostics.get("rms", 0.0) or 0.0)
+    applied_gain = float(diagnostics.get("applied_gain", 1.0) or 1.0)
+    if str(purpose or "").strip().lower() == "wakeword":
+        return peak < 0.035 and rms < 0.0014 and applied_gain >= 5.2
+    return peak < 0.06 and rms < 0.003 and applied_gain >= 4.2
+
+
+def _should_reject_transcription(text: str, diagnostics: Dict[str, Any], purpose: Optional[str] = None) -> Tuple[bool, str]:
+    cleaned_text = str(text or "").strip()
+    if not cleaned_text:
+        return False, ""
+
+    wakeword_mode = str(purpose or "").strip().lower() == "wakeword"
+    resolved_initial_prompt = str(diagnostics.get("resolved_initial_prompt", "") or "").strip()
+    prompt_echo = _looks_like_prompt_echo(cleaned_text, resolved_initial_prompt)
+    common_hallucination = bool(COMMON_STT_HALLUCINATION_REGEX.search(cleaned_text))
+    low_input_level = _is_low_input_level(diagnostics, purpose=purpose)
+    no_speech_prob = float(diagnostics.get("selected_no_speech_prob", diagnostics.get("original_no_speech_prob", 0.0)) or 0.0)
+    avg_logprob = float(diagnostics.get("selected_avg_logprob", diagnostics.get("original_avg_logprob", -2.0)) or -2.0)
+    compression_ratio = float(
+        diagnostics.get("selected_compression_ratio", diagnostics.get("original_compression_ratio", 3.0)) or 3.0
+    )
+    visible_count = len([character for character in cleaned_text if not character.isspace()])
+    cjk_count = _count_cjk_characters(cleaned_text)
+    repetitive_hallucination = _looks_like_repetitive_token_hallucination(cleaned_text)
+    ambiguous_wakeword_candidate = wakeword_mode and _looks_like_ambiguous_wakeword_candidate(cleaned_text)
+    wakeword_phrase_match = _resolve_wakeword_phrase_match(cleaned_text) if wakeword_mode else {}
+
+    diagnostics["prompt_echo_detected"] = prompt_echo
+    diagnostics["common_hallucination_detected"] = common_hallucination
+    diagnostics["low_input_level"] = low_input_level
+    diagnostics["repetitive_hallucination_detected"] = repetitive_hallucination
+    diagnostics["ambiguous_wakeword_candidate_detected"] = ambiguous_wakeword_candidate
+    diagnostics["stt_purpose"] = str(purpose or "").strip().lower()
+    if wakeword_mode:
+        diagnostics["wakeword_match_kind"] = str(wakeword_phrase_match.get("kind", "") or "")
+        diagnostics["wakeword_match_mode"] = str(wakeword_phrase_match.get("mode", "") or "")
+        diagnostics["wakeword_matched_phrase"] = str(wakeword_phrase_match.get("phrase", "") or "")
+
+    if repetitive_hallucination:
+        if wakeword_mode:
+            return True, "未识别到唤醒词，请重试。"
+        return True, "未识别清楚，请重试。"
+
+    if wakeword_mode and prompt_echo:
+        wakeword_prompt_echo_softened = False
+        wakeword_match_mode = str(wakeword_phrase_match.get("mode", "") or "")
+        matched_phrase = str(wakeword_phrase_match.get("phrase", "") or "")
+        matched_phrase_visible_count = len([character for character in matched_phrase if not character.isspace()])
+        if bool(wakeword_phrase_match.get("accepted", False)) and wakeword_match_mode in {
+            "canonical_exact",
+            "canonical_suffix",
+            "canonical_filler",
+            "canonical_command_prefix",
+            "canonical_repeated",
+        }:
+            allowed_visible_count = max(
+                4,
+                matched_phrase_visible_count + (
+                    2 if wakeword_match_mode == "canonical_command_prefix"
+                    else 6 if wakeword_match_mode == "canonical_repeated"
+                    else 4
+                ),
+            )
+            if visible_count <= allowed_visible_count:
+                wakeword_prompt_echo_softened = True
+
+        diagnostics["wakeword_prompt_echo_softened"] = wakeword_prompt_echo_softened
+        if not wakeword_prompt_echo_softened:
+            return True, "未识别到唤醒词，请重试。"
+
+    if prompt_echo or common_hallucination:
+        if low_input_level or no_speech_prob >= 0.8:
+            return True, "未识别清楚。当前录音音量过低或噪声过大，请靠近麦克风后重试。"
+        return True, "未识别清楚，请重试。"
+
+    if low_input_level and (no_speech_prob >= 0.8 or avg_logprob <= -1.1 or compression_ratio >= 2.6):
+        return True, "未识别清楚。当前录音音量过低或环境噪声过大，请靠近麦克风后重试。"
+
+    if wakeword_mode:
+        diagnostics["wakeword_candidate_length"] = visible_count
+        if str(wakeword_phrase_match.get("kind", "") or "") == "blocked":
+            diagnostics["wakeword_blocked_by_lexicon"] = True
+            return True, "未识别到唤醒词，请重试。"
+        if bool(wakeword_phrase_match.get("accepted", False)):
+            diagnostics["wakeword_strict_accept"] = True
+            return False, ""
+        diagnostics["wakeword_strict_rejected"] = True
+        return True, "未识别到唤醒词，请重试。"
+
+    return False, ""
+
+
+def _score_transcription_result(text: str, raw_result: Dict[str, Any]) -> float:
+    cleaned_text = str(text or "").strip()
+    avg_logprob = float(raw_result.get("avg_logprob", -2.0) or -2.0)
+    no_speech = float(raw_result.get("no_speech_prob", 1.0) or 1.0)
+    compression_ratio = float(raw_result.get("compression_ratio", 3.0) or 3.0)
+    cjk_count = _count_cjk_characters(cleaned_text)
+    visible_count = len([character for character in cleaned_text if not character.isspace()])
+    cjk_ratio = (cjk_count / float(max(1, visible_count))) if visible_count else 0.0
+
+    score = 0.0
+    score += min(visible_count, 24) * 0.08
+    score += cjk_ratio * 2.2
+    score += avg_logprob * 1.4
+    score -= no_speech * 1.3
+    score -= max(0.0, compression_ratio - 2.6) * 0.9
+
+    if CONFIG["stt_language"] == "zh" and cleaned_text and cjk_ratio < 0.18:
+        score -= 1.2
+
+    if visible_count < 2:
+        score -= 1.0
+
+    return round(score, 4)
+
+
+def _should_retry_with_enhanced_audio(text: str, raw_result: Dict[str, Any], purpose: Optional[str] = None) -> bool:
+    if not CONFIG["stt_retry_with_enhanced_audio"]:
+        return False
+
+    cleaned_text = str(text or "").strip()
+    visible_count = len([character for character in cleaned_text if not character.isspace()])
+    no_speech = float(raw_result.get("no_speech_prob", 1.0) or 1.0)
+    avg_logprob = float(raw_result.get("avg_logprob", -2.0) or -2.0)
+    compression_ratio = float(raw_result.get("compression_ratio", 3.0) or 3.0)
+    wakeword_mode = str(purpose or "").strip().lower() == "wakeword"
+
+    if wakeword_mode:
+        return False
+
+    if visible_count < (4 if wakeword_mode else 6):
+        return True
+
+    if no_speech > (0.18 if wakeword_mode else 0.28) or avg_logprob < (-0.35 if wakeword_mode else -0.6) or compression_ratio > 2.6:
+        return True
+
+    if CONFIG["stt_language"] == "zh":
+        cjk_ratio = _count_cjk_characters(cleaned_text) / float(max(1, visible_count))
+        if cjk_ratio < 0.25:
+            return True
+
+    return False
+
+
+def _should_retry_with_precise_decode(
+    text: str,
+    raw_result: Dict[str, Any],
+    diagnostics: Optional[Dict[str, Any]] = None,
+    purpose: Optional[str] = None,
+) -> bool:
+    if str(purpose or "").strip().lower() == "wakeword":
+        return False
+
+    if max(int(CONFIG.get("stt_beam_size", 1)), int(CONFIG.get("stt_best_of", 1))) <= 1:
+        return False
+
+    cleaned_text = str(text or "").strip()
+    visible_count = len([character for character in cleaned_text if not character.isspace()])
+    no_speech = float(raw_result.get("no_speech_prob", 1.0) or 1.0)
+    avg_logprob = float(raw_result.get("avg_logprob", -2.0) or -2.0)
+    compression_ratio = float(raw_result.get("compression_ratio", 3.0) or 3.0)
+    duration_seconds = float((diagnostics or {}).get("duration_seconds", 0.0) or 0.0)
+    score = _score_transcription_result(cleaned_text, raw_result)
+
+    if not cleaned_text:
+        return True
+
+    if score < 0.75:
+        return True
+
+    if no_speech > 0.42 or avg_logprob < -0.85 or compression_ratio > 2.7:
+        return True
+
+    if duration_seconds >= 1.8 and visible_count < 4:
+        return True
+
+    if CONFIG["stt_language"] == "zh" and visible_count >= 5:
+        cjk_ratio = _count_cjk_characters(cleaned_text) / float(max(1, visible_count))
+        if cjk_ratio < 0.22:
+            return True
+
+    return False
+
+
+def _should_retry_wakeword_decode(
+    text: str,
+    raw_result: Dict[str, Any],
+    diagnostics: Optional[Dict[str, Any]] = None,
+) -> bool:
+    cleaned_text = str(text or "").strip()
+    wakeword_phrase_match = _resolve_wakeword_phrase_match(cleaned_text) if cleaned_text else {}
+    if bool(wakeword_phrase_match.get("accepted", False)):
+        return False
+
+    visible_count = len([character for character in cleaned_text if not character.isspace()])
+    no_speech = float(raw_result.get("no_speech_prob", 1.0) or 1.0)
+    avg_logprob = float(raw_result.get("avg_logprob", -2.0) or -2.0)
+    compression_ratio = float(raw_result.get("compression_ratio", 3.0) or 3.0)
+    score = _score_transcription_result(cleaned_text, raw_result)
+    duration_seconds = float((diagnostics or {}).get("duration_seconds", 0.0) or 0.0)
+
+    if not cleaned_text:
+        return True
+
+    if visible_count <= 1:
+        return True
+
+    if score < 0.4:
+        return True
+
+    if no_speech > 0.35 or avg_logprob < -0.45 or compression_ratio > 2.25:
+        return True
+
+    if duration_seconds >= 0.9 and visible_count <= 2:
+        return True
+
+    return False
+
+
+def is_dashscope_configured() -> bool:
+    return bool(str(CONFIG.get("dashscope_api_key", "")).strip())
+
+
+def _extract_dashscope_stt_text(payload: Dict[str, Any]) -> str:
+    content = extract_chat_response_content(payload)
+    if content:
+        return content.strip()
+
+    output = payload.get("output") if isinstance(payload, dict) else None
+    if isinstance(output, dict):
+        for key in ("text", "transcript", "content"):
+            value = output.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+
+    return ""
+
+
+# --- STT 提供者实现：本地 Whisper / DashScope / 禁用 fallback -----------------------
+class LocalWhisperProvider(STTProvider):
+    name = "local"
+
+    async def transcribe(
+        self,
+        audio_data: bytes,
+        prompt_override: Optional[str] = None,
+        purpose: Optional[str] = None,
+    ) -> STTResult:
+        try:
+            selected_whisper_model, selected_whisper_model_name, init_error = await asyncio.to_thread(
+                get_whisper_model_for_purpose,
+                purpose,
+            )
+            if selected_whisper_model is None:
+                return STTResult(error=init_error or "Whisper init failed", provider=self.name)
+
+            audio_np, diagnostics, error = await asyncio.to_thread(
+                _prepare_audio_for_whisper,
+                audio_data,
+                purpose,
+            )
+            diagnostics["provider"] = self.name
+            diagnostics["fallback_provider"] = CONFIG["stt_fallback_provider"]
+            diagnostics["fallback_used"] = False
+            diagnostics["stt_purpose"] = str(purpose or "").strip().lower()
+            diagnostics["whisper_model"] = selected_whisper_model_name
+
+            if error:
+                return STTResult(
+                    error=error,
+                    provider=self.name,
+                    retry_recommended=is_retryable_audio_message(error),
+                    error_code=STT_RETRYABLE_AUDIO_CODE if is_retryable_audio_message(error) else None,
+                    diagnostics=diagnostics,
+                )
+
+            if diagnostics["stt_purpose"] == "wakeword" and _is_low_input_level(diagnostics, purpose=purpose):
+                diagnostics["fast_rejected_before_whisper"] = True
+                return STTResult(
+                    error="No speech recognized",
+                    provider=self.name,
+                    error_code=STT_NO_SPEECH_CODE,
+                    diagnostics=diagnostics,
+                )
+
+            # Clear speech should finish on a cheap first pass; only uncertain results pay for the slower retries.
+            primary_audio = await asyncio.to_thread(
+                _trim_audio_for_primary_decode,
+                audio_np,
+                diagnostics["output_sample_rate"],
+                diagnostics,
+                purpose,
+            )
+            diagnostics["primary_decode_duration_seconds"] = round(primary_audio.size / float(diagnostics["output_sample_rate"]), 3)
+            diagnostics["prompt_override_applied"] = bool(str(prompt_override or "").strip())
+
+            fast_decode_enabled = diagnostics["stt_purpose"] != "wakeword" and (
+                int(CONFIG.get("stt_beam_size", 1)) > 1 or int(CONFIG.get("stt_best_of", 1)) > 1
+            )
+            whisper_options = _build_whisper_options(
+                selected_whisper_model,
+                prompt_override,
+                purpose=purpose,
+                fast_decode=fast_decode_enabled,
+            )
+            precise_whisper_options = whisper_options
+            diagnostics["resolved_initial_prompt"] = str(whisper_options.get("initial_prompt", "") or "").strip()
+            diagnostics["fast_decode_enabled"] = fast_decode_enabled
+            diagnostics["whisper_fp16"] = bool(whisper_options.get("fp16", False))
+            diagnostics["whisper_device"] = str(getattr(getattr(selected_whisper_model, "device", None), "type", "cpu"))
+
+            primary_result = await asyncio.to_thread(
+                lambda: selected_whisper_model.transcribe(primary_audio, **whisper_options)
+            )
+            primary_text = _normalize_stt_text(str(primary_result.get("text", "")).strip(), diagnostics)
+            primary_score = _score_transcription_result(primary_text, primary_result)
+            diagnostics["selected_pass"] = "original"
+            diagnostics["original_score"] = primary_score
+            diagnostics["original_avg_logprob"] = round(float(primary_result.get("avg_logprob", -2.0) or -2.0), 4)
+            diagnostics["original_no_speech_prob"] = round(float(primary_result.get("no_speech_prob", 1.0) or 1.0), 4)
+            diagnostics["original_compression_ratio"] = round(float(primary_result.get("compression_ratio", 3.0) or 3.0), 4)
+
+            best_text = primary_text
+            best_score = primary_score
+            best_pass = "original"
+            best_result = primary_result
+
+            if fast_decode_enabled and _should_retry_with_precise_decode(primary_text, primary_result, diagnostics, purpose=purpose):
+                diagnostics["precise_decode_attempted"] = True
+                precise_whisper_options = _build_whisper_options(
+                    selected_whisper_model,
+                    prompt_override,
+                    purpose=purpose,
+                    fast_decode=False,
+                )
+                precise_result = await asyncio.to_thread(
+                    lambda: selected_whisper_model.transcribe(primary_audio, **precise_whisper_options)
+                )
+                precise_text = _normalize_stt_text(str(precise_result.get("text", "")).strip(), diagnostics)
+                precise_score = _score_transcription_result(precise_text, precise_result)
+
+                diagnostics["precise_score"] = precise_score
+                diagnostics["precise_avg_logprob"] = round(float(precise_result.get("avg_logprob", -2.0) or -2.0), 4)
+                diagnostics["precise_no_speech_prob"] = round(float(precise_result.get("no_speech_prob", 1.0) or 1.0), 4)
+                diagnostics["precise_compression_ratio"] = round(float(precise_result.get("compression_ratio", 3.0) or 3.0), 4)
+
+                if precise_score >= best_score + 0.08 or (precise_text and not best_text):
+                    best_text = precise_text
+                    best_score = precise_score
+                    best_pass = "precise"
+                    best_result = precise_result
+            else:
+                diagnostics["precise_decode_attempted"] = False
+
+            if diagnostics["stt_purpose"] == "wakeword" and _should_retry_wakeword_decode(best_text, best_result, diagnostics):
+                diagnostics["wakeword_retry_attempted"] = True
+                retry_trim_diagnostics: Dict[str, Any] = {}
+                retry_audio = await asyncio.to_thread(
+                    lambda: _trim_to_speech_region(
+                        audio_np,
+                        diagnostics["output_sample_rate"],
+                        retry_trim_diagnostics,
+                        purpose=purpose,
+                        conservative=True,
+                    )
+                )
+                if retry_audio is None or getattr(retry_audio, "size", 0) == 0:
+                    retry_audio = audio_np
+
+                diagnostics["wakeword_retry_trimmed"] = bool(retry_trim_diagnostics.get("trimmed", False))
+                diagnostics["wakeword_retry_trim_start_seconds"] = round(float(retry_trim_diagnostics.get("trim_start_seconds", 0.0) or 0.0), 3)
+                diagnostics["wakeword_retry_trim_end_seconds"] = round(float(retry_trim_diagnostics.get("trim_end_seconds", 0.0) or 0.0), 3)
+                diagnostics["wakeword_retry_speech_threshold"] = round(float(retry_trim_diagnostics.get("speech_threshold", 0.0) or 0.0), 5)
+
+                wakeword_retry_options = _build_whisper_options(
+                    selected_whisper_model,
+                    prompt_override,
+                    purpose=purpose,
+                    fast_decode=False,
+                )
+                wakeword_retry_options["beam_size"] = max(2, min(3, int(CONFIG.get("stt_beam_size", 2) or 2)))
+                wakeword_retry_options["best_of"] = max(2, min(3, int(CONFIG.get("stt_best_of", 2) or 2)))
+
+                wakeword_retry_result = await asyncio.to_thread(
+                    lambda: selected_whisper_model.transcribe(retry_audio, **wakeword_retry_options)
+                )
+                wakeword_retry_text = _normalize_stt_text(str(wakeword_retry_result.get("text", "")).strip(), diagnostics)
+                wakeword_retry_score = _score_transcription_result(wakeword_retry_text, wakeword_retry_result)
+                wakeword_retry_match = _resolve_wakeword_phrase_match(wakeword_retry_text) if wakeword_retry_text else {}
+                current_wakeword_match = _resolve_wakeword_phrase_match(best_text) if best_text else {}
+
+                diagnostics["wakeword_retry_score"] = wakeword_retry_score
+                diagnostics["wakeword_retry_avg_logprob"] = round(float(wakeword_retry_result.get("avg_logprob", -2.0) or -2.0), 4)
+                diagnostics["wakeword_retry_no_speech_prob"] = round(float(wakeword_retry_result.get("no_speech_prob", 1.0) or 1.0), 4)
+                diagnostics["wakeword_retry_compression_ratio"] = round(float(wakeword_retry_result.get("compression_ratio", 3.0) or 3.0), 4)
+                diagnostics["wakeword_retry_match_mode"] = str(wakeword_retry_match.get("mode", "") or "")
+                diagnostics["wakeword_retry_matched_phrase"] = str(wakeword_retry_match.get("phrase", "") or "")
+
+                retry_strict_accept = bool(wakeword_retry_match.get("accepted", False))
+                current_strict_accept = bool(current_wakeword_match.get("accepted", False))
+                if (
+                    (retry_strict_accept and not current_strict_accept)
+                    or wakeword_retry_score >= best_score + 0.08
+                    or (wakeword_retry_text and not best_text)
+                ):
+                    best_text = wakeword_retry_text
+                    best_score = wakeword_retry_score
+                    best_pass = "wakeword_retry"
+                    best_result = wakeword_retry_result
+            else:
+                diagnostics["wakeword_retry_attempted"] = False
+
+            if _should_retry_with_enhanced_audio(best_text, best_result, purpose=purpose):
+                diagnostics["enhanced_attempted"] = True
+                try:
+                    enhanced_diagnostics = dict(diagnostics)
+                    enhanced_audio = await asyncio.to_thread(
+                        _enhance_audio_for_whisper,
+                        audio_np,
+                        diagnostics["output_sample_rate"],
+                        enhanced_diagnostics,
+                        purpose,
+                    )
+                    enhanced_result = await asyncio.to_thread(
+                        lambda: selected_whisper_model.transcribe(enhanced_audio, **precise_whisper_options)
+                    )
+                    enhanced_text = _normalize_stt_text(str(enhanced_result.get("text", "")).strip(), diagnostics)
+                    enhanced_score = _score_transcription_result(enhanced_text, enhanced_result)
+
+                    diagnostics["enhanced_score"] = enhanced_score
+                    diagnostics["enhanced_avg_logprob"] = round(float(enhanced_result.get("avg_logprob", -2.0) or -2.0), 4)
+                    diagnostics["enhanced_no_speech_prob"] = round(float(enhanced_result.get("no_speech_prob", 1.0) or 1.0), 4)
+                    diagnostics["enhanced_compression_ratio"] = round(float(enhanced_result.get("compression_ratio", 3.0) or 3.0), 4)
+                    diagnostics.update({
+                        key: value
+                        for key, value in enhanced_diagnostics.items()
+                        if key in {
+                            "trimmed",
+                            "speech_threshold",
+                            "trim_start_seconds",
+                            "trim_end_seconds",
+                            "denoise_applied",
+                            "denoise_error",
+                            "denoise_padding_samples",
+                            "noise_frames",
+                            "spectral_mask_mean",
+                            "enhanced_peak",
+                            "enhanced_rms",
+                            "enhanced_duration_seconds",
+                        }
+                    })
+
+                    if enhanced_score >= best_score + 0.1 or (enhanced_text and not best_text):
+                        best_text = enhanced_text
+                        best_score = enhanced_score
+                        best_pass = "enhanced"
+                        best_result = enhanced_result
+                except Exception as enhancement_exception:
+                    diagnostics["enhanced_error"] = str(enhancement_exception)
+                    diagnostics["denoise_applied"] = False
+            else:
+                diagnostics["enhanced_attempted"] = False
+
+            diagnostics["selected_pass"] = best_pass
+            diagnostics["selected_score"] = best_score
+            diagnostics["selected_avg_logprob"] = round(float(best_result.get("avg_logprob", -2.0) or -2.0), 4)
+            diagnostics["selected_no_speech_prob"] = round(float(best_result.get("no_speech_prob", 1.0) or 1.0), 4)
+            diagnostics["selected_compression_ratio"] = round(float(best_result.get("compression_ratio", 3.0) or 3.0), 4)
+            diagnostics["selected_text_length"] = len(best_text)
+            diagnostics["selected_text_preview"] = best_text[:24]
+            retry_recommended = best_score < 0.25 or (best_text and _count_cjk_characters(best_text) < max(1, len(best_text.replace(" ", "")) // 4))
+            diagnostics["retry_recommended"] = retry_recommended
+
+            should_reject, rejection_error = _should_reject_transcription(best_text, diagnostics, purpose=purpose)
+            diagnostics["rejected_transcription"] = should_reject
+            if should_reject:
+                if diagnostics["stt_purpose"] == "wakeword" and best_text:
+                    _record_wakeword_lexicon_observation(
+                        best_text,
+                        accepted=False,
+                        resolved_phrase=str(diagnostics.get("wakeword_matched_phrase", "") or "").strip() or None,
+                        resolved_kind=str(diagnostics.get("wakeword_match_kind", "") or "").strip() or None,
+                    )
+                return STTResult(
+                    error=rejection_error,
+                    provider=self.name,
+                    retry_recommended=True,
+                    error_code=STT_RETRYABLE_AUDIO_CODE,
+                    diagnostics=diagnostics,
+                )
+
+            if best_text:
+                if diagnostics["stt_purpose"] == "wakeword":
+                    _record_wakeword_lexicon_observation(
+                        best_text,
+                        accepted=True,
+                        resolved_phrase=str(diagnostics.get("wakeword_matched_phrase", "") or "").strip() or None,
+                        resolved_kind=str(diagnostics.get("wakeword_match_kind", "") or "").strip() or None,
+                    )
+                return STTResult(
+                    text=best_text,
+                    provider=self.name,
+                    retry_recommended=retry_recommended,
+                    diagnostics=diagnostics,
+                )
+
+            return STTResult(
+                error="No speech recognized",
+                provider=self.name,
+                error_code=STT_NO_SPEECH_CODE,
+                diagnostics=diagnostics,
+            )
+        except Exception as exception:
+            logging.exception("[STT] Local Whisper recognition failed")
+            return STTResult(error=f"STT error: {exception}", provider=self.name)
+
+
+class DashScopeSTTProvider(STTProvider):
+    name = "dashscope"
+
+    async def transcribe(
+        self,
+        audio_data: bytes,
+        prompt_override: Optional[str] = None,
+        purpose: Optional[str] = None,
+    ) -> STTResult:
+        diagnostics: Dict[str, Any] = {
+            "provider": self.name,
+            "fallback_provider": CONFIG["stt_fallback_provider"],
+            "fallback_used": False,
+            "cloud_model": CONFIG["stt_dashscope_model"],
+            "stt_purpose": str(purpose or "").strip().lower(),
+        }
+
+        api_key = str(CONFIG.get("dashscope_api_key", "")).strip()
+        if not api_key:
+            return STTResult(error="DashScope API Key 未配置", provider=self.name, diagnostics=diagnostics)
+
+        audio_base64 = base64.b64encode(audio_data).decode("ascii")
+        data_uri = f"data:audio/wav;base64,{audio_base64}"
+
+        guidance_text = (
+            "请将这段语音准确转写为简体中文。"
+            "如果环境嘈杂，请尽量提取真实说话内容，不要编造与音频无关的句子。"
+        )
+        if str(prompt_override or "").strip():
+            guidance_text = f"{guidance_text} 额外提示：{str(prompt_override).strip()}"
+
+        payload = {
+            "model": CONFIG["stt_dashscope_model"],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_audio", "input_audio": {"data": data_uri, "format": "wav"}},
+                        {"type": "text", "text": guidance_text},
+                    ],
+                }
+            ],
+        }
+
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+
+        try:
+            session = await get_http_session()
+            timeout_seconds = max(10, int(CONFIG["stt_dashscope_timeout_seconds"]))
+            async with session.post(
+                f"{CONFIG['dashscope_base_url']}/chat/completions",
+                headers=headers,
+                json=payload,
+                timeout=timeout_seconds,
+            ) as response:
+                response_text = await response.text()
+                diagnostics["http_status"] = response.status
+                diagnostics["request_bytes"] = len(audio_data)
+
+                if response.status != 200:
+                    return STTResult(
+                        error=f"DashScope STT API error {response.status}: {response_text}",
+                        provider=self.name,
+                        diagnostics=diagnostics,
+                    )
+
+                data = json.loads(response_text)
+                text = _extract_dashscope_stt_text(data)
+                diagnostics["response_id"] = str(data.get("id", "") or "")
+                diagnostics["retry_recommended"] = False
+                diagnostics["selected_text_length"] = len(text)
+
+                if text:
+                    return STTResult(text=text, provider=self.name, diagnostics=diagnostics)
+
+                return STTResult(error="DashScope 未返回可用转写结果", provider=self.name, diagnostics=diagnostics)
+        except Exception as exception:
+            logging.exception("[STT] DashScope recognition failed")
+            return STTResult(error=f"DashScope STT error: {exception}", provider=self.name, diagnostics=diagnostics)
+
+
+class DisabledFallbackProvider(STTProvider):
+    name = "none"
+
+    async def transcribe(
+        self,
+        audio_data: bytes,
+        prompt_override: Optional[str] = None,
+        purpose: Optional[str] = None,
+    ) -> STTResult:
+        del audio_data
+        del prompt_override
+        del purpose
+        return STTResult(error="No fallback STT provider configured", provider=self.name)
+
+
+def _get_stt_provider(provider_name: str) -> STTProvider:
+    normalized = (provider_name or "none").strip().lower()
+    if normalized in backend.stt_provider_cache:
+        return backend.stt_provider_cache[normalized]
+
+    if normalized == "local":
+        provider: STTProvider = LocalWhisperProvider()
+    elif normalized == "dashscope":
+        provider = DashScopeSTTProvider()
+    elif normalized in {"", "none"}:
+        provider = DisabledFallbackProvider()
+    else:
+        provider = DisabledFallbackProvider()
+
+    backend.stt_provider_cache[normalized] = provider
+    return provider
+
+
+async def recognize_speech(
+    audio_data: bytes,
+    prompt_override: Optional[str] = None,
+    purpose: Optional[str] = None,
+) -> STTResult:
+    """先走主 STT，再视结果与配置决定是否调用 fallback；合并诊断写入 last_stt_diagnostics。"""
+    primary_provider = _get_stt_provider(CONFIG["stt_provider"])
+    fallback_provider = _get_stt_provider(CONFIG["stt_fallback_provider"])
+
+    primary_result = await primary_provider.transcribe(audio_data, prompt_override=prompt_override, purpose=purpose)
+    primary_result.fallback_provider = fallback_provider.name
+    primary_result.diagnostics["fallback_provider"] = fallback_provider.name
+    primary_result.diagnostics["fallback_used"] = False
+    primary_result.diagnostics["fallback_trigger_reason"] = ""
+    primary_result.diagnostics["prompt_override_applied"] = bool(str(prompt_override or "").strip())
+    primary_result.diagnostics["stt_purpose"] = str(purpose or "").strip().lower()
+
+    should_try_fallback = False
+    if fallback_provider.name != "none":
+        if not primary_result.text:
+            should_try_fallback = True
+            primary_result.diagnostics["fallback_trigger_reason"] = "empty_primary_result"
+        elif primary_result.retry_recommended:
+            should_try_fallback = True
+            primary_result.diagnostics["fallback_trigger_reason"] = "low_confidence_primary_result"
+
+    if not should_try_fallback:
+        backend.last_stt_diagnostics = dict(primary_result.diagnostics)
+        return primary_result
+
+    fallback_result = await fallback_provider.transcribe(audio_data, prompt_override=prompt_override, purpose=purpose)
+    fallback_result.fallback_provider = fallback_provider.name
+    fallback_result.fallback_used = True
+    fallback_result.diagnostics["fallback_provider"] = fallback_provider.name
+    fallback_result.diagnostics["fallback_used"] = True
+    fallback_result.diagnostics["fallback_trigger_reason"] = primary_result.diagnostics["fallback_trigger_reason"]
+    fallback_result.diagnostics["prompt_override_applied"] = bool(str(prompt_override or "").strip())
+    fallback_result.diagnostics["stt_purpose"] = str(purpose or "").strip().lower()
+
+    if fallback_result.text:
+        backend.last_stt_diagnostics = dict(fallback_result.diagnostics)
+        return fallback_result
+
+    combined_error = primary_result.error or "STT failed"
+    if fallback_result.error:
+        combined_error = f"{combined_error}; fallback: {fallback_result.error}"
+
+    primary_result.error = combined_error
+    if not primary_result.error_code:
+        primary_result.error_code = fallback_result.error_code
+    backend.last_stt_diagnostics = dict(primary_result.diagnostics)
+    return primary_result
+
+
+def extract_chat_response_content(payload: Dict[str, Any]) -> str:
+    """从 OpenAI 兼容 ``chat/completions`` JSON 抽出 assistant 文本，支持 content 为 str 或 part 列表。"""
+    choices = payload.get("choices") if isinstance(payload, dict) else None
+    if not isinstance(choices, list) or not choices:
+        return ""
+
+    first_choice = choices[0] if isinstance(choices[0], dict) else {}
+    message = first_choice.get("message") if isinstance(first_choice, dict) else None
+    content = None
+
+    if isinstance(message, dict):
+        content = message.get("content")
+    elif isinstance(first_choice, dict):
+        content = first_choice.get("text")
+
+    if isinstance(content, str):
+        return content
+
+    if isinstance(content, list):
+        parts: List[str] = []
+        for item in content:
+            if isinstance(item, str):
+                stripped = item.strip()
+                if stripped:
+                    parts.append(stripped)
+                continue
+
+            if not isinstance(item, dict):
+                continue
+
+            text = item.get("text")
+            if text is None and isinstance(item.get("content"), str):
+                text = item.get("content")
+
+            stripped = str(text or "").strip()
+            if stripped:
+                parts.append(stripped)
+
+        return "\n".join(parts).strip()
+
+    return str(content or "").strip()
+
+
+async def chat_with_ai(
+    user_message: str,
+    model_id: Optional[str] = None,
+    thread_id: Optional[str] = None,
+    user_id: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[str], Optional[ChatProfile], Optional[str]]:
+    """Send a chat request using the selected profile."""
+    import aiohttp  # 导入模块 aiohttp
+
+    profile, config_error = resolve_chat_profile(model_id)
+    if config_error:
+        return None, config_error, None, infer_chat_error_code(config_error)
+
+    runtime_thread_id = ensure_runtime_thread_id(thread_id)
+    temperature, max_tokens = resolve_chat_generation_settings(user_message, profile)
+
+    payload = {
+        "model": profile.model,
+        "messages": build_chat_messages(user_message, profile, thread_id=runtime_thread_id),
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+    }
+
+    headers = {
+        "Authorization": f"Bearer {profile.api_key}",
+        "Content-Type": "application/json",
+    }
+
+    try:
+        session = await get_http_session()
+        async with session.post(
+            f"{profile.api_url}/chat/completions",
+            headers=headers,
+            json=payload,
+        ) as response:
+            response_text = await response.text()
+            if response.status != 200:
+                error_message = f"API error {response.status}: {response_text}"
+                return None, error_message, profile, infer_chat_error_code(error_message)
+
+            data = json.loads(response_text)
+            raw_response = extract_chat_response_content(data)
+            clean_response = sanitize_model_response(raw_response)
+            return clean_response or raw_response, None, profile, None
+    except asyncio.TimeoutError:
+        error_message = "Chat request timed out"
+        return None, error_message, profile, "chat_timeout"
+    except aiohttp.ClientError as exception:
+        error_message = f"Chat request failed: {exception}"
+        return None, error_message, profile, infer_chat_error_code(error_message)
+    except Exception as exception:
+        logging.exception("[Chat] Request failed")
+        error_message = str(exception)
+        return None, error_message, profile, infer_chat_error_code(error_message)
+
+
+async def _execute_command_local(command: str) -> Tuple[bool, str]:
+    """Execute a shell command and return stdout/stderr."""
+    try:
+        process = await asyncio.create_subprocess_shell(
+            command,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await process.communicate()
+
+        output = stdout.decode(errors="replace").strip()
+        error_output = stderr.decode(errors="replace").strip()
+
+        if process.returncode == 0:
+            return True, output or "Command completed."
+
+        return False, error_output or output or f"Command failed with exit code {process.returncode}"
+    except Exception as exception:
+        logging.exception("[Command] Execution failed")
+        return False, str(exception)
+
+
+async def _open_application_local(app_name: str) -> Tuple[bool, str]:
+    """Open an application, file, or registered protocol."""
+    try:
+        if sys.platform.startswith("win"):
+            subprocess.Popen(["cmd", "/c", "start", "", app_name], shell=False)
+        else:
+            subprocess.Popen([app_name], shell=False)
+        return True, f"Opened: {app_name}"
+    except Exception as exception:
+        logging.exception("[Open] Failed to open application")
+        return False, str(exception)
+
+
+async def _open_url_local(url: str) -> Tuple[bool, str]:
+    """Open URL in browser."""
+    try:
+        normalized_url = url.strip()
+        if not normalized_url.startswith(("http://", "https://")):
+            normalized_url = "https://" + normalized_url
+
+        opened = webbrowser.open(normalized_url)
+        if not opened:
+            return False, f"Browser refused to open: {normalized_url}"
+
+        return True, f"Opened: {normalized_url}"
+    except Exception as exception:
+        logging.exception("[URL] Failed to open url")
+        return False, str(exception)
+
+
+async def _open_folder_local(path: str) -> Tuple[bool, str]:
+    """Open folder in file explorer."""
+    try:
+        normalized_path = os.path.abspath(os.path.expandvars(os.path.expanduser(path.strip())))
+        if not os.path.exists(normalized_path):
+            return False, f"Folder not found: {normalized_path}"
+
+        if sys.platform.startswith("win"):
+            os.startfile(normalized_path)  # type: ignore[attr-defined]
+        else:
+            subprocess.Popen(["xdg-open", normalized_path], shell=False)
+        return True, f"Opened: {normalized_path}"
+    except Exception as exception:
+        logging.exception("[Folder] Failed to open folder")
+        return False, str(exception)
+
+
+async def queue_or_execute_action(
+    action_type: str,
+    value: str,
+    local_handler,
+    *,
+    payload: Optional[Dict[str, Any]] = None,
+    device_id: Optional[str] = None,
+    requested_by: Optional[str] = None,
+    thread_id: Optional[str] = None,
+) -> Tuple[bool, str]:
+    if is_executor_enabled():
+        resolved_device_id = resolve_executor_device_id(device_id)
+        if not resolved_device_id:
+            return False, "Executor is enabled but executor_default_device_id is not configured."
+
+        task = RUNTIME.enqueue_executor_task(
+            device_id=resolved_device_id,
+            action_type=action_type,
+            value=value,
+            payload=payload,
+            requested_by=requested_by,
+            thread_id=thread_id,
+        )
+        return build_executor_queue_result(task, action_type, value)
+
+    return await local_handler(value)
+
+
+async def execute_command(
+    command: str,
+    device_id: Optional[str] = None,
+    requested_by: Optional[str] = None,
+    thread_id: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Execute a shell command locally or queue it for the configured remote executor."""
+    return await queue_or_execute_action(
+        "command",
+        command,
+        _execute_command_local,
+        device_id=device_id,
+        requested_by=requested_by,
+        thread_id=thread_id,
+    )
+
+
+async def open_application(
+    app_name: str,
+    device_id: Optional[str] = None,
+    requested_by: Optional[str] = None,
+    thread_id: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Open an application locally or queue it for the configured remote executor."""
+    return await queue_or_execute_action(
+        "open_application",
+        app_name,
+        _open_application_local,
+        device_id=device_id,
+        requested_by=requested_by,
+        thread_id=thread_id,
+    )
+
+
+async def open_url(
+    url: str,
+    device_id: Optional[str] = None,
+    requested_by: Optional[str] = None,
+    thread_id: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Open a URL locally or queue it for the configured remote executor."""
+    return await queue_or_execute_action(
+        "open_url",
+        url,
+        _open_url_local,
+        device_id=device_id,
+        requested_by=requested_by,
+        thread_id=thread_id,
+    )
+
+
+async def open_folder(
+    path: str,
+    device_id: Optional[str] = None,
+    requested_by: Optional[str] = None,
+    thread_id: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Open a folder locally or queue it for the configured remote executor."""
+    return await queue_or_execute_action(
+        "open_folder",
+        path,
+        _open_folder_local,
+        device_id=device_id,
+        requested_by=requested_by,
+        thread_id=thread_id,
+    )
+
+
+def extract_tagged_commands(text: str, tag: str, handler):
+    pattern = re.compile(rf"\[{tag}:(.*?)\]", re.IGNORECASE | re.DOTALL)
+    results = []
+    cleaned_text = text
+
+    while True:
+        match = pattern.search(cleaned_text)
+        if not match:
+            break
+
+        value = match.group(1).strip()
+        results.append((tag.lower(), value, handler(value)))
+        cleaned_text = cleaned_text[: match.start()] + cleaned_text[match.end() :]
+
+    return cleaned_text, results
+
+
+def parse_commands(text: str):
+    """解析模型回复中的 [CMD:...]、[OPEN:...] 等标签；返回净文本与待执行协程列表。"""
+    remaining = text or ""
+    results = []
+
+    remaining, parsed = extract_tagged_commands(remaining, "CMD", execute_command)
+    results.extend(parsed)
+    remaining, parsed = extract_tagged_commands(remaining, "OPEN", open_application)
+    results.extend(parsed)
+    remaining, parsed = extract_tagged_commands(remaining, "URL", open_url)
+    results.extend(parsed)
+    remaining, parsed = extract_tagged_commands(remaining, "FOLDER", open_folder)
+    results.extend(parsed)
+
+    return sanitize_model_response(remaining), results
+
+
+async def execute_parsed_commands(results):
+    """Execute parsed commands and collect results."""
+    command_results = []
+
+    for cmd_type, cmd_value, coroutine in results:
+        try:
+            success, output = await coroutine
+        except Exception as exception:
+            success, output = False, str(exception)
+
+        command_results.append(
+            {
+                "type": cmd_type,
+                "value": cmd_value,
+                "success": success,
+                "output": output,
+            }
+        )
+
+    return command_results
+
+
+async def read_uploaded_audio(
+    request: RequestAdapter,
+) -> Tuple[Optional[bytes], Optional[str], Optional[str], Optional[str], Optional[str], Optional[str], Optional[str]]:
+    try:
+        reader = await request.multipart()
+    except Exception as exception:
+        return None, None, None, None, None, None, f"Invalid multipart request: {exception}"
+
+    audio_data: Optional[bytes] = None
+    model_id: Optional[str] = None
+    thread_id: Optional[str] = None
+    user_id: Optional[str] = None
+    stt_prompt: Optional[str] = None
+    stt_purpose: Optional[str] = None
+
+    while True:
+        field = await reader.next()
+        if field is None:
+            if audio_data is None:
+                return None, model_id, thread_id, user_id, stt_prompt, stt_purpose, "No audio data"
+            return audio_data, model_id, thread_id, user_id, stt_prompt, stt_purpose, None
+
+        if field.name == "file":
+            audio_data = await field.read()
+            continue
+
+        if field.name in {"modelId", "model_id"}:
+            model_id = (await field.text()).strip() or None
+            continue
+
+        if field.name in {"threadId", "thread_id"}:
+            thread_id = (await field.text()).strip() or None
+            continue
+
+        if field.name in {"userId", "user_id"}:
+            user_id = (await field.text()).strip() or None
+            continue
+
+        if field.name in {"sttPrompt", "stt_prompt", "initialPrompt", "initial_prompt"}:
+            stt_prompt = (await field.text()).strip() or None
+            continue
+
+        if field.name in {"sttPurpose", "stt_purpose"}:
+            stt_purpose = (await field.text()).strip().lower() or None
+            continue
+
+        await field.read(decode=False)
+
+
+async def health_check(_request: RequestAdapter) -> Response:
+    """聚合进程健康状态：配置路径、Chat/Agent/STT、待确认命令队列等。"""
+    default_profile = CHAT_PROFILES.get(DEFAULT_CHAT_PROFILE_ID)
+    default_agent_profile = CHAT_PROFILES.get(DEFAULT_AGENT_CHAT_PROFILE_ID)
+    agent_status = get_agent_status()
+    pending_confirmations = list_pending_command_confirmations()
+    runtime_snapshot = RUNTIME.capabilities_snapshot()
+    return JSONResponse(
+        {
+            "status": "ok",
+            "service": "DesktopAI Backend",
+            "ready": True,
+            "whisper_loaded": backend.whisper_model is not None,
+            "chat_configured": is_chat_configured(),
+            "config_exists": CONFIG_PATH.exists(),
+            "config_path": str(CONFIG_PATH),
+            "configuration_error": get_configuration_error(),
+            "chat_model": default_profile.model if default_profile else CONFIG["chat_model"],
+            "chat_model_id": default_profile.profile_id if default_profile else "",
+            "chat_model_name": default_profile.name if default_profile else "",
+            "agent_model_id": default_agent_profile.profile_id if default_agent_profile else "",
+            "agent_model_name": default_agent_profile.name if default_agent_profile else "",
+            "available_chat_models": len(CHAT_PROFILES),
+            "whisper_model": backend.loaded_whisper_model_name or CONFIG["whisper_model"],
+            "configured_whisper_model": CONFIG["whisper_model"],
+            "stt_provider": CONFIG["stt_provider"],
+            "stt_fallback_provider": CONFIG["stt_fallback_provider"],
+            "dashscope_configured": is_dashscope_configured(),
+            "stt_dashscope_model": CONFIG["stt_dashscope_model"],
+            "last_stt_diagnostics": backend.last_stt_diagnostics,
+            "agent_enabled": agent_status.get("enabled", False),
+            "agent_available": agent_status.get("available", False),
+            "agent_dependencies_installed": agent_status.get("dependencies_installed", False),
+            "agent_reason": agent_status.get("reason", ""),
+            "pending_agent_confirmations": len(pending_confirmations),
+            "wakeword_whisper_loaded": backend.wakeword_whisper_model is not None,
+            "wakeword_whisper_model": backend.loaded_wakeword_whisper_model_name or get_configured_wakeword_whisper_model(),
+            "configured_wakeword_whisper_model": get_configured_wakeword_whisper_model(),
+            "runtime": runtime_snapshot,
+            "runtime_store_ready": runtime_snapshot["storage"]["ready"],
+            "runtime_db_path": runtime_snapshot["storage"]["path"],
+            "tts_available": runtime_snapshot["tts"]["available"],
+            "tts_provider": runtime_snapshot["tts"]["provider"],
+            "executor_enabled": runtime_snapshot["executor"]["enabled"],
+            "executor_default_device_id": runtime_snapshot["executor"]["default_device_id"],
+            "executor_pending_count": runtime_snapshot["executor"]["pending_count"],
+        }
+    )
+
+
+async def runtime_capabilities_route(_request: RequestAdapter) -> Response:
+    return json_success({"runtime": RUNTIME.capabilities_snapshot()})
+
+
+async def history_sessions_route(request: RequestAdapter) -> Response:
+    try:
+        limit = parse_non_negative_query_int(request.query.get("limit"), 30)
+        offset = parse_non_negative_query_int(request.query.get("offset"), 0)
+    except ValueError:
+        return json_error("limit 和 offset 必须是非负整数", status=400)
+
+    sessions = RUNTIME.list_conversation_sessions(limit=limit, offset=offset)
+    total = RUNTIME.count_conversation_sessions()
+    return json_success(
+        {
+            "sessions": sessions,
+            "limit": limit,
+            "offset": offset,
+            "total": total,
+        }
+    )
+
+
+async def history_messages_route(request: RequestAdapter) -> Response:
+    raw_thread_id = str(request.query.get("thread_id") or request.query.get("threadId") or "").strip()
+    if not raw_thread_id:
+        return json_error("thread_id is required", status=400)
+    thread_id = ensure_runtime_thread_id(raw_thread_id)
+
+    try:
+        limit = parse_non_negative_query_int(request.query.get("limit"), 0)
+    except ValueError:
+        return json_error("limit 必须是非负整数", status=400)
+
+    messages = RUNTIME.list_conversation_messages(thread_id=thread_id, limit=limit)
+    total = RUNTIME.count_thread_messages(thread_id)
+    return json_success(
+        {
+            "thread_id": thread_id,
+            "messages": messages,
+            "limit": limit,
+            "total": total,
+        }
+    )
+
+
+async def tts_route(request: RequestAdapter) -> Response:
+    try:
+        data = await request.json()
+    except Exception as exception:
+        return json_error(f"Invalid JSON body: {exception}", status=400)
+
+    text = str(data.get("text", "")).strip()
+    voice, _include_tts, response_mode, tts_options = parse_tts_request_options(data)
+    thread_id = ensure_runtime_thread_id(str(data.get("threadId", data.get("thread_id", ""))).strip() or None)
+    user_id = str(data.get("userId", data.get("user_id", ""))).strip() or None
+    if not text:
+        return json_error("text is required", status=400)
+
+    try:
+        result = await RUNTIME.tts_service.synthesize(
+            text,
+            voice=voice,
+            thread_id=thread_id,
+            user_id=user_id,
+            options=tts_options,
+        )
+    except TTSServiceUnavailableError as exception:
+        return json_error(str(exception), status=501, code="tts_not_configured")
+    except Exception as exception:
+        logging.exception("[TTS] Request failed")
+        return json_error(str(exception), status=500, code="tts_request_failed")
+
+    if response_mode == "binary":
+        return Response(
+            content=result.audio_bytes,
+            media_type=f"audio/{result.audio_format}",
+            headers={
+                "X-TTS-Voice": voice or RUNTIME.tts_service.default_voice,
+                "X-TTS-Thread-Id": thread_id,
+                "X-TTS-Duration-Seconds": str(result.duration_seconds or ""),
+            },
+        )
+
+    return json_success(
+        {
+            **result.to_payload(),
+            "thread_id": thread_id,
+            "voice": voice or RUNTIME.tts_service.default_voice,
+        }
+    )
+
+
+async def stt_route(request: RequestAdapter) -> Response:
+    audio_data, _model_id, _thread_id, _user_id, stt_prompt, stt_purpose, error = await read_uploaded_audio(request)
+    if error:
+        return json_error(error, status=400)
+
+    result = await recognize_speech(audio_data, prompt_override=stt_prompt, purpose=stt_purpose)
+    if result.error:
+        return json_error(result.error, status=stt_error_status(result), code=stt_error_code(result))
+
+    payload: Dict[str, Any] = {
+        "text": result.text,
+        "stt_provider": result.provider,
+        "stt_fallback_provider": result.fallback_provider,
+    }
+    if CONFIG["stt_debug_enabled"]:
+        payload["diagnostics"] = result.diagnostics
+
+    return json_success(payload)
+
+
+async def chat_route(request: RequestAdapter) -> Response:
+    try:
+        data = await request.json()
+    except Exception as exception:
+        return json_error(f"Invalid JSON body: {exception}", status=400)
+
+    message = str(data.get("message", "")).strip()
+    model_id = str(data.get("modelId", data.get("model_id", ""))).strip() or None
+    thread_id = ensure_runtime_thread_id(str(data.get("threadId", data.get("thread_id", ""))).strip() or None)
+    user_id = str(data.get("userId", data.get("user_id", ""))).strip() or None
+    voice, include_tts, _response_mode, tts_options = parse_tts_request_options(data)
+    if not message:
+        return json_error("Message is required", status=400)
+
+    response, error, profile, error_code = await chat_with_ai(
+        message,
+        model_id=model_id,
+        thread_id=thread_id,
+        user_id=user_id,
+    )
+    if error:
+        return json_error(
+            error,
+            status=503 if get_configuration_error(model_id) == error else 500,
+            code=error_code,
+        )
+
+    clean_response, parsed_commands = parse_commands(response)
+    visible_response = clean_response or "……"
+    persist_conversation_turn(
+        profile.profile_id if profile else model_id or DEFAULT_CHAT_PROFILE_ID,
+        thread_id,
+        message,
+        visible_response,
+        user_id=user_id,
+        model_id=profile.profile_id if profile else model_id or DEFAULT_CHAT_PROFILE_ID,
+        source="chat",
+        metadata={"provider": profile.provider if profile else "", "route": "/chat"},
+    )
+    command_results = await execute_parsed_commands(parsed_commands) if parsed_commands else []
+    tts_payload = None
+    tts_error = None
+    if include_tts:
+        tts_payload, tts_error = await synthesize_optional_tts(
+            visible_response,
+            voice=voice,
+            thread_id=thread_id,
+            user_id=user_id,
+            options=tts_options,
+        )
+
+    response_payload: Dict[str, Any] = {
+        "response": visible_response,
+        "commands": command_results,
+        "model_id": profile.profile_id if profile else model_id or DEFAULT_CHAT_PROFILE_ID,
+        "model_name": profile.name if profile else "",
+        "thread_id": thread_id,
+    }
+    if tts_payload is not None:
+        response_payload["tts"] = tts_payload
+    if tts_error:
+        response_payload["tts_error"] = tts_error
+    return json_success(response_payload)
+
+
+async def agent_chat_route(request: RequestAdapter) -> Response:
+    try:
+        data = await request.json()
+    except Exception as exception:
+        return json_error(f"Invalid JSON body: {exception}", status=400)
+
+    message = str(data.get("message", "")).strip()
+    model_id = str(data.get("modelId", data.get("model_id", ""))).strip() or None
+    thread_id = ensure_runtime_thread_id(str(data.get("threadId", data.get("thread_id", ""))).strip() or None)
+    user_id = str(data.get("userId", data.get("user_id", ""))).strip() or None
+    voice, include_tts, _response_mode, tts_options = parse_tts_request_options(data)
+    if not message:
+        return json_error("Message is required", status=400)
+
+    agent_status = get_agent_status(model_id=model_id)
+    if not agent_status.get("available", False):
+        return json_error(agent_status.get("reason", "Experimental LangGraph agent is unavailable."), status=503)
+
+    try:
+        result = await AGENT_RUNTIME.run(
+            message,
+            model_id=model_id,
+            thread_id=thread_id,
+            user_id=user_id,
+        )
+    except Exception as exception:
+        logging.exception("[Agent] Chat request failed")
+        return json_error(str(exception), status=500)
+
+    assistant_response = sanitize_model_response(result.response)
+    resolved_thread_id = ensure_runtime_thread_id(result.thread_id or thread_id)
+    persist_conversation_turn(
+        profile_id=result.model_id or model_id or DEFAULT_CHAT_PROFILE_ID,
+        thread_id=resolved_thread_id,
+        user_message=message,
+        assistant_message=assistant_response,
+        user_id=user_id,
+        model_id=result.model_id,
+        source="agent_chat",
+        metadata={"route": "/agent/chat", "agent_mode": "langgraph"},
+    )
+    tts_payload = None
+    tts_error = None
+    if include_tts:
+        tts_payload, tts_error = await synthesize_optional_tts(
+            assistant_response,
+            voice=voice,
+            thread_id=resolved_thread_id,
+            user_id=user_id,
+            options=tts_options,
+        )
+
+    response_payload = {
+        "response": assistant_response,
+        "commands": result.commands,
+        "model_id": result.model_id,
+        "model_name": result.model_name,
+        "thread_id": resolved_thread_id,
+        "agent_mode": "langgraph",
+    }
+    if tts_payload is not None:
+        response_payload["tts"] = tts_payload
+    if tts_error:
+        response_payload["tts_error"] = tts_error
+    return json_success(response_payload)
+
+
+async def one_shot_route(request: RequestAdapter) -> Response:
+    audio_data, model_id, thread_id, user_id, _stt_prompt, _stt_purpose, error = await read_uploaded_audio(request)
+    if error:
+        return json_error(error, status=400)
+
+    thread_id = ensure_runtime_thread_id(thread_id)
+    stt_result = await recognize_speech(audio_data)
+    if stt_result.error:
+        return json_error(
+            f"STT error: {stt_result.error}",
+            status=stt_error_status(stt_result),
+            code=stt_error_code(stt_result),
+        )
+    if not stt_result.text:
+        return json_error("No speech recognized", status=400, code=STT_NO_SPEECH_CODE)
+
+    response, error, profile, error_code = await chat_with_ai(
+        stt_result.text,
+        model_id=model_id,
+        thread_id=thread_id,
+        user_id=user_id,
+    )
+    if error:
+        return json_error(
+            f"Chat error: {error}",
+            status=503 if get_configuration_error(model_id) == error else 500,
+            code=error_code,
+        )
+
+    clean_response, parsed_commands = parse_commands(response)
+    visible_response = clean_response or "……"
+    persist_conversation_turn(
+        profile.profile_id if profile else model_id or DEFAULT_CHAT_PROFILE_ID,
+        thread_id,
+        stt_result.text,
+        visible_response,
+        user_id=user_id,
+        model_id=profile.profile_id if profile else model_id or DEFAULT_CHAT_PROFILE_ID,
+        source="one_shot",
+        metadata={
+            "provider": profile.provider if profile else "",
+            "route": "/one_shot",
+            "stt_provider": stt_result.provider,
+            "stt_fallback_provider": stt_result.fallback_provider,
+        },
+    )
+    command_results = await execute_parsed_commands(parsed_commands) if parsed_commands else []
+    tts_payload, tts_error = await synthesize_optional_tts(
+        visible_response,
+        voice=None,
+        thread_id=thread_id,
+        user_id=user_id,
+    )
+
+    response_payload = {
+        "text": stt_result.text,
+        "response": visible_response,
+        "commands": command_results,
+        "model_id": profile.profile_id if profile else model_id or DEFAULT_CHAT_PROFILE_ID,
+        "model_name": profile.name if profile else "",
+        "thread_id": thread_id,
+        "stt_provider": stt_result.provider,
+        "stt_fallback_provider": stt_result.fallback_provider,
+        "diagnostics": stt_result.diagnostics if CONFIG["stt_debug_enabled"] else None,
+    }
+    if tts_payload is not None:
+        response_payload["tts"] = tts_payload
+    if tts_error:
+        response_payload["tts_error"] = tts_error
+    return json_success(response_payload)
+
+
+async def agent_one_shot_route(request: RequestAdapter) -> Response:
+    audio_data, model_id, thread_id, user_id, _stt_prompt, _stt_purpose, error = await read_uploaded_audio(request)
+    if error:
+        return json_error(error, status=400)
+
+    thread_id = ensure_runtime_thread_id(thread_id)
+    agent_status = get_agent_status(model_id=model_id)
+    if not agent_status.get("available", False):
+        return json_error(agent_status.get("reason", "Experimental LangGraph agent is unavailable."), status=503)
+
+    stt_result = await recognize_speech(audio_data)
+    if stt_result.error:
+        return json_error(
+            f"STT error: {stt_result.error}",
+            status=stt_error_status(stt_result),
+            code=stt_error_code(stt_result),
+        )
+    if not stt_result.text:
+        return json_error("No speech recognized", status=400, code=STT_NO_SPEECH_CODE)
+
+    try:
+        result = await AGENT_RUNTIME.run(
+            stt_result.text,
+            model_id=model_id,
+            thread_id=thread_id,
+            user_id=user_id,
+        )
+    except Exception as exception:
+        logging.exception("[Agent] One-shot request failed")
+        return json_error(str(exception), status=500)
+
+    assistant_response = sanitize_model_response(result.response)
+    resolved_thread_id = ensure_runtime_thread_id(result.thread_id or thread_id)
+    persist_conversation_turn(
+        profile_id=result.model_id or model_id or DEFAULT_CHAT_PROFILE_ID,
+        thread_id=resolved_thread_id,
+        user_message=stt_result.text,
+        assistant_message=assistant_response,
+        user_id=user_id,
+        model_id=result.model_id,
+        source="agent_one_shot",
+        metadata={
+            "route": "/agent/one_shot",
+            "agent_mode": "langgraph",
+            "stt_provider": stt_result.provider,
+            "stt_fallback_provider": stt_result.fallback_provider,
+        },
+    )
+    tts_payload, tts_error = await synthesize_optional_tts(
+        assistant_response,
+        voice=None,
+        thread_id=resolved_thread_id,
+        user_id=user_id,
+    )
+
+    response_payload = {
+        "text": stt_result.text,
+        "response": assistant_response,
+        "commands": result.commands,
+        "model_id": result.model_id,
+        "model_name": result.model_name,
+        "thread_id": resolved_thread_id,
+        "agent_mode": "langgraph",
+        "stt_provider": stt_result.provider,
+        "stt_fallback_provider": stt_result.fallback_provider,
+        "diagnostics": stt_result.diagnostics if CONFIG["stt_debug_enabled"] else None,
+    }
+    if tts_payload is not None:
+        response_payload["tts"] = tts_payload
+    if tts_error:
+        response_payload["tts_error"] = tts_error
+    return json_success(response_payload)
+
+
+async def agent_pending_commands_route(_request: RequestAdapter) -> Response:
+    return json_success({"pending": list_pending_command_confirmations()})
+
+
+async def agent_request_command_route(request: RequestAdapter) -> Response:
+    try:
+        data = await request.json()
+    except Exception as exception:
+        return json_error(f"Invalid JSON body: {exception}", status=400)
+
+    command = str(data.get("command", "")).strip()
+    if not command:
+        return json_error("command is required", status=400)
+
+    confirmation = create_pending_command_confirmation(command)
+    return json_success(
+        {
+            "request_id": confirmation.request_id,
+            "command": confirmation.command,
+            "approved": False,
+            "executed": False,
+            "expires_at_unix": confirmation.expires_at_unix,
+        }
+    )
+
+
+async def agent_confirm_command_route(request: RequestAdapter) -> Response:
+    try:
+        data = await request.json()
+    except Exception as exception:
+        return json_error(f"Invalid JSON body: {exception}", status=400)
+
+    request_id = str(data.get("requestId", data.get("request_id", ""))).strip()
+    if not request_id:
+        return json_error("requestId is required", status=400)
+
+    confirmation = consume_pending_command_confirmation(request_id)
+    if confirmation is None:
+        return json_error("Pending command not found or expired", status=404)
+
+    success, output = await execute_command(confirmation.command)
+    return JSONResponse(
+        {
+            "success": success,
+            "request_id": confirmation.request_id,
+            "command": confirmation.command,
+            "approved": True,
+            "executed": True,
+            "output": output,
+        }
+    )
+
+
+async def agent_reject_command_route(request: RequestAdapter) -> Response:
+    try:
+        data = await request.json()
+    except Exception as exception:
+        return json_error(f"Invalid JSON body: {exception}", status=400)
+
+    request_id = str(data.get("requestId", data.get("request_id", ""))).strip()
+    if not request_id:
+        return json_error("requestId is required", status=400)
+
+    confirmation = reject_pending_command_confirmation(request_id)
+    if confirmation is None:
+        return json_error("Pending command not found or expired", status=404)
+
+    return json_success(
+        {
+            "request_id": confirmation.request_id,
+            "command": confirmation.command,
+            "approved": False,
+            "executed": False,
+            "message": "Pending agent command was rejected.",
+        }
+    )
+
+
+async def executor_register_route(request: RequestAdapter) -> Response:
+    if not is_executor_enabled():
+        return json_error("Executor bridge is disabled.", status=503, code="executor_disabled")
+
+    try:
+        data = await request.json()
+    except Exception as exception:
+        return json_error(f"Invalid JSON body: {exception}", status=400)
+
+    registration_error = verify_executor_registration_token(request, data)
+    if registration_error is not None:
+        return registration_error
+
+    device_id = str(data.get("deviceId", data.get("device_id", ""))).strip()
+    device_token = get_request_token(request, data, "X-Executor-Device-Token", "deviceToken", "device_token")
+    display_name = str(data.get("displayName", data.get("display_name", ""))).strip() or device_id
+    platform_name = str(data.get("platform", "")).strip() or "windows"
+    capabilities = data.get("capabilities") if isinstance(data.get("capabilities"), list) else []
+    metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+    if not device_id:
+        return json_error("deviceId is required", status=400)
+    if not device_token:
+        return json_error("deviceToken is required", status=400)
+
+    device = RUNTIME.register_executor_device(
+        device_id=device_id,
+        display_name=display_name,
+        platform=platform_name,
+        token_hash=hash_auth_token(device_token),
+        capabilities=[str(item).strip() for item in capabilities if str(item).strip()],
+        metadata=metadata,
+    )
+    if not device:
+        return json_error("Failed to register executor device.", status=500, code="executor_register_failed")
+
+    return json_success(
+        {
+            "device": device,
+            "lease_seconds": CONFIG["executor_lease_seconds"],
+            "default_device_id": CONFIG["executor_default_device_id"],
+        }
+    )
+
+
+async def executor_pending_route(request: RequestAdapter) -> Response:
+    if not is_executor_enabled():
+        return json_error("Executor bridge is disabled.", status=503, code="executor_disabled")
+
+    try:
+        data = await request.json()
+    except Exception as exception:
+        return json_error(f"Invalid JSON body: {exception}", status=400)
+
+    device, auth_error = authenticate_executor_device(request, data)
+    if auth_error is not None:
+        return auth_error
+
+    try:
+        limit = max(1, min(parse_non_negative_query_int(str(data.get("limit", 10)), 10), 50))
+    except ValueError:
+        return json_error("limit must be a non-negative integer", status=400)
+
+    tasks = RUNTIME.claim_executor_tasks(
+        device_id=device["device_id"],
+        limit=limit,
+        lease_seconds=CONFIG["executor_lease_seconds"],
+    )
+    return json_success(
+        {
+            "device": device,
+            "pending": tasks,
+            "lease_seconds": CONFIG["executor_lease_seconds"],
+        }
+    )
+
+
+async def executor_result_route(request: RequestAdapter) -> Response:
+    if not is_executor_enabled():
+        return json_error("Executor bridge is disabled.", status=503, code="executor_disabled")
+
+    try:
+        data = await request.json()
+    except Exception as exception:
+        return json_error(f"Invalid JSON body: {exception}", status=400)
+
+    device, auth_error = authenticate_executor_device(request, data)
+    if auth_error is not None:
+        return auth_error
+
+    request_id = str(data.get("requestId", data.get("request_id", ""))).strip()
+    if not request_id:
+        return json_error("requestId is required", status=400)
+
+    success = parse_bool(data.get("success"), False)
+    output = str(data.get("output", "")).strip()
+    result_payload = data.get("result") if isinstance(data.get("result"), dict) else {}
+    task = RUNTIME.complete_executor_task(
+        request_id=request_id,
+        device_id=device["device_id"],
+        success=success,
+        output=output,
+        result=result_payload,
+    )
+    if not task:
+        return json_error("Executor task not found.", status=404, code="executor_task_not_found")
+
+    return json_success({"task": task})
+
+
+async def executor_devices_route(request: RequestAdapter) -> Response:
+    client_token_error = verify_executor_client_token(request)
+    if client_token_error is not None:
+        return client_token_error
+
+    return json_success(
+        {
+            "enabled": is_executor_enabled(),
+            "default_device_id": CONFIG["executor_default_device_id"],
+            "devices": RUNTIME.list_executor_devices(limit=50),
+            "pending_count": RUNTIME.count_executor_tasks(status="pending"),
+            "claimed_count": RUNTIME.count_executor_tasks(status="claimed"),
+        }
+    )
+
+
+async def command_route(request: RequestAdapter) -> Response:
+    try:
+        data = await request.json()
+    except Exception as exception:
+        return json_error(f"Invalid JSON body: {exception}", status=400)
+
+    client_token_error = verify_executor_client_token(request, data)
+    if client_token_error is not None:
+        return client_token_error
+
+    command = str(data.get("command", "")).strip()
+    if not command:
+        return json_error("Command is required", status=400)
+
+    device_id = str(data.get("deviceId", data.get("device_id", ""))).strip() or None
+    thread_id = str(data.get("threadId", data.get("thread_id", ""))).strip() or None
+    requested_by = str(data.get("requestedBy", data.get("requested_by", ""))).strip() or None
+
+    success, output = await execute_command(
+        command,
+        device_id=device_id,
+        requested_by=requested_by,
+        thread_id=thread_id,
+    )
+    return JSONResponse(
+        {
+            "success": success,
+            "output": output,
+            "queued": bool(is_executor_enabled()),
+            "device_id": resolve_executor_device_id(device_id) if is_executor_enabled() else "",
+        }
+    )
+
+
+async def open_route(request: RequestAdapter) -> Response:
+    try:
+        data = await request.json()
+    except Exception as exception:
+        return json_error(f"Invalid JSON body: {exception}", status=400)
+
+    client_token_error = verify_executor_client_token(request, data)
+    if client_token_error is not None:
+        return client_token_error
+
+    app = str(data.get("app", "")).strip()
+    if not app:
+        return json_error("App name is required", status=400)
+
+    device_id = str(data.get("deviceId", data.get("device_id", ""))).strip() or None
+    thread_id = str(data.get("threadId", data.get("thread_id", ""))).strip() or None
+    requested_by = str(data.get("requestedBy", data.get("requested_by", ""))).strip() or None
+
+    success, output = await open_application(
+        app,
+        device_id=device_id,
+        requested_by=requested_by,
+        thread_id=thread_id,
+    )
+    return JSONResponse(
+        {
+            "success": success,
+            "output": output,
+            "queued": bool(is_executor_enabled()),
+            "device_id": resolve_executor_device_id(device_id) if is_executor_enabled() else "",
+        }
+    )
+
+
+async def system_info_route(_request: RequestAdapter) -> Response:
+    import datetime  # 导入模块 datetime
+    import platform  # 导入模块 platform
+
+    default_profile = CHAT_PROFILES.get(DEFAULT_CHAT_PROFILE_ID)
+    default_agent_profile = CHAT_PROFILES.get(DEFAULT_AGENT_CHAT_PROFILE_ID)
+    agent_status = get_agent_status()
+    pending_confirmations = list_pending_command_confirmations()
+    runtime_snapshot = RUNTIME.capabilities_snapshot()
+    info = {
+        "os": platform.system(),
+        "os_version": platform.version(),
+        "machine": platform.machine(),
+        "processor": platform.processor(),
+        "python_version": platform.python_version(),
+        "user": os.getenv("USERNAME", os.getenv("USER", "Unknown")),
+        "hostname": platform.node(),
+        "time": datetime.datetime.now().isoformat(),
+        "chat_configured": is_chat_configured(),
+        "config_exists": CONFIG_PATH.exists(),
+        "config_path": str(CONFIG_PATH),
+        "configuration_error": get_configuration_error(),
+        "whisper_loaded": backend.whisper_model is not None,
+        "whisper_model": backend.loaded_whisper_model_name or CONFIG["whisper_model"],
+        "configured_whisper_model": CONFIG["whisper_model"],
+        "wakeword_whisper_loaded": backend.wakeword_whisper_model is not None,
+        "wakeword_whisper_model": backend.loaded_wakeword_whisper_model_name or get_configured_wakeword_whisper_model(),
+        "configured_wakeword_whisper_model": get_configured_wakeword_whisper_model(),
+        "chat_model": default_profile.model if default_profile else CONFIG["chat_model"],
+        "chat_model_id": default_profile.profile_id if default_profile else "",
+        "chat_model_name": default_profile.name if default_profile else "",
+        "agent_model_id": default_agent_profile.profile_id if default_agent_profile else "",
+        "agent_model_name": default_agent_profile.name if default_agent_profile else "",
+        "available_chat_models": [serialize_chat_profile(profile) for profile in CHAT_PROFILES.values()],
+        "stt_provider": CONFIG["stt_provider"],
+        "stt_fallback_provider": CONFIG["stt_fallback_provider"],
+        "dashscope_configured": is_dashscope_configured(),
+        "stt_dashscope_model": CONFIG["stt_dashscope_model"],
+        "last_stt_diagnostics": backend.last_stt_diagnostics,
+        "agent_enabled": agent_status.get("enabled", False),
+        "agent_available": agent_status.get("available", False),
+        "agent_dependencies_installed": agent_status.get("dependencies_installed", False),
+        "agent_reason": agent_status.get("reason", ""),
+        "pending_agent_confirmations": pending_confirmations,
+        "runtime": runtime_snapshot,
+        "executor_enabled": runtime_snapshot["executor"]["enabled"],
+        "executor_default_device_id": runtime_snapshot["executor"]["default_device_id"],
+        "executor_devices": runtime_snapshot["executor"]["registered_devices"],
+        "executor_pending_count": runtime_snapshot["executor"]["pending_count"],
+        "executor_claimed_count": runtime_snapshot["executor"]["claimed_count"],
+    }
+    return JSONResponse(info)
+
+
+async def chat_models_route(_request: RequestAdapter) -> Response:
+    default_profile = CHAT_PROFILES.get(DEFAULT_CHAT_PROFILE_ID)
+    default_agent_profile = CHAT_PROFILES.get(DEFAULT_AGENT_CHAT_PROFILE_ID)
+    return json_success(
+        {
+            "default_model_id": DEFAULT_CHAT_PROFILE_ID,
+            "default_model_name": default_profile.name if default_profile else "",
+            "default_agent_model_id": DEFAULT_AGENT_CHAT_PROFILE_ID,
+            "default_agent_model_name": default_agent_profile.name if default_agent_profile else "",
+            "models": [serialize_chat_profile(profile) for profile in CHAT_PROFILES.values()],
+        }
+    )
+
+
+async def init_route(_request: RequestAdapter) -> Response:
+    try:
+        runtime_storage = RUNTIME.ensure_store_ready()
+        if "local" in {CONFIG["stt_provider"], CONFIG["stt_fallback_provider"]}:
+            schedule_whisper_preload()
+        schedule_wakeword_whisper_preload()
+
+        return json_success(
+            {
+                "message": "Backend initialized",
+                "whisper_model": backend.loaded_whisper_model_name or CONFIG["whisper_model"],
+                "configured_whisper_model": CONFIG["whisper_model"],
+                "wakeword_whisper_model": backend.loaded_wakeword_whisper_model_name or get_configured_wakeword_whisper_model(),
+                "configured_wakeword_whisper_model": get_configured_wakeword_whisper_model(),
+                "whisper_preloading": backend.whisper_model is None and backend.whisper_preload_task is not None,
+                "wakeword_preloading": backend.wakeword_whisper_model is None and backend.wakeword_whisper_preload_task is not None,
+                "runtime_storage": runtime_storage,
+                "tts": RUNTIME.tts_service.capabilities(),
+            }
+        )
+    except Exception as exception:
+        logging.exception("[Init] Failed")
+        return json_error(str(exception), status=500)
+
+
+def build_fastapi_endpoint(handler):
+    async def endpoint(request: Request) -> Response:
+        return await handler(RequestAdapter(request))
+
+    endpoint.__name__ = f"{handler.__name__}_endpoint"
+    return endpoint
+
+
+def create_app() -> FastAPI:
+    """构建 FastAPI Application：复用现有业务路由并保留原有 HTTP 协议。"""
+    app = FastAPI(
+        title="Desktop AI Assistant Backend",
+        summary="Unity desktop assistant backend powered by FastAPI and LangGraph.",
+        version="0.3.0",
+    )
+
+    @app.middleware("http")
+    async def enforce_request_size_limit(request: Request, call_next):
+        content_length = str(request.headers.get("content-length", "") or "").strip()
+        if content_length:
+            try:
+                if int(content_length) > MAX_REQUEST_SIZE_BYTES:
+                    return json_error("Request body too large", status=413, code="request_too_large")
+            except ValueError:
+                pass
+
+        return await call_next(request)
+
+    @app.on_event("shutdown")
+    async def shutdown_event() -> None:
+        await close_http_session()
+
+    routes = [
+        (["GET"], "/health", health_check),
+        (["GET"], "/runtime/capabilities", runtime_capabilities_route),
+        (["GET"], "/chat_models", chat_models_route),
+        (["GET"], "/history/sessions", history_sessions_route),
+        (["GET"], "/history/messages", history_messages_route),
+        (["GET"], "/executor/devices", executor_devices_route),
+        (["GET"], "/agent/pending_commands", agent_pending_commands_route),
+        (["POST"], "/agent/request_command", agent_request_command_route),
+        (["POST"], "/executor/register", executor_register_route),
+        (["POST"], "/executor/pending", executor_pending_route),
+        (["POST"], "/executor/result", executor_result_route),
+        (["POST"], "/stt", stt_route),
+        (["POST"], "/tts", tts_route),
+        (["POST"], "/chat", chat_route),
+        (["POST"], "/agent/chat", agent_chat_route),
+        (["POST"], "/one_shot", one_shot_route),
+        (["POST"], "/agent/one_shot", agent_one_shot_route),
+        (["POST"], "/agent/confirm_command", agent_confirm_command_route),
+        (["POST"], "/agent/reject_command", agent_reject_command_route),
+        (["POST"], "/command", command_route),
+        (["POST"], "/open", open_route),
+        (["GET"], "/system_info", system_info_route),
+        (["POST"], "/init", init_route),
+    ]
+
+    for methods, path, handler in routes:
+        app.add_api_route(
+            path,
+            build_fastapi_endpoint(handler),
+            methods=methods,
+            name=handler.__name__,
+        )
+
+    return app
+
+
+def print_startup_banner() -> None:
+    """进程启动时打印监听地址、配置路径、Chat/Agent 状态与端点列表（stdout）。"""
+    default_profile = CHAT_PROFILES.get(DEFAULT_CHAT_PROFILE_ID)
+    default_agent_profile = CHAT_PROFILES.get(DEFAULT_AGENT_CHAT_PROFILE_ID)
+    agent_status = get_agent_status()
+    chat_summary = (
+        f"{default_profile.name} [{default_profile.provider}] ({default_profile.model})"
+        if default_profile is not None
+        else f"legacy ({CONFIG['chat_model']})"
+    )
+    agent_summary = (
+        f"{default_agent_profile.name} [{default_agent_profile.provider}] ({default_agent_profile.model})"
+        if default_agent_profile is not None
+        else chat_summary
+    )
+    print("=" * 56)
+    print("Desktop AI Assistant - Python Backend (FastAPI)")
+    dashscope_status = f", dashscope={CONFIG['stt_dashscope_model']}" if is_dashscope_configured() else ", dashscope=disabled"
+    print(
+        f"STT: {CONFIG['stt_provider']} ({CONFIG['whisper_model']}, lang={CONFIG['stt_language']}, "
+        f"fallback={CONFIG['stt_fallback_provider']}{dashscope_status}) | Chat: {chat_summary}, Agent: {agent_summary}, "
+        f"TTS: {CONFIG['tts_provider']}, Executor: {'enabled' if CONFIG['executor_enabled'] else 'disabled'}, profiles={len(CHAT_PROFILES)}"
+    )
+    print(f"Wake-word STT model: {get_configured_wakeword_whisper_model()}")
+    print("=" * 56)
+    print(f"Starting server on http://{CONFIG['host']}:{CONFIG['port']}")
+    print(f"FastAPI docs: http://{CONFIG['host']}:{CONFIG['port']}/docs")
+    print("Config file:", CONFIG_PATH)
+    print("Runtime DB:", RUNTIME.capabilities_snapshot()["storage"]["path"])
+    print("Chat configured:", "yes" if is_chat_configured() else "no")
+    print(
+        "LangGraph agent:",
+        "ready" if agent_status.get("available", False) else f"unavailable ({agent_status.get('reason', 'unknown')})",
+    )
+    if get_configuration_error():
+        print("Configuration warning:", get_configuration_error())
+    print()
+    print("Endpoints:")
+    print("  GET  /health")
+    print("  GET  /runtime/capabilities")
+    print("  GET  /chat_models")
+    print("  GET  /docs")
+    print("  GET  /history/sessions")
+    print("  GET  /history/messages")
+    print("  GET  /executor/devices")
+    print("  GET  /agent/pending_commands")
+    print("  POST /agent/request_command")
+    print("  POST /executor/register")
+    print("  POST /executor/pending")
+    print("  POST /executor/result")
+    print("  POST /stt")
+    print("  POST /tts")
+    print("  POST /chat")
+    print("  POST /agent/chat")
+    print("  POST /one_shot")
+    print("  POST /agent/one_shot")
+    print("  POST /agent/confirm_command")
+    print("  POST /agent/reject_command")
+    print("  POST /command")
+    print("  POST /open")
+    print("  GET  /system_info")
+    print("  POST /init")
+    print()
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s %(message)s")
+    print_startup_banner()
+    app = create_app()
+    uvicorn.run(app, host=CONFIG["host"], port=int(CONFIG["port"]))

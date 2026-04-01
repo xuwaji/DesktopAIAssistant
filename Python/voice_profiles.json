@@ -1,0 +1,13 @@
+{
+  "elysia-main": {
+    "name": "Elysia Main",
+    "model_id": "YOUR_INDEXTTS_MODEL_ID",
+    "speaker_id": "YOUR_INDEXTTS_VOICE_ID",
+    "output_format": "wav",
+    "speed": 1.0,
+    "emotion": "gentle",
+    "extra_body": {
+      "stream": false
+    }
+  }
+}
