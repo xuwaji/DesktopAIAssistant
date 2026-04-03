@@ -61,10 +61,10 @@
   "executor_lease_seconds": 300,
   "tts_provider": "indextts",
   "tts_output_format": "wav",
-  "tts_voice": "elysia-main",
+  "tts_voice": "aili-main",
   "voice_profiles_path": "voice_profiles.json",
-  "indextts_api_url": "YOUR_INDEXTTS_API_URL",
-  "indextts_api_key": "YOUR_INDEXTTS_API_KEY",
+  "indextts_api_url": "https://YOUR-CLOUDSTUDIO-TTS-ENDPOINT/tts",
+  "indextts_api_key": "YOUR_CLOUDSTUDIO_TTS_API_KEY",
   "indextts_timeout_seconds": 90,
   "indextts_auth_scheme": "bearer"
 }

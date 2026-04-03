@@ -4,6 +4,7 @@ import base64
 import binascii
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -23,6 +24,16 @@ PLACEHOLDER_TTS_VALUES = {
     "REPLACE_ME",
     "CHANGE_ME",
 }
+
+PROMPT_AUDIO_PROFILE_FIELDS = (
+    "spk_audio_prompt",
+    "prompt_audio_path",
+    "speaker_audio_path",
+    "speaker_audio_prompt",
+    "speaker_prompt_path",
+    "reference_audio_path",
+    "reference_audio",
+)
 
 
 class TTSServiceUnavailableError(RuntimeError):
@@ -101,6 +112,77 @@ def _normalize_output_format(value: Optional[str], fallback: str = "wav") -> str
     if normalized in {"wav", "mp3", "ogg", "aac", "flac"}:
         return normalized
     return fallback
+
+
+PRIMARY_STREAM_SEGMENT_PATTERN = re.compile(r'.+?(?:[。！？!?；;]+["”’」』）)\]]*|[\r\n]+|$)', re.S)
+SECONDARY_STREAM_SEGMENT_PATTERN = re.compile(r'.+?(?:[，,、：:]+["”’」』）)\]]*|$)', re.S)
+MAX_STREAM_SEGMENT_CHARACTERS = 80
+
+
+def split_text_for_streaming(text: str) -> List[str]:
+    normalized = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not normalized:
+        return []
+
+    primary_segments = _split_segments_with_pattern(normalized, PRIMARY_STREAM_SEGMENT_PATTERN)
+    if not primary_segments:
+        primary_segments = [normalized]
+
+    resolved_segments: List[str] = []
+    for segment in primary_segments:
+        if len(segment) <= MAX_STREAM_SEGMENT_CHARACTERS:
+            resolved_segments.append(segment)
+            continue
+
+        secondary_segments = _split_segments_with_pattern(segment, SECONDARY_STREAM_SEGMENT_PATTERN)
+        if not secondary_segments:
+            secondary_segments = [segment]
+
+        for secondary_segment in secondary_segments:
+            if len(secondary_segment) <= MAX_STREAM_SEGMENT_CHARACTERS:
+                resolved_segments.append(secondary_segment)
+                continue
+
+            resolved_segments.extend(_split_long_stream_segment(secondary_segment, MAX_STREAM_SEGMENT_CHARACTERS))
+
+    return [segment for segment in (value.strip() for value in resolved_segments) if segment]
+
+
+def _split_segments_with_pattern(text: str, pattern: re.Pattern[str]) -> List[str]:
+    segments: List[str] = []
+    for match in pattern.finditer(text):
+        value = str(match.group(0) or "").strip()
+        if value:
+            segments.append(value)
+    return segments
+
+
+def _split_long_stream_segment(text: str, max_characters: int) -> List[str]:
+    normalized = str(text or "").strip()
+    if not normalized:
+        return []
+
+    segments: List[str] = []
+    remaining = normalized
+    while len(remaining) > max_characters:
+        split_index = _find_stream_split_index(remaining, max_characters)
+        current = remaining[:split_index].strip()
+        if current:
+            segments.append(current)
+        remaining = remaining[split_index:].strip()
+
+    if remaining:
+        segments.append(remaining)
+    return segments
+
+
+def _find_stream_split_index(text: str, max_characters: int) -> int:
+    candidate_window = text[:max_characters]
+    for delimiter in ("，", ",", "、", "：", ":", " "):
+        delimiter_index = candidate_window.rfind(delimiter)
+        if delimiter_index >= max_characters // 2:
+            return delimiter_index + 1
+    return max_characters
 
 
 def _guess_audio_format(content_type: str, fallback: str = "wav") -> str:
@@ -193,15 +275,15 @@ def build_tts_service(root_dir: Path, config: Dict[str, Any]):
     return PlaceholderTTSService(
         provider=provider,
         output_format=config.get("tts_output_format", "wav"),
-        default_voice=config.get("tts_voice", "elysia"),
+        default_voice=config.get("tts_voice", "aili"),
     )
 
 
 class PlaceholderTTSService:
-    def __init__(self, provider: str = "none", output_format: str = "wav", default_voice: str = "elysia") -> None:
+    def __init__(self, provider: str = "none", output_format: str = "wav", default_voice: str = "aili") -> None:
         self.provider = str(provider or "none").strip().lower() or "none"
         self.output_format = _normalize_output_format(output_format)
-        self.default_voice = str(default_voice or "elysia").strip() or "elysia"
+        self.default_voice = str(default_voice or "aili").strip() or "aili"
 
     def capabilities(self) -> Dict[str, Any]:
         return {
@@ -211,6 +293,7 @@ class PlaceholderTTSService:
             "output_format": self.output_format,
             "supports_audio_payload": True,
             "supports_lip_sync_payload": True,
+            "supports_sentence_streaming": False,
             "status": "reserved",
             "response_fields": [
                 "audio_base64",
@@ -248,7 +331,7 @@ class IndexTTSService:
         self.root_dir = Path(root_dir)
         self.config = dict(config)
         self.provider = "indextts"
-        self.default_voice = str(self.config.get("tts_voice", "elysia-main") or "elysia-main").strip() or "elysia-main"
+        self.default_voice = str(self.config.get("tts_voice", "aili-main") or "aili-main").strip() or "aili-main"
         self.output_format = _normalize_output_format(self.config.get("tts_output_format", "wav"))
         self.api_url = str(self.config.get("indextts_api_url", "") or "").strip()
         self.api_key = str(self.config.get("indextts_api_key", "") or "").strip()
@@ -260,12 +343,14 @@ class IndexTTSService:
     def capabilities(self) -> Dict[str, Any]:
         configured = bool(self.api_url) and not _looks_like_placeholder(self.api_url)
         usable_key = bool(self.api_key) and not _looks_like_placeholder(self.api_key)
-        voice_ready = self.default_voice in self.voice_profiles and not self._profile_has_placeholders(self.voice_profiles[self.default_voice])
+        default_profile = self.voice_profiles.get(self.default_voice)
+        voice_ready = default_profile is not None and not self._profile_has_placeholders(default_profile)
         available = configured and usable_key and voice_ready
         return {
             "available": available,
             "provider": self.provider,
             "default_voice": self.default_voice,
+            "default_voice_mode": self._describe_voice_profile_mode(default_profile),
             "output_format": self.output_format,
             "status": "ready" if available else "configuration_required",
             "voice_profiles_path": str(self.voice_profiles_path),
@@ -275,6 +360,7 @@ class IndexTTSService:
             "default_voice_ready": voice_ready,
             "supports_audio_payload": True,
             "supports_lip_sync_payload": True,
+            "supports_sentence_streaming": True,
             "response_fields": [
                 "audio_base64",
                 "audio_format",
@@ -393,12 +479,29 @@ class IndexTTSService:
             )
         if self._profile_has_placeholders(profile):
             raise TTSServiceUnavailableError(
-                f"Voice profile '{resolved_voice_id}' still contains placeholder model or voice identifiers."
+                f"Voice profile '{resolved_voice_id}' is incomplete. Configure either model_id/voice_id "
+                f"or a prompt-audio reference inside extra_body."
             )
         return profile
 
     def _profile_has_placeholders(self, profile: VoiceProfile) -> bool:
+        if self._profile_uses_prompt_audio(profile):
+            return False
         return _looks_like_placeholder(profile.model_id) or _looks_like_placeholder(profile.speaker_id)
+
+    def _profile_uses_prompt_audio(self, profile: VoiceProfile) -> bool:
+        for field_name in PROMPT_AUDIO_PROFILE_FIELDS:
+            candidate = profile.extra_body.get(field_name)
+            if isinstance(candidate, str) and candidate.strip() and not _looks_like_placeholder(candidate):
+                return True
+        return False
+
+    def _describe_voice_profile_mode(self, profile: Optional[VoiceProfile]) -> str:
+        if profile is None:
+            return "missing"
+        if self._profile_uses_prompt_audio(profile):
+            return "prompt_audio"
+        return "model_voice_id"
 
     def _build_headers(self) -> Dict[str, str]:
         headers = {
@@ -428,8 +531,6 @@ class IndexTTSService:
         )
         payload: Dict[str, Any] = {
             "text": text,
-            "model_id": voice_profile.model_id,
-            "voice_id": voice_profile.speaker_id,
             "voice": voice_profile.voice_id,
             "output_format": requested_format,
             "stream": False,
@@ -438,6 +539,11 @@ class IndexTTSService:
                 "user_id": str(user_id or "").strip(),
             },
         }
+
+        if voice_profile.model_id and not _looks_like_placeholder(voice_profile.model_id):
+            payload["model_id"] = voice_profile.model_id
+        if voice_profile.speaker_id and not _looks_like_placeholder(voice_profile.speaker_id):
+            payload["voice_id"] = voice_profile.speaker_id
 
         if requested_speed is not None:
             payload["speed"] = requested_speed

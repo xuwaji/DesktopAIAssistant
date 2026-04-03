@@ -1,12 +1,12 @@
 {
-  "elysia-main": {
-    "name": "Elysia Main",
-    "model_id": "YOUR_INDEXTTS_MODEL_ID",
-    "speaker_id": "YOUR_INDEXTTS_VOICE_ID",
+  "aili-main": {
+    "name": "爱丽 Main",
     "output_format": "wav",
     "speed": 1.0,
     "emotion": "gentle",
     "extra_body": {
+      "spk_audio_prompt": "/workspace/index-tts/examples/voice_01.wav",
+      "emo_alpha": 0.65,
       "stream": false
     }
   }

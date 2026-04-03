@@ -1,8 +1,12 @@
 *
 !.gitignore
 !README.md
+!nosleep
 !docs/
 docs/*
+!docs/aliyun-ecs-indextts-deployment.md
+!docs/cloudstudio-tts-hybrid-deploy.md
+!docs/cloudstudio-nosleep.md
 !docs/tencent-light-deploy.md
 !Python/
 Python/*
@@ -12,6 +16,8 @@ Python/*
 !Python/backend.env.example
 !Python/backend_config.example.json
 !Python/backend_server.py
+!Python/cloudstudio_indextts_api.py
+!Python/probe_remote_runtime.py
 !Python/requirements-agent.txt
 !Python/requirements-web.txt
 !Python/runtime_context.py

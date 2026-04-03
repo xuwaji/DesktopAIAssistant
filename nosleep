@@ -1,0 +1,171 @@
+#!/usr/bin/env bash
+
+set -uo pipefail
+
+readonly DEFAULT_SPACE_CONFIG="/var/run/cloudstudio/space.yaml"
+readonly DEFAULT_HEALTHZ_INTERVAL="5"
+readonly DEFAULT_HEALTHZ_TIMEOUT="3"
+
+HEARTBEAT_PID=""
+
+log() {
+  printf '[nosleep] %s\n' "$*" >&2
+}
+
+usage() {
+  cat >&2 <<'EOF'
+Usage: ./nosleep <command> [args...]
+
+Environment variables:
+  CS_HEALTHZ_TOKEN     CloudStudio access token (required)
+  CS_SPACE_CONFIG      Space config path (default: /var/run/cloudstudio/space.yaml)
+  CS_HEALTHZ_INTERVAL  Heartbeat interval in seconds (default: 5)
+  CS_HEALTHZ_TIMEOUT   Single request timeout in seconds (default: 3)
+  CS_HEALTHZ_URL       Override the generated health check URL (optional)
+EOF
+}
+
+trim() {
+  local value="$1"
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  printf '%s' "$value"
+}
+
+strip_quotes() {
+  local value="$1"
+
+  if [[ ${#value} -ge 2 ]]; then
+    if [[ "$value" == \"*\" && "$value" == *\" ]]; then
+      value="${value:1:${#value}-2}"
+    elif [[ "$value" == \'*\' && "$value" == *\' ]]; then
+      value="${value:1:${#value}-2}"
+    fi
+  fi
+
+  printf '%s' "$value"
+}
+
+read_yaml_value() {
+  local key="$1"
+  local file="$2"
+  local line=""
+  local value=""
+
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^[[:space:]]*${key}[[:space:]]*:[[:space:]]*(.*)$ ]]; then
+      value="${BASH_REMATCH[1]}"
+      value="$(trim "$value")"
+      value="$(strip_quotes "$value")"
+      printf '%s' "$value"
+      return 0
+    fi
+  done <"$file"
+
+  return 1
+}
+
+resolve_healthz_url() {
+  if [[ -n "${CS_HEALTHZ_URL:-}" ]]; then
+    printf '%s' "$CS_HEALTHZ_URL"
+    return 0
+  fi
+
+  local space_config="${CS_SPACE_CONFIG:-$DEFAULT_SPACE_CONFIG}"
+  local spacekey=""
+  local region=""
+  local host=""
+
+  if [[ ! -f "$space_config" ]]; then
+    log "space config not found: $space_config"
+    return 1
+  fi
+
+  spacekey="$(read_yaml_value "spacekey" "$space_config" || true)"
+  region="$(read_yaml_value "region" "$space_config" || true)"
+  host="$(read_yaml_value "host" "$space_config" || true)"
+
+  if [[ -z "$spacekey" || -z "$region" || -z "$host" ]]; then
+    log "failed to read spacekey/region/host from $space_config"
+    return 1
+  fi
+
+  printf 'https://%s--api.%s.%s/healthz' "$spacekey" "$region" "$host"
+}
+
+heartbeat_loop() {
+  local healthz_url="$1"
+  local token="$2"
+  local interval="$3"
+  local timeout="$4"
+
+  while true; do
+    if ! curl \
+      --silent \
+      --fail \
+      --max-time "$timeout" \
+      --header "Authorization: Bearer $token" \
+      "$healthz_url" \
+      >/dev/null 2>&1; then
+      log "heartbeat request failed: $healthz_url"
+    fi
+
+    sleep "$interval"
+  done
+}
+
+cleanup() {
+  local exit_code="$1"
+
+  trap - EXIT
+
+  if [[ -n "${HEARTBEAT_PID:-}" ]]; then
+    kill "$HEARTBEAT_PID" 2>/dev/null || true
+    wait "$HEARTBEAT_PID" 2>/dev/null || true
+  fi
+
+  exit "$exit_code"
+}
+
+on_exit() {
+  local exit_code="$?"
+  cleanup "$exit_code"
+}
+
+main() {
+  if [[ $# -eq 0 ]]; then
+    usage
+    return 1
+  fi
+
+  if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+    usage
+    return 0
+  fi
+
+  if [[ -z "${CS_HEALTHZ_TOKEN:-}" ]]; then
+    log "CS_HEALTHZ_TOKEN is not set"
+    return 1
+  fi
+
+  if ! command -v curl >/dev/null 2>&1; then
+    log "curl is required but was not found"
+    return 1
+  fi
+
+  local healthz_url=""
+  local interval="${CS_HEALTHZ_INTERVAL:-$DEFAULT_HEALTHZ_INTERVAL}"
+  local timeout="${CS_HEALTHZ_TIMEOUT:-$DEFAULT_HEALTHZ_TIMEOUT}"
+
+  healthz_url="$(resolve_healthz_url)" || return 1
+
+  log "keeping CloudStudio awake via $healthz_url"
+  heartbeat_loop "$healthz_url" "$CS_HEALTHZ_TOKEN" "$interval" "$timeout" &
+  HEARTBEAT_PID="$!"
+
+  "$@"
+}
+
+trap on_exit EXIT
+
+main "$@"

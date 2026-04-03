@@ -56,10 +56,16 @@ cp Python/backend.env.example Python/backend.env
 At minimum, set:
 
 - `DESKTOP_AI_DASHSCOPE_API_KEY`
+- `DESKTOP_AI_TTS_VOICE=aili-main`
 - `DESKTOP_AI_INDEXTTS_API_URL`
 - `DESKTOP_AI_INDEXTTS_API_KEY`
 - `DESKTOP_AI_EXECUTOR_REGISTRATION_TOKEN`
 - `DESKTOP_AI_EXECUTOR_CLIENT_TOKEN`
+
+If you are using the mixed deployment topology, set `DESKTOP_AI_INDEXTTS_API_URL`
+to the CloudStudio-hosted wrapper endpoint such as
+`https://YOUR-CLOUDSTUDIO-TTS-ENDPOINT/tts` instead of a local service on the
+backend server.
 
 Do not commit `Python/backend.env` or `Python/backend_config.json`.
 
@@ -77,6 +83,34 @@ python backend_server.py
 
 The backend listens on `127.0.0.1:9876` by default and should be exposed
 through Nginx instead of opening port `9876` to the public internet.
+
+## Mixed deployment with CloudStudio TTS
+
+Recommended topology for the current project:
+
+- Main backend on Lighthouse
+- Qwen / DashScope chat and STT on the backend
+- IndexTTS service kept on CloudStudio
+- Unity connected only to the Lighthouse backend URL
+
+After filling `backend.env`, also update `Python/voice_profiles.json` on the
+server so `aili-main` points at the CloudStudio-side prompt audio, for example:
+
+```json
+{
+  "aili-main": {
+    "name": "Aili Main",
+    "output_format": "wav",
+    "speed": 1.0,
+    "emotion": "gentle",
+    "extra_body": {
+      "spk_audio_prompt": "/workspace/index-tts/examples/voice_01.wav",
+      "emo_alpha": 0.65,
+      "stream": false
+    }
+  }
+}
+```
 
 ## Nginx reverse proxy
 
@@ -118,4 +152,17 @@ After Nginx is enabled:
 
 ```bash
 curl http://YOUR_SERVER_PUBLIC_IP/health
+```
+
+## Suggested verification order
+
+1. `curl http://127.0.0.1:9876/health`
+2. `curl http://127.0.0.1:9876/runtime/capabilities`
+3. `python3 Python/probe_remote_runtime.py --base-url http://127.0.0.1:9876`
+4. If needed, run one-shot validation with a prerecorded WAV file:
+
+```bash
+python3 Python/probe_remote_runtime.py \
+  --base-url http://127.0.0.1:9876 \
+  --audio-file /path/to/sample.wav
 ```
