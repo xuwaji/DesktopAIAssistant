@@ -1218,6 +1218,40 @@ class RuntimeStore:
                     )
                 connection.commit()
 
+    def delete_wakeword_lexicon_entries(
+        self,
+        phrase: str,
+        kind: Optional[str] = None,
+        scope: str = "global",
+        source: Optional[str] = None,
+    ) -> int:
+        normalized_scope = str(scope or "global").strip() or "global"
+        normalized_phrase = normalize_wakeword_phrase(phrase)
+        normalized_kind = str(kind or "").strip().lower()
+        normalized_source = str(source or "").strip()
+        if not normalized_phrase:
+            return 0
+
+        self._ensure_ready()
+        query = """
+            DELETE FROM wakeword_lexicon
+            WHERE scope = ? AND normalized_phrase = ?
+        """
+        parameters: List[Any] = [normalized_scope, normalized_phrase]
+        if normalized_kind:
+            query += " AND kind = ?"
+            parameters.append(normalized_kind)
+        if normalized_source:
+            query += " AND source = ?"
+            parameters.append(normalized_source)
+
+        with self._lock:
+            with self._connect() as connection:
+                cursor = connection.execute(query, parameters)
+                connection.commit()
+
+        return max(int(cursor.rowcount or 0), 0)
+
     def load_wakeword_lexicon(self, scope: str = "global") -> List[WakeWordLexiconEntry]:
         normalized_scope = str(scope or "global").strip() or "global"
         self._ensure_ready()

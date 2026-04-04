@@ -20,10 +20,13 @@ CONTROL_PANEL_SCOPE = "control_panel"
 CONTROL_PANEL_STATE_KEY = "state"
 DEFAULT_WAKEWORD_LEXICON: List[Dict[str, Any]] = [
     {"phrase": "爱莉", "kind": "canonical", "enabled": True, "source": "seed", "priority": 100},
+    {"phrase": "爱丽", "kind": "canonical", "enabled": True, "source": "seed", "priority": 95},
     {"phrase": "爱莉希雅", "kind": "canonical", "enabled": True, "source": "seed", "priority": 90},
+    {"phrase": "爱丽希雅", "kind": "canonical", "enabled": True, "source": "seed", "priority": 85},
     {"phrase": "爱莉在吗", "kind": "guide", "enabled": True, "source": "seed", "priority": 70},
+    {"phrase": "爱丽在吗", "kind": "guide", "enabled": True, "source": "seed", "priority": 68},
     {"phrase": "喂爱莉在吗", "kind": "guide", "enabled": True, "source": "seed", "priority": 60},
-    {"phrase": "爱丽", "kind": "blocked", "enabled": True, "source": "seed", "priority": 100},
+    {"phrase": "喂爱丽在吗", "kind": "guide", "enabled": True, "source": "seed", "priority": 58},
     {"phrase": "艾丽", "kind": "blocked", "enabled": True, "source": "seed", "priority": 90},
 ]
 
@@ -321,6 +324,18 @@ class DesktopRuntimeContext:
 
     def ensure_default_wakeword_lexicon(self, scope: str = DEFAULT_WAKEWORD_SCOPE) -> Dict[str, Any]:
         try:
+            repaired_count = self.store.delete_wakeword_lexicon_entries(
+                "爱丽",
+                kind="blocked",
+                scope=scope,
+                source="seed",
+            )
+            if repaired_count:
+                logging.info(
+                    "[Runtime] Removed %s legacy wakeword seed entries for scope %s",
+                    repaired_count,
+                    scope,
+                )
             self.store.seed_wakeword_lexicon(DEFAULT_WAKEWORD_LEXICON, scope=scope)
             return self.load_wakeword_lexicon(scope=scope)
         except Exception:
