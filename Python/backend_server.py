@@ -611,7 +611,16 @@ def load_avatar_presets() -> Dict[str, Any]:
         logging.warning("Failed to parse avatar_presets.json: %s", exception)
         payload = {}
 
-    raw_presets = payload.get("presets") if isinstance(payload, dict) else []
+    if isinstance(payload, list):
+        raw_presets = payload
+        current_avatar_preset_id = ""
+    elif isinstance(payload, dict):
+        raw_presets = payload.get("presets")
+        current_avatar_preset_id = str(payload.get("current_avatar_preset_id", "") or "").strip()
+    else:
+        raw_presets = []
+        current_avatar_preset_id = ""
+
     presets: List[Dict[str, Any]] = []
     seen_ids = set()
     for index, raw_item in enumerate(raw_presets or [], start=1):
@@ -627,7 +636,7 @@ def load_avatar_presets() -> Dict[str, Any]:
                 "id": preset_id,
                 "name": str(raw_item.get("name", preset_id) or preset_id).strip(),
                 "description": str(raw_item.get("description", "") or "").strip(),
-                "tts_voice": str(raw_item.get("tts_voice", CONFIG.get("tts_voice", "")) or "").strip(),
+                "tts_voice": str(raw_item.get("tts_voice", CONFIG.get("tts_voice", "")) or CONFIG.get("tts_voice", "")).strip(),
                 "chat_model_id": str(raw_item.get("chat_model_id", "") or "").strip(),
                 "agent_model_id": str(raw_item.get("agent_model_id", "") or "").strip(),
                 "accent_color": str(raw_item.get("accent_color", "#FFB6C1") or "#FFB6C1").strip(),
@@ -636,7 +645,6 @@ def load_avatar_presets() -> Dict[str, Any]:
             }
         )
 
-    current_avatar_preset_id = str(payload.get("current_avatar_preset_id", "") if isinstance(payload, dict) else "").strip()
     if presets and current_avatar_preset_id not in {item["id"] for item in presets}:
         current_avatar_preset_id = presets[0]["id"]
 
