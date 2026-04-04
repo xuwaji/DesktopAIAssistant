@@ -41,7 +41,7 @@ import wave  # 导入模块 wave
 import webbrowser  # 导入模块 webbrowser
 from dataclasses import dataclass  # 从包 dataclasses 导入
 from pathlib import Path  # 从包 pathlib 导入
-from typing import Any, Dict, List, Optional, Tuple  # 从包 typing 导入
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple  # 从包 typing 导入
 from urllib.parse import urlparse  # 从包 urllib.parse 导入
 
 from agent_confirmations import (
@@ -51,18 +51,20 @@ from agent_confirmations import (
     reject_pending_command_confirmation,
 )
 from agent_runtime import DesktopAgentRuntime  # 从包 agent_runtime 导入
-from fastapi import FastAPI, Request  # 从包 fastapi 导入
-from fastapi.responses import JSONResponse, Response  # 从包 fastapi.responses 导入
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect  # 从包 fastapi 导入
+from fastapi.responses import JSONResponse, Response, StreamingResponse  # 从包 fastapi.responses 导入
 from runtime_context import DesktopRuntimeContext
 from starlette.datastructures import FormData, UploadFile
-from tts_service import TTSServiceUnavailableError
+from tts_service import TTSServiceUnavailableError, split_text_for_streaming
 import uvicorn  # 导入模块 uvicorn
 
 
 # --- 路径：配置与代码同目录，便于单目录部署 ------------------------------------------
 ROOT_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT_DIR / "backend_config.json"
+AVATAR_PRESETS_PATH = ROOT_DIR / "avatar_presets.json"
 MAX_REQUEST_SIZE_BYTES = 25 * 1024 * 1024
+VALID_SESSION_MODES = {"companion", "chat", "agent", "execute"}
 
 
 class MultipartFieldAdapter:
@@ -123,6 +125,48 @@ class RequestAdapter:
     async def multipart(self) -> MultipartReaderAdapter:
         form_data = await self._request.form()
         return MultipartReaderAdapter(form_data)
+
+
+class RealtimeEventHub:
+    def __init__(self) -> None:
+        self._panel_clients: List[WebSocket] = []
+        self._avatar_clients: List[WebSocket] = []
+        self._lock = asyncio.Lock()
+
+    async def connect_panel(self, websocket: WebSocket) -> None:
+        await websocket.accept()
+        async with self._lock:
+            self._panel_clients.append(websocket)
+
+    async def connect_avatar(self, websocket: WebSocket) -> None:
+        await websocket.accept()
+        async with self._lock:
+            self._avatar_clients.append(websocket)
+
+    async def disconnect(self, websocket: WebSocket) -> None:
+        async with self._lock:
+            self._panel_clients = [client for client in self._panel_clients if client is not websocket]
+            self._avatar_clients = [client for client in self._avatar_clients if client is not websocket]
+
+    async def broadcast_panel(self, payload: Dict[str, Any]) -> None:
+        await self._broadcast(self._panel_clients, payload)
+
+    async def broadcast_avatar(self, payload: Dict[str, Any]) -> None:
+        await self._broadcast(self._avatar_clients, payload)
+
+    async def _broadcast(self, clients: List[WebSocket], payload: Dict[str, Any]) -> None:
+        async with self._lock:
+            snapshot = list(clients)
+
+        stale_clients: List[WebSocket] = []
+        for client in snapshot:
+            try:
+                await client.send_json(payload)
+            except Exception:
+                stale_clients.append(client)
+
+        for stale_client in stale_clients:
+            await self.disconnect(stale_client)
 
 # --- 模型输出清洗：去掉 think 标签块、压缩多余空行 ------------------------------
 THINK_BLOCK_REGEX = re.compile(r"<\s*think\s*>.*?<\s*/\s*think\s*>", re.IGNORECASE | re.DOTALL)
@@ -232,7 +276,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "executor_lease_seconds": 300,
     "tts_provider": "none",
     "tts_output_format": "wav",
-    "tts_voice": "elysia",
+    "tts_voice": "aili-main",
     "voice_profiles_path": "voice_profiles.json",
     "indextts_api_url": "",
     "indextts_api_key": "",
@@ -381,7 +425,7 @@ def ensure_config_file_exists() -> None:
     template["executor_registration_token"] = "CHANGE_ME_EXECUTOR_REGISTRATION_TOKEN"
     template["executor_client_token"] = "CHANGE_ME_EXECUTOR_CLIENT_TOKEN"
     template["tts_provider"] = "indextts"
-    template["tts_voice"] = "elysia-main"
+    template["tts_voice"] = "aili-main"
     template["indextts_api_url"] = "YOUR_INDEXTTS_API_URL"
     template["indextts_api_key"] = "YOUR_INDEXTTS_API_KEY"
 
@@ -499,6 +543,107 @@ def load_config() -> Dict[str, Any]:
         config["request_timeout_seconds"] = max(60, int(config["request_timeout_seconds"]))
 
     return config
+
+
+def load_raw_config_file() -> Dict[str, Any]:
+    if not CONFIG_PATH.exists():
+        return {}
+
+    try:
+        payload = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        return dict(payload) if isinstance(payload, dict) else {}
+    except Exception as exception:
+        logging.warning("Failed to load raw backend_config.json: %s", exception)
+        return {}
+
+
+def save_config(config_payload: Dict[str, Any]) -> Dict[str, Any]:
+    merged = dict(DEFAULT_CONFIG)
+    merged.update({key: value for key, value in (config_payload or {}).items() if value is not None})
+    CONFIG_PATH.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+    return merged
+
+
+def ensure_avatar_presets_file_exists() -> None:
+    if AVATAR_PRESETS_PATH.exists():
+        return
+
+    template = {
+        "current_avatar_preset_id": "classic",
+        "presets": [
+            {
+                "id": "classic",
+                "name": "经典粉白",
+                "description": "默认的爱莉希雅外观。",
+                "tts_voice": "aili-main",
+                "chat_model_id": "qwen-flash",
+                "agent_model_id": "qwen-plus",
+                "accent_color": "#FFB6C1",
+                "bubble_background": "#141722EE",
+                "material_tint": "#FFFFFF",
+            },
+            {
+                "id": "rose-dream",
+                "name": "蔷薇梦境",
+                "description": "更柔和的蔷薇主题外观。",
+                "tts_voice": "aili-main",
+                "chat_model_id": "qwen-plus",
+                "agent_model_id": "qwen-plus",
+                "accent_color": "#FF8FB1",
+                "bubble_background": "#251522EE",
+                "material_tint": "#FFE4F1",
+            },
+        ],
+    }
+
+    try:
+        AVATAR_PRESETS_PATH.write_text(json.dumps(template, ensure_ascii=False, indent=2), encoding="utf-8")
+        logging.warning("Created missing avatar preset template at %s", AVATAR_PRESETS_PATH)
+    except Exception as exception:
+        logging.warning("Failed to create avatar preset template at %s: %s", AVATAR_PRESETS_PATH, exception)
+
+
+def load_avatar_presets() -> Dict[str, Any]:
+    ensure_avatar_presets_file_exists()
+    try:
+        payload = json.loads(AVATAR_PRESETS_PATH.read_text(encoding="utf-8"))
+    except Exception as exception:
+        logging.warning("Failed to parse avatar_presets.json: %s", exception)
+        payload = {}
+
+    raw_presets = payload.get("presets") if isinstance(payload, dict) else []
+    presets: List[Dict[str, Any]] = []
+    seen_ids = set()
+    for index, raw_item in enumerate(raw_presets or [], start=1):
+        if not isinstance(raw_item, dict):
+            continue
+
+        preset_id = sanitize_identifier(raw_item.get("id") or raw_item.get("name"), f"preset-{index}")
+        if preset_id in seen_ids:
+            continue
+        seen_ids.add(preset_id)
+        presets.append(
+            {
+                "id": preset_id,
+                "name": str(raw_item.get("name", preset_id) or preset_id).strip(),
+                "description": str(raw_item.get("description", "") or "").strip(),
+                "tts_voice": str(raw_item.get("tts_voice", CONFIG.get("tts_voice", "")) or "").strip(),
+                "chat_model_id": str(raw_item.get("chat_model_id", "") or "").strip(),
+                "agent_model_id": str(raw_item.get("agent_model_id", "") or "").strip(),
+                "accent_color": str(raw_item.get("accent_color", "#FFB6C1") or "#FFB6C1").strip(),
+                "bubble_background": str(raw_item.get("bubble_background", "#141722EE") or "#141722EE").strip(),
+                "material_tint": str(raw_item.get("material_tint", "#FFFFFF") or "#FFFFFF").strip(),
+            }
+        )
+
+    current_avatar_preset_id = str(payload.get("current_avatar_preset_id", "") if isinstance(payload, dict) else "").strip()
+    if presets and current_avatar_preset_id not in {item["id"] for item in presets}:
+        current_avatar_preset_id = presets[0]["id"]
+
+    return {
+        "current_avatar_preset_id": current_avatar_preset_id,
+        "presets": presets,
+    }
 
 
 ensure_config_file_exists()
@@ -663,6 +808,174 @@ DEFAULT_AGENT_CHAT_PROFILE_ID = resolve_default_profile_id(
     DEFAULT_CHAT_PROFILE_ID,
 )
 AGENT_RUNTIME = DesktopAgentRuntime(CONFIG, CHAT_PROFILES, DEFAULT_AGENT_CHAT_PROFILE_ID)
+AVATAR_PRESET_STATE = load_avatar_presets()
+EVENT_HUB = RealtimeEventHub()
+
+
+def reload_runtime_configuration() -> None:
+    global CONFIG
+    global CHAT_PROFILES
+    global DEFAULT_CHAT_PROFILE_ID
+    global DEFAULT_AGENT_CHAT_PROFILE_ID
+    global AGENT_RUNTIME
+    global AVATAR_PRESET_STATE
+
+    CONFIG = load_config()
+    CHAT_PROFILES, DEFAULT_CHAT_PROFILE_ID = load_chat_profiles(CONFIG)
+    DEFAULT_AGENT_CHAT_PROFILE_ID = resolve_default_profile_id(
+        CONFIG.get("default_agent_chat_profile", ""),
+        DEFAULT_CHAT_PROFILE_ID,
+    )
+    AGENT_RUNTIME = DesktopAgentRuntime(CONFIG, CHAT_PROFILES, DEFAULT_AGENT_CHAT_PROFILE_ID)
+    AVATAR_PRESET_STATE = load_avatar_presets()
+    RUNTIME.config = dict(CONFIG)
+
+
+def normalize_session_mode(value: Optional[str]) -> str:
+    normalized = str(value or "").strip().lower()
+    if normalized in VALID_SESSION_MODES:
+        return normalized
+    return "chat"
+
+
+def serialize_avatar_preset(preset: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "id": str(preset.get("id", "") or "").strip(),
+        "name": str(preset.get("name", "") or "").strip(),
+        "description": str(preset.get("description", "") or "").strip(),
+        "tts_voice": str(preset.get("tts_voice", "") or "").strip(),
+        "chat_model_id": str(preset.get("chat_model_id", "") or "").strip(),
+        "agent_model_id": str(preset.get("agent_model_id", "") or "").strip(),
+        "accent_color": str(preset.get("accent_color", "") or "").strip(),
+        "bubble_background": str(preset.get("bubble_background", "") or "").strip(),
+        "material_tint": str(preset.get("material_tint", "") or "").strip(),
+    }
+
+
+def list_avatar_presets() -> List[Dict[str, Any]]:
+    return [serialize_avatar_preset(item) for item in AVATAR_PRESET_STATE.get("presets", [])]
+
+
+def find_avatar_preset(preset_id: Optional[str]) -> Optional[Dict[str, Any]]:
+    normalized_preset_id = sanitize_identifier(preset_id, "") if preset_id else ""
+    for preset in AVATAR_PRESET_STATE.get("presets", []):
+        if str(preset.get("id", "")).strip() == normalized_preset_id:
+            return preset
+    return None
+
+
+def get_current_avatar_preset_id() -> str:
+    state = RUNTIME.get_control_panel_state()
+    requested_preset_id = str(state.get("current_avatar_preset_id", "") or "").strip()
+    preset = find_avatar_preset(requested_preset_id)
+    if preset is not None:
+        return str(preset.get("id", "") or "").strip()
+
+    configured_preset_id = str(AVATAR_PRESET_STATE.get("current_avatar_preset_id", "") or "").strip()
+    preset = find_avatar_preset(configured_preset_id)
+    if preset is not None:
+        return str(preset.get("id", "") or "").strip()
+
+    presets = AVATAR_PRESET_STATE.get("presets", [])
+    if presets:
+        return str(presets[0].get("id", "") or "").strip()
+    return ""
+
+
+def get_control_panel_state() -> Dict[str, Any]:
+    state = RUNTIME.get_control_panel_state()
+    state["current_mode"] = normalize_session_mode(state.get("current_mode"))
+    if not state.get("current_avatar_preset_id"):
+        state["current_avatar_preset_id"] = get_current_avatar_preset_id()
+    return state
+
+
+def update_control_panel_state(updates: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    normalized_updates = dict(updates or {})
+    if "current_mode" in normalized_updates:
+        normalized_updates["current_mode"] = normalize_session_mode(normalized_updates.get("current_mode"))
+    return RUNTIME.update_control_panel_state(normalized_updates)
+
+
+def get_active_session_summary() -> Optional[Dict[str, Any]]:
+    state = get_control_panel_state()
+    current_thread_id = str(state.get("current_thread_id", "") or "").strip()
+    if current_thread_id:
+        current_session = RUNTIME.get_conversation_session(current_thread_id)
+        if current_session is not None:
+            return current_session
+
+    sessions = RUNTIME.list_conversation_sessions(limit=1, offset=0)
+    if not sessions:
+        return None
+
+    current_session = sessions[0]
+    RUNTIME.mark_current_session(
+        current_session.get("thread_id", ""),
+        mode=current_session.get("mode") or state.get("current_mode", "chat"),
+        avatar_preset_id=current_session.get("avatar_preset_id") or state.get("current_avatar_preset_id", ""),
+        display_title=current_session.get("display_title", ""),
+    )
+    return current_session
+
+
+def ensure_active_session_state() -> Dict[str, Any]:
+    state = get_control_panel_state()
+    current_session = get_active_session_summary()
+    if current_session is None:
+        return state
+
+    update_payload = {
+        "current_thread_id": current_session.get("thread_id", ""),
+        "current_mode": current_session.get("mode") or state.get("current_mode", "chat"),
+        "current_avatar_preset_id": current_session.get("avatar_preset_id") or state.get("current_avatar_preset_id", ""),
+    }
+    return update_control_panel_state(update_payload)
+
+
+def start_new_conversation(mode: Optional[str] = None) -> Dict[str, Any]:
+    effective_mode = normalize_session_mode(mode or get_control_panel_state().get("current_mode"))
+    current_avatar_preset_id = get_current_avatar_preset_id()
+    thread_id = ensure_runtime_thread_id(None)
+    metadata = {
+        "mode": effective_mode,
+        "display_title": "新对话",
+        "is_current": True,
+        "avatar_preset_id": current_avatar_preset_id,
+    }
+    RUNTIME.mark_current_session(
+        thread_id,
+        mode=effective_mode,
+        avatar_preset_id=current_avatar_preset_id,
+        display_title="新对话",
+    )
+    RUNTIME.update_session_metadata(thread_id, metadata)
+    return {
+        "thread_id": thread_id,
+        "mode": effective_mode,
+        "avatar_preset_id": current_avatar_preset_id,
+    }
+
+
+def apply_avatar_preset_state(preset_id: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    preset = find_avatar_preset(preset_id)
+    if preset is None:
+        return None, "未知人物预设。"
+
+    current_state = get_control_panel_state()
+    updated_state = update_control_panel_state({"current_avatar_preset_id": preset["id"]})
+    active_thread_id = str(updated_state.get("current_thread_id", "") or "").strip()
+    if active_thread_id:
+        RUNTIME.update_session_metadata(
+            active_thread_id,
+            {
+                "avatar_preset_id": preset["id"],
+                "mode": normalize_session_mode(updated_state.get("current_mode")),
+                "is_current": True,
+            },
+        )
+
+    return serialize_avatar_preset(preset), None
 
 
 class BackendState:
@@ -803,6 +1116,15 @@ def persist_conversation_turn(
     metadata: Optional[Dict[str, Any]] = None,
 ) -> None:
     append_conversation_history_turn(profile_id, thread_id, user_message, assistant_message)
+    panel_state = get_control_panel_state()
+    session_metadata = {
+        "mode": normalize_session_mode(panel_state.get("current_mode")),
+        "avatar_preset_id": str(panel_state.get("current_avatar_preset_id", "") or "").strip(),
+        "is_current": str(panel_state.get("current_thread_id", "") or "").strip() == str(thread_id or "").strip(),
+    }
+    if metadata:
+        session_metadata.update(metadata)
+
     RUNTIME.record_chat_turn(
         thread_id=thread_id,
         user_message=user_message,
@@ -810,7 +1132,7 @@ def persist_conversation_turn(
         user_id=user_id,
         model_id=model_id,
         source=source,
-        metadata=metadata,
+        metadata=session_metadata,
     )
 
 
@@ -1004,6 +1326,96 @@ async def synthesize_optional_tts(
         return None, str(exception)
 
 
+def encode_stream_event(payload: Dict[str, Any]) -> bytes:
+    return (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+async def generate_tts_stream_events(
+    text: str,
+    voice: Optional[str],
+    thread_id: Optional[str],
+    user_id: Optional[str],
+    options: Optional[Dict[str, Any]] = None,
+) -> AsyncIterator[bytes]:
+    normalized_text = str(text or "").strip()
+    resolved_thread_id = ensure_runtime_thread_id(thread_id)
+    stream_segments = split_text_for_streaming(normalized_text)
+    resolved_voice = voice or getattr(RUNTIME.tts_service, "default_voice", "") or ""
+    resolved_options = dict(options or {})
+
+    yield encode_stream_event(
+        {
+            "type": "metadata",
+            "text": normalized_text,
+            "thread_id": resolved_thread_id,
+            "voice": resolved_voice,
+            "chunk_total": len(stream_segments),
+        }
+    )
+
+    if not normalized_text:
+        yield encode_stream_event({"type": "error", "stage": "validation", "error": "text is required"})
+        yield encode_stream_event({"type": "done", "thread_id": resolved_thread_id, "chunk_total": 0})
+        return
+
+    if not stream_segments:
+        yield encode_stream_event({"type": "error", "stage": "segmentation", "error": "No streamable text segments were produced."})
+        yield encode_stream_event({"type": "done", "thread_id": resolved_thread_id, "chunk_total": 0})
+        return
+
+    for index, segment in enumerate(stream_segments):
+        try:
+            result = await RUNTIME.tts_service.synthesize(
+                segment,
+                voice=voice,
+                thread_id=resolved_thread_id,
+                user_id=user_id,
+                options=resolved_options,
+            )
+        except TTSServiceUnavailableError as exception:
+            logging.warning("[TTS] Stream synthesis skipped: %s", exception)
+            yield encode_stream_event(
+                {
+                    "type": "error",
+                    "stage": "tts",
+                    "chunk_index": index,
+                    "error": str(exception),
+                }
+            )
+            break
+        except Exception as exception:
+            logging.exception("[TTS] Stream synthesis failed")
+            yield encode_stream_event(
+                {
+                    "type": "error",
+                    "stage": "tts",
+                    "chunk_index": index,
+                    "error": str(exception),
+                }
+            )
+            break
+
+        yield encode_stream_event(
+            {
+                "type": "tts_chunk",
+                "chunk_index": index,
+                "chunk_total": len(stream_segments),
+                "is_final": index == len(stream_segments) - 1,
+                "text": segment,
+                "tts": result.to_payload(),
+            }
+        )
+
+    yield encode_stream_event(
+        {
+            "type": "done",
+            "thread_id": resolved_thread_id,
+            "voice": resolved_voice,
+            "chunk_total": len(stream_segments),
+        }
+    )
+
+
 def build_executor_queue_result(task: Optional[Dict[str, Any]], action_type: str, value: str) -> Tuple[bool, str]:
     if not task:
         return False, f"Failed to queue {action_type}: {value}"
@@ -1092,6 +1504,9 @@ def is_retryable_audio_message(message: Optional[str]) -> bool:
     return (
         "audio signal is silent" in normalized
         or "audio data is empty" in normalized
+        or "the audio is empty" in normalized
+        or "audio is empty" in normalized
+        or "internalerror.algo.invalidparameter" in normalized
         or "no speech recognized" in normalized
         or normalized.startswith("未识别清楚")
     )
@@ -1292,10 +1707,22 @@ def serialize_chat_profile(profile: ChatProfile) -> Dict[str, Any]:
         "id": profile.profile_id,
         "name": profile.name,
         "provider": profile.provider,
+        "api_url": profile.api_url,
         "model": profile.model,
+        "temperature": profile.temperature,
+        "max_tokens": profile.max_tokens,
         "enabled": profile.enabled,
         "is_default": profile.profile_id == DEFAULT_CHAT_PROFILE_ID,
         "is_agent_default": profile.profile_id == DEFAULT_AGENT_CHAT_PROFILE_ID,
+        "role_scope": (
+            "both"
+            if profile.profile_id == DEFAULT_CHAT_PROFILE_ID and profile.profile_id == DEFAULT_AGENT_CHAT_PROFILE_ID
+            else "agent"
+            if profile.profile_id == DEFAULT_AGENT_CHAT_PROFILE_ID
+            else "chat"
+            if profile.profile_id == DEFAULT_CHAT_PROFILE_ID
+            else "custom"
+        ),
     }
 
 
@@ -2791,24 +3218,20 @@ class DashScopeSTTProvider(STTProvider):
         audio_base64 = base64.b64encode(audio_data).decode("ascii")
         data_uri = f"data:audio/wav;base64,{audio_base64}"
 
-        guidance_text = (
-            "请将这段语音准确转写为简体中文。"
-            "如果环境嘈杂，请尽量提取真实说话内容，不要编造与音频无关的句子。"
-        )
-        if str(prompt_override or "").strip():
-            guidance_text = f"{guidance_text} 额外提示：{str(prompt_override).strip()}"
-
         payload = {
             "model": CONFIG["stt_dashscope_model"],
             "messages": [
                 {
                     "role": "user",
                     "content": [
-                        {"type": "input_audio", "input_audio": {"data": data_uri, "format": "wav"}},
-                        {"type": "text", "text": guidance_text},
+                        {"type": "input_audio", "input_audio": {"data": data_uri}},
                     ],
                 }
             ],
+            "stream": False,
+            "asr_options": {
+                "enable_itn": False,
+            },
         }
 
         headers = {
@@ -3260,11 +3683,11 @@ async def execute_parsed_commands(results):
 
 async def read_uploaded_audio(
     request: RequestAdapter,
-) -> Tuple[Optional[bytes], Optional[str], Optional[str], Optional[str], Optional[str], Optional[str], Optional[str]]:
+) -> Tuple[Optional[bytes], Optional[str], Optional[str], Optional[str], Optional[str], Optional[str], Dict[str, Any], Optional[str]]:
     try:
         reader = await request.multipart()
     except Exception as exception:
-        return None, None, None, None, None, None, f"Invalid multipart request: {exception}"
+        return None, None, None, None, None, None, {}, f"Invalid multipart request: {exception}"
 
     audio_data: Optional[bytes] = None
     model_id: Optional[str] = None
@@ -3272,13 +3695,14 @@ async def read_uploaded_audio(
     user_id: Optional[str] = None
     stt_prompt: Optional[str] = None
     stt_purpose: Optional[str] = None
+    extra_fields: Dict[str, Any] = {}
 
     while True:
         field = await reader.next()
         if field is None:
             if audio_data is None:
-                return None, model_id, thread_id, user_id, stt_prompt, stt_purpose, "No audio data"
-            return audio_data, model_id, thread_id, user_id, stt_prompt, stt_purpose, None
+                return None, model_id, thread_id, user_id, stt_prompt, stt_purpose, extra_fields, "No audio data"
+            return audio_data, model_id, thread_id, user_id, stt_prompt, stt_purpose, extra_fields, None
 
         if field.name == "file":
             audio_data = await field.read()
@@ -3304,7 +3728,197 @@ async def read_uploaded_audio(
             stt_purpose = (await field.text()).strip().lower() or None
             continue
 
-        await field.read(decode=False)
+        extra_fields[field.name] = (await field.text()).strip()
+
+
+def build_panel_bootstrap_payload(session_limit: int = 30, recent_limit: int = 6, message_limit: int = 80) -> Dict[str, Any]:
+    state = ensure_active_session_state()
+    current_session = get_active_session_summary()
+    current_thread_id = str((current_session or {}).get("thread_id", state.get("current_thread_id", "")) or "").strip()
+    if current_session is None and current_thread_id:
+        current_session = RUNTIME.get_conversation_session(current_thread_id)
+
+    sessions = RUNTIME.list_conversation_sessions(limit=session_limit, offset=0)
+    recent_sessions = sessions[: max(1, recent_limit)]
+    current_messages = RUNTIME.list_conversation_messages(current_thread_id, limit=message_limit) if current_thread_id else []
+    default_profile = CHAT_PROFILES.get(DEFAULT_CHAT_PROFILE_ID)
+    default_agent_profile = CHAT_PROFILES.get(DEFAULT_AGENT_CHAT_PROFILE_ID)
+    current_avatar_preset_id = str(state.get("current_avatar_preset_id", "") or "").strip() or get_current_avatar_preset_id()
+
+    return {
+        "active_thread_id": current_thread_id,
+        "current_mode": normalize_session_mode(state.get("current_mode")),
+        "current_avatar_preset_id": current_avatar_preset_id,
+        "active_panel": str(state.get("active_panel", "conversation") or "conversation"),
+        "selected_settings_section": str(state.get("selected_settings_section", "") or "").strip(),
+        "expanded_task_id": str(state.get("expanded_task_id", "") or "").strip(),
+        "current_session": current_session or {},
+        "sessions": sessions,
+        "recent_sessions": recent_sessions,
+        "current_messages": current_messages,
+        "default_model_id": DEFAULT_CHAT_PROFILE_ID,
+        "default_model_name": default_profile.name if default_profile else "",
+        "default_agent_model_id": DEFAULT_AGENT_CHAT_PROFILE_ID,
+        "default_agent_model_name": default_agent_profile.name if default_agent_profile else "",
+        "models": [serialize_chat_profile(profile) for profile in CHAT_PROFILES.values()],
+        "avatar_presets": list_avatar_presets(),
+        "runtime": RUNTIME.capabilities_snapshot(),
+    }
+
+
+def classify_control_intent(text: str) -> Dict[str, Any]:
+    normalized = str(text or "").strip().lower()
+    if not normalized:
+        return {"handled": False, "reason": "empty"}
+
+    if "新建对话" in normalized or "新的对话" in normalized or "开个新对话" in normalized:
+        return {"handled": True, "command": "start_new_conversation"}
+    if "回到当前" in normalized:
+        return {"handled": True, "command": "return_to_current"}
+    if "历史" in normalized:
+        return {"handled": True, "command": "open_history"}
+    if "模型管理" in normalized or "模型设置" in normalized:
+        return {"handled": True, "command": "open_settings", "section": "models"}
+    if "音频设置" in normalized or "麦克风设置" in normalized or "语音设置" in normalized:
+        return {"handled": True, "command": "open_settings", "section": "audio"}
+    if "设置" in normalized:
+        return {"handled": True, "command": "open_settings", "section": ""}
+    if "任务" in normalized or ("agent" in normalized and "模式" not in normalized):
+        return {"handled": True, "command": "open_tasks"}
+    if "陪伴模式" in normalized:
+        return {"handled": True, "command": "set_mode", "mode": "companion"}
+    if "聊天模式" in normalized:
+        return {"handled": True, "command": "set_mode", "mode": "chat"}
+    if "agent模式" in normalized or "代理模式" in normalized:
+        return {"handled": True, "command": "set_mode", "mode": "agent"}
+    if "执行模式" in normalized:
+        return {"handled": True, "command": "set_mode", "mode": "execute"}
+    if "上一个对话" in normalized or "上个对话" in normalized or "最近对话" in normalized:
+        sessions = RUNTIME.list_conversation_sessions(limit=3, offset=0)
+        state = get_control_panel_state()
+        current_thread_id = str(state.get("current_thread_id", "") or "").strip()
+        for session in sessions:
+            session_thread_id = str(session.get("thread_id", "") or "").strip()
+            if session_thread_id and session_thread_id != current_thread_id:
+                return {"handled": True, "command": "resume_session", "thread_id": session_thread_id}
+        return {"handled": False, "reason": "no_alternate_session"}
+    if "换皮" in normalized or "皮肤" in normalized or "外观" in normalized:
+        for preset in list_avatar_presets():
+            preset_name = str(preset.get("name", "") or "").strip().lower()
+            if preset_name and preset_name in normalized:
+                return {"handled": True, "command": "apply_avatar_preset", "preset_id": preset.get("id", "")}
+        return {"handled": True, "command": "open_settings", "section": "avatar"}
+
+    return {"handled": False, "reason": "chat"}
+
+
+def apply_panel_command(command: str, payload: Optional[Dict[str, Any]] = None) -> Tuple[bool, Dict[str, Any], Optional[str]]:
+    normalized_command = str(command or "").strip().lower()
+    data = dict(payload or {})
+    state = get_control_panel_state()
+
+    if normalized_command == "set_mode":
+        next_mode = normalize_session_mode(data.get("mode") or state.get("current_mode"))
+        update_control_panel_state({"current_mode": next_mode})
+        current_thread_id = str(state.get("current_thread_id", "") or "").strip()
+        if current_thread_id:
+            RUNTIME.update_session_metadata(current_thread_id, {"mode": next_mode, "is_current": True})
+        return True, build_panel_bootstrap_payload(), None
+
+    if normalized_command == "set_panel":
+        update_control_panel_state({"active_panel": str(data.get("panel", "conversation") or "conversation").strip() or "conversation"})
+        return True, build_panel_bootstrap_payload(), None
+
+    if normalized_command == "focus_settings":
+        update_control_panel_state(
+            {
+                "active_panel": "settings",
+                "selected_settings_section": str(data.get("section", "") or "").strip(),
+            }
+        )
+        return True, build_panel_bootstrap_payload(), None
+
+    if normalized_command == "open_history":
+        update_control_panel_state({"active_panel": "history"})
+        return True, build_panel_bootstrap_payload(), None
+
+    if normalized_command == "open_tasks":
+        update_control_panel_state({"active_panel": "tasks"})
+        if data.get("task_id"):
+            update_control_panel_state({"expanded_task_id": str(data.get("task_id") or "").strip()})
+        return True, build_panel_bootstrap_payload(), None
+
+    if normalized_command == "open_settings":
+        update_control_panel_state(
+            {
+                "active_panel": "settings",
+                "selected_settings_section": str(data.get("section", "") or "").strip(),
+            }
+        )
+        return True, build_panel_bootstrap_payload(), None
+
+    if normalized_command == "start_new_conversation":
+        mode = normalize_session_mode(data.get("mode") or state.get("current_mode"))
+        start_new_conversation(mode=mode)
+        update_control_panel_state({"active_panel": "conversation"})
+        return True, build_panel_bootstrap_payload(), None
+
+    if normalized_command == "resume_session":
+        thread_id = str(data.get("thread_id") or data.get("threadId") or "").strip()
+        if not thread_id:
+            return False, build_panel_bootstrap_payload(), "thread_id is required"
+        session = RUNTIME.get_conversation_session(thread_id)
+        if session is None:
+            return False, build_panel_bootstrap_payload(), "会话不存在。"
+        RUNTIME.mark_current_session(
+            thread_id,
+            mode=session.get("mode") or state.get("current_mode"),
+            avatar_preset_id=session.get("avatar_preset_id") or state.get("current_avatar_preset_id"),
+            display_title=session.get("display_title", ""),
+        )
+        update_control_panel_state({"active_panel": "conversation"})
+        return True, build_panel_bootstrap_payload(), None
+
+    if normalized_command == "return_to_current":
+        ensure_active_session_state()
+        update_control_panel_state({"active_panel": "conversation"})
+        return True, build_panel_bootstrap_payload(), None
+
+    if normalized_command == "apply_avatar_preset":
+        preset_id = str(data.get("preset_id") or data.get("presetId") or "").strip()
+        preset, error = apply_avatar_preset_state(preset_id)
+        if error:
+            return False, build_panel_bootstrap_payload(), error
+
+        update_control_panel_state({"active_panel": "avatar"})
+        response_payload = build_panel_bootstrap_payload()
+        response_payload["applied_avatar_preset"] = preset
+        return True, response_payload, None
+
+    return False, build_panel_bootstrap_payload(), f"Unsupported panel command: {normalized_command}"
+
+
+def publish_panel_state_event() -> None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    payload = {"type": "panel_state", "payload": build_panel_bootstrap_payload()}
+    loop.create_task(EVENT_HUB.broadcast_panel(payload))
+    loop.create_task(
+        EVENT_HUB.broadcast_avatar(
+            {
+                "type": "avatar_state",
+                "payload": {
+                    "active_thread_id": payload["payload"].get("active_thread_id", ""),
+                    "current_mode": payload["payload"].get("current_mode", "chat"),
+                    "current_avatar_preset_id": payload["payload"].get("current_avatar_preset_id", ""),
+                    "active_panel": payload["payload"].get("active_panel", "conversation"),
+                },
+            }
+        )
+    )
 
 
 async def health_check(_request: RequestAdapter) -> Response:
@@ -3416,6 +4030,24 @@ async def tts_route(request: RequestAdapter) -> Response:
     if not text:
         return json_error("text is required", status=400)
 
+    if response_mode == "stream":
+        return StreamingResponse(
+            generate_tts_stream_events(
+                text,
+                voice=voice,
+                thread_id=thread_id,
+                user_id=user_id,
+                options=tts_options,
+            ),
+            media_type="application/x-ndjson",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+                "X-TTS-Voice": voice or RUNTIME.tts_service.default_voice,
+                "X-TTS-Thread-Id": thread_id,
+            },
+        )
+
     try:
         result = await RUNTIME.tts_service.synthesize(
             text,
@@ -3451,7 +4083,7 @@ async def tts_route(request: RequestAdapter) -> Response:
 
 
 async def stt_route(request: RequestAdapter) -> Response:
-    audio_data, _model_id, _thread_id, _user_id, stt_prompt, stt_purpose, error = await read_uploaded_audio(request)
+    audio_data, _model_id, _thread_id, _user_id, stt_prompt, stt_purpose, _extra_fields, error = await read_uploaded_audio(request)
     if error:
         return json_error(error, status=400)
 
@@ -3483,6 +4115,14 @@ async def chat_route(request: RequestAdapter) -> Response:
     voice, include_tts, _response_mode, tts_options = parse_tts_request_options(data)
     if not message:
         return json_error("Message is required", status=400)
+
+    current_state = get_control_panel_state()
+    effective_mode = normalize_session_mode(current_state.get("current_mode"))
+    RUNTIME.mark_current_session(
+        thread_id,
+        mode=effective_mode if effective_mode in {"companion", "chat"} else "chat",
+        avatar_preset_id=current_state.get("current_avatar_preset_id") or get_current_avatar_preset_id(),
+    )
 
     response, error, profile, error_code = await chat_with_ai(
         message,
@@ -3532,6 +4172,7 @@ async def chat_route(request: RequestAdapter) -> Response:
         response_payload["tts"] = tts_payload
     if tts_error:
         response_payload["tts_error"] = tts_error
+    publish_panel_state_event()
     return json_success(response_payload)
 
 
@@ -3548,6 +4189,14 @@ async def agent_chat_route(request: RequestAdapter) -> Response:
     voice, include_tts, _response_mode, tts_options = parse_tts_request_options(data)
     if not message:
         return json_error("Message is required", status=400)
+
+    current_state = get_control_panel_state()
+    effective_mode = normalize_session_mode(current_state.get("current_mode"))
+    RUNTIME.mark_current_session(
+        thread_id,
+        mode=effective_mode if effective_mode in {"agent", "execute"} else "agent",
+        avatar_preset_id=current_state.get("current_avatar_preset_id") or get_current_avatar_preset_id(),
+    )
 
     agent_status = get_agent_status(model_id=model_id)
     if not agent_status.get("available", False):
@@ -3599,15 +4248,24 @@ async def agent_chat_route(request: RequestAdapter) -> Response:
         response_payload["tts"] = tts_payload
     if tts_error:
         response_payload["tts_error"] = tts_error
+    publish_panel_state_event()
     return json_success(response_payload)
 
 
 async def one_shot_route(request: RequestAdapter) -> Response:
-    audio_data, model_id, thread_id, user_id, _stt_prompt, _stt_purpose, error = await read_uploaded_audio(request)
+    audio_data, model_id, thread_id, user_id, _stt_prompt, _stt_purpose, extra_fields, error = await read_uploaded_audio(request)
     if error:
         return json_error(error, status=400)
 
     thread_id = ensure_runtime_thread_id(thread_id)
+    current_state = get_control_panel_state()
+    effective_mode = normalize_session_mode(current_state.get("current_mode"))
+    RUNTIME.mark_current_session(
+        thread_id,
+        mode=effective_mode if effective_mode in {"companion", "chat"} else "chat",
+        avatar_preset_id=current_state.get("current_avatar_preset_id") or get_current_avatar_preset_id(),
+    )
+    voice, include_tts, _response_mode, tts_options = parse_tts_request_options(extra_fields)
     stt_result = await recognize_speech(audio_data)
     if stt_result.error:
         return json_error(
@@ -3649,12 +4307,16 @@ async def one_shot_route(request: RequestAdapter) -> Response:
         },
     )
     command_results = await execute_parsed_commands(parsed_commands) if parsed_commands else []
-    tts_payload, tts_error = await synthesize_optional_tts(
-        visible_response,
-        voice=None,
-        thread_id=thread_id,
-        user_id=user_id,
-    )
+    tts_payload = None
+    tts_error = None
+    if include_tts:
+        tts_payload, tts_error = await synthesize_optional_tts(
+            visible_response,
+            voice=voice,
+            thread_id=thread_id,
+            user_id=user_id,
+            options=tts_options,
+        )
 
     response_payload = {
         "text": stt_result.text,
@@ -3671,15 +4333,24 @@ async def one_shot_route(request: RequestAdapter) -> Response:
         response_payload["tts"] = tts_payload
     if tts_error:
         response_payload["tts_error"] = tts_error
+    publish_panel_state_event()
     return json_success(response_payload)
 
 
 async def agent_one_shot_route(request: RequestAdapter) -> Response:
-    audio_data, model_id, thread_id, user_id, _stt_prompt, _stt_purpose, error = await read_uploaded_audio(request)
+    audio_data, model_id, thread_id, user_id, _stt_prompt, _stt_purpose, extra_fields, error = await read_uploaded_audio(request)
     if error:
         return json_error(error, status=400)
 
     thread_id = ensure_runtime_thread_id(thread_id)
+    current_state = get_control_panel_state()
+    effective_mode = normalize_session_mode(current_state.get("current_mode"))
+    RUNTIME.mark_current_session(
+        thread_id,
+        mode=effective_mode if effective_mode in {"agent", "execute"} else "agent",
+        avatar_preset_id=current_state.get("current_avatar_preset_id") or get_current_avatar_preset_id(),
+    )
+    voice, include_tts, _response_mode, tts_options = parse_tts_request_options(extra_fields)
     agent_status = get_agent_status(model_id=model_id)
     if not agent_status.get("available", False):
         return json_error(agent_status.get("reason", "Experimental LangGraph agent is unavailable."), status=503)
@@ -3722,12 +4393,16 @@ async def agent_one_shot_route(request: RequestAdapter) -> Response:
             "stt_fallback_provider": stt_result.fallback_provider,
         },
     )
-    tts_payload, tts_error = await synthesize_optional_tts(
-        assistant_response,
-        voice=None,
-        thread_id=resolved_thread_id,
-        user_id=user_id,
-    )
+    tts_payload = None
+    tts_error = None
+    if include_tts:
+        tts_payload, tts_error = await synthesize_optional_tts(
+            assistant_response,
+            voice=voice,
+            thread_id=resolved_thread_id,
+            user_id=user_id,
+            options=tts_options,
+        )
 
     response_payload = {
         "text": stt_result.text,
@@ -3745,6 +4420,7 @@ async def agent_one_shot_route(request: RequestAdapter) -> Response:
         response_payload["tts"] = tts_payload
     if tts_error:
         response_payload["tts_error"] = tts_error
+    publish_panel_state_event()
     return json_success(response_payload)
 
 
@@ -4087,9 +4763,199 @@ async def chat_models_route(_request: RequestAdapter) -> Response:
     )
 
 
+async def create_chat_model_route(request: RequestAdapter) -> Response:
+    try:
+        data = await request.json()
+    except Exception as exception:
+        return json_error(f"Invalid JSON body: {exception}", status=400)
+
+    raw_config = load_raw_config_file()
+    raw_profiles = raw_config.get("chat_profiles") if isinstance(raw_config.get("chat_profiles"), list) else []
+    next_profile = {
+        "id": data.get("id"),
+        "name": data.get("name"),
+        "provider": data.get("provider", "openai_compatible"),
+        "api_url": data.get("api_url"),
+        "api_key": data.get("api_key", ""),
+        "model": data.get("model"),
+        "temperature": parse_float(data.get("temperature"), 0.25),
+        "max_tokens": max(1, parse_int(data.get("max_tokens"), 640)),
+        "enabled": parse_bool(data.get("enabled"), True),
+    }
+    parsed_profile = parse_chat_profile(next_profile, len(raw_profiles) + 1)
+    if parsed_profile is None or not parsed_profile.api_url or not parsed_profile.model:
+        return json_error("模型配置缺少必要字段。", status=400)
+
+    if any(sanitize_identifier(item.get("id") or item.get("name"), "") == parsed_profile.profile_id for item in raw_profiles if isinstance(item, dict)):
+        return json_error("模型 id 已存在。", status=409)
+
+    raw_profiles.append(next_profile)
+    raw_config["chat_profiles"] = raw_profiles
+    if parse_bool(data.get("set_as_default"), False):
+        raw_config["default_chat_profile"] = parsed_profile.profile_id
+    if parse_bool(data.get("set_as_agent_default"), False):
+        raw_config["default_agent_chat_profile"] = parsed_profile.profile_id
+
+    save_config(raw_config)
+    reload_runtime_configuration()
+    publish_panel_state_event()
+    return json_success({"model": serialize_chat_profile(CHAT_PROFILES[parsed_profile.profile_id])}, status=201)
+
+
+async def update_chat_model_route(request: RequestAdapter, profile_id: str) -> Response:
+    try:
+        data = await request.json()
+    except Exception as exception:
+        return json_error(f"Invalid JSON body: {exception}", status=400)
+
+    normalized_profile_id = sanitize_identifier(profile_id, "")
+    raw_config = load_raw_config_file()
+    raw_profiles = raw_config.get("chat_profiles") if isinstance(raw_config.get("chat_profiles"), list) else []
+
+    target_profile = None
+    for item in raw_profiles:
+        if not isinstance(item, dict):
+            continue
+        if sanitize_identifier(item.get("id") or item.get("name"), "") == normalized_profile_id:
+            target_profile = item
+            break
+
+    if target_profile is None:
+        return json_error("模型不存在。", status=404)
+
+    for field_name in ("name", "provider", "api_url", "api_key", "model", "enabled", "temperature", "max_tokens"):
+        if field_name in data:
+            target_profile[field_name] = data.get(field_name)
+
+    if "set_as_default" in data and parse_bool(data.get("set_as_default"), False):
+        raw_config["default_chat_profile"] = normalized_profile_id
+    if "set_as_agent_default" in data and parse_bool(data.get("set_as_agent_default"), False):
+        raw_config["default_agent_chat_profile"] = normalized_profile_id
+
+    save_config(raw_config)
+    reload_runtime_configuration()
+    profile = CHAT_PROFILES.get(normalized_profile_id)
+    if profile is None:
+        return json_error("模型更新后不可用。", status=500)
+    publish_panel_state_event()
+    return json_success({"model": serialize_chat_profile(profile)})
+
+
+async def test_chat_model_route(_request: RequestAdapter, profile_id: str) -> Response:
+    normalized_profile_id = sanitize_identifier(profile_id, "")
+    profile = CHAT_PROFILES.get(normalized_profile_id)
+    if profile is None:
+        return json_error("模型不存在。", status=404)
+    if not profile.enabled:
+        return json_error("模型已禁用。", status=400)
+
+    if is_loopback_chat_endpoint(profile.api_url):
+        return json_success({"ok": True, "message": "本地兼容服务已跳过远程探测。", "model": serialize_chat_profile(profile)})
+
+    api_key_error = require_chat_api_key(profile)
+    if api_key_error:
+        return json_error(api_key_error, status=400)
+
+    import aiohttp  # 导入模块 aiohttp
+
+    try:
+        session = await get_http_session()
+        async with session.get(
+            f"{profile.api_url}/models",
+            headers={"Authorization": f"Bearer {profile.api_key}"},
+        ) as response:
+            response_text = await response.text()
+            ok = 200 <= response.status < 300
+            if not ok:
+                return json_error(
+                    f"模型探测失败 ({response.status}): {response_text}",
+                    status=502,
+                )
+            return json_success(
+                {
+                    "ok": True,
+                    "message": "模型连接测试成功。",
+                    "status": response.status,
+                    "model": serialize_chat_profile(profile),
+                }
+            )
+    except aiohttp.ClientError as exception:
+        return json_error(f"模型连接失败: {exception}", status=502)
+
+
+async def avatar_presets_route(_request: RequestAdapter) -> Response:
+    return json_success(
+        {
+            "current_avatar_preset_id": get_current_avatar_preset_id(),
+            "presets": list_avatar_presets(),
+        }
+    )
+
+
+async def apply_avatar_preset_route(_request: RequestAdapter, preset_id: str) -> Response:
+    preset, error = apply_avatar_preset_state(preset_id)
+    if error:
+        return json_error(error, status=404)
+    publish_panel_state_event()
+    return json_success({"preset": preset, "state": build_panel_bootstrap_payload()})
+
+
+async def panel_bootstrap_route(request: RequestAdapter) -> Response:
+    try:
+        session_limit = parse_non_negative_query_int(request.query.get("limit"), 30)
+        recent_limit = parse_non_negative_query_int(request.query.get("recent_limit"), 6)
+        message_limit = parse_non_negative_query_int(request.query.get("message_limit"), 80)
+    except ValueError:
+        return json_error("limit 参数必须是非负整数", status=400)
+
+    return json_success(build_panel_bootstrap_payload(session_limit=session_limit, recent_limit=recent_limit, message_limit=message_limit))
+
+
+async def panel_commands_route(request: RequestAdapter) -> Response:
+    try:
+        data = await request.json()
+    except Exception as exception:
+        return json_error(f"Invalid JSON body: {exception}", status=400)
+
+    command = str(data.get("command", "")).strip()
+    if not command:
+        return json_error("command is required", status=400)
+
+    success, payload, error = apply_panel_command(command, data)
+    if not success:
+        return json_error(error or "Panel command failed", status=400)
+    publish_panel_state_event()
+    return json_success(payload)
+
+
+async def control_intent_route(request: RequestAdapter) -> Response:
+    try:
+        data = await request.json()
+    except Exception as exception:
+        return json_error(f"Invalid JSON body: {exception}", status=400)
+
+    text = str(data.get("text", "") or "").strip()
+    intent = classify_control_intent(text)
+    if not intent.get("handled", False):
+        payload = build_panel_bootstrap_payload()
+        payload["handled"] = False
+        payload["reason"] = intent.get("reason", "chat")
+        return json_success(payload)
+
+    command = str(intent.get("command", "")).strip()
+    success, payload, error = apply_panel_command(command, intent)
+    if not success:
+        return json_error(error or "Control intent failed", status=400)
+    payload["handled"] = True
+    payload["command"] = command
+    publish_panel_state_event()
+    return json_success(payload)
+
+
 async def init_route(_request: RequestAdapter) -> Response:
     try:
         runtime_storage = RUNTIME.ensure_store_ready()
+        ensure_active_session_state()
         if "local" in {CONFIG["stt_provider"], CONFIG["stt_fallback_provider"]}:
             schedule_whisper_preload()
         schedule_wakeword_whisper_preload()
@@ -4105,6 +4971,7 @@ async def init_route(_request: RequestAdapter) -> Response:
                 "wakeword_preloading": backend.wakeword_whisper_model is None and backend.wakeword_whisper_preload_task is not None,
                 "runtime_storage": runtime_storage,
                 "tts": RUNTIME.tts_service.capabilities(),
+                "panel_state": build_panel_bootstrap_payload(),
             }
         )
     except Exception as exception:
@@ -4113,8 +4980,8 @@ async def init_route(_request: RequestAdapter) -> Response:
 
 
 def build_fastapi_endpoint(handler):
-    async def endpoint(request: Request) -> Response:
-        return await handler(RequestAdapter(request))
+    async def endpoint(request: Request, **path_params) -> Response:
+        return await handler(RequestAdapter(request), **path_params)
 
     endpoint.__name__ = f"{handler.__name__}_endpoint"
     return endpoint
@@ -4144,12 +5011,55 @@ def create_app() -> FastAPI:
     async def shutdown_event() -> None:
         await close_http_session()
 
+    @app.websocket("/panel/events")
+    async def panel_events_socket(websocket: WebSocket) -> None:
+        await EVENT_HUB.connect_panel(websocket)
+        try:
+            await websocket.send_json({"type": "panel_state", "payload": build_panel_bootstrap_payload()})
+            while True:
+                await websocket.receive_text()
+        except WebSocketDisconnect:
+            await EVENT_HUB.disconnect(websocket)
+        except Exception:
+            await EVENT_HUB.disconnect(websocket)
+
+    @app.websocket("/avatar/bridge")
+    async def avatar_bridge_socket(websocket: WebSocket) -> None:
+        await EVENT_HUB.connect_avatar(websocket)
+        try:
+            bootstrap = build_panel_bootstrap_payload()
+            await websocket.send_json(
+                {
+                    "type": "avatar_state",
+                    "payload": {
+                        "active_thread_id": bootstrap.get("active_thread_id", ""),
+                        "current_mode": bootstrap.get("current_mode", "chat"),
+                        "current_avatar_preset_id": bootstrap.get("current_avatar_preset_id", ""),
+                        "active_panel": bootstrap.get("active_panel", "conversation"),
+                    },
+                }
+            )
+            while True:
+                await websocket.receive_text()
+        except WebSocketDisconnect:
+            await EVENT_HUB.disconnect(websocket)
+        except Exception:
+            await EVENT_HUB.disconnect(websocket)
+
     routes = [
         (["GET"], "/health", health_check),
         (["GET"], "/runtime/capabilities", runtime_capabilities_route),
         (["GET"], "/chat_models", chat_models_route),
+        (["POST"], "/chat_models", create_chat_model_route),
+        (["PATCH"], "/chat_models/{profile_id}", update_chat_model_route),
+        (["POST"], "/chat_models/{profile_id}/test", test_chat_model_route),
         (["GET"], "/history/sessions", history_sessions_route),
         (["GET"], "/history/messages", history_messages_route),
+        (["GET"], "/panel/bootstrap", panel_bootstrap_route),
+        (["POST"], "/panel/commands", panel_commands_route),
+        (["POST"], "/control/intent", control_intent_route),
+        (["GET"], "/avatar/presets", avatar_presets_route),
+        (["POST"], "/avatar/presets/{preset_id}/apply", apply_avatar_preset_route),
         (["GET"], "/executor/devices", executor_devices_route),
         (["GET"], "/agent/pending_commands", agent_pending_commands_route),
         (["POST"], "/agent/request_command", agent_request_command_route),

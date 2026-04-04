@@ -16,6 +16,8 @@ from runtime_store import (
 from tts_service import build_tts_service
 
 DEFAULT_WAKEWORD_SCOPE = "global"
+CONTROL_PANEL_SCOPE = "control_panel"
+CONTROL_PANEL_STATE_KEY = "state"
 DEFAULT_WAKEWORD_LEXICON: List[Dict[str, Any]] = [
     {"phrase": "爱莉", "kind": "canonical", "enabled": True, "source": "seed", "priority": 100},
     {"phrase": "爱莉希雅", "kind": "canonical", "enabled": True, "source": "seed", "priority": 90},
@@ -48,7 +50,7 @@ class DesktopRuntimeContext:
             },
             "transport": {
                 "http": {"enabled": True, "role": "request-response"},
-                "websocket": {"enabled": False, "status": "reserved", "role": "future realtime events"},
+                "websocket": {"enabled": True, "status": "active", "role": "panel/avatar realtime events"},
             },
             "storage": self.store.status().to_dict(),
             "wakeword_lexicon": {
@@ -105,6 +107,16 @@ class DesktopRuntimeContext:
             logging.exception("[Runtime] Failed to load conversation sessions")
             return []
 
+    def get_conversation_session(self, thread_id: str) -> Optional[Dict[str, Any]]:
+        try:
+            summary = self.store.get_session_summary(thread_id=thread_id)
+            if summary is None:
+                return None
+            return summary.to_dict() if isinstance(summary, ConversationSessionSummary) else dict(summary)
+        except Exception:
+            logging.exception("[Runtime] Failed to load conversation session %s", thread_id)
+            return None
+
     def list_conversation_messages(self, thread_id: str, limit: int = 0) -> List[Dict[str, Any]]:
         try:
             messages = self.store.list_conversation_messages(thread_id=thread_id, limit=limit)
@@ -126,6 +138,80 @@ class DesktopRuntimeContext:
         except Exception:
             logging.exception("[Runtime] Failed to count messages for thread %s", thread_id)
             return 0
+
+    def get_control_panel_state(self) -> Dict[str, Any]:
+        default_state = {
+            "current_thread_id": "",
+            "current_mode": "chat",
+            "current_avatar_preset_id": "",
+            "active_panel": "conversation",
+            "selected_settings_section": "",
+            "expanded_task_id": "",
+        }
+        try:
+            stored = self.store.get_memory_entry(CONTROL_PANEL_SCOPE, CONTROL_PANEL_STATE_KEY)
+            if stored:
+                default_state.update({key: value for key, value in stored.items() if value is not None})
+            return default_state
+        except Exception:
+            logging.exception("[Runtime] Failed to load control panel state")
+            return default_state
+
+    def update_control_panel_state(self, updates: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        next_state = self.get_control_panel_state()
+        next_state.update({key: value for key, value in (updates or {}).items() if value is not None})
+        try:
+            return self.store.put_memory_entry(CONTROL_PANEL_SCOPE, CONTROL_PANEL_STATE_KEY, next_state)
+        except Exception:
+            logging.exception("[Runtime] Failed to persist control panel state")
+            return next_state
+
+    def update_session_metadata(
+        self,
+        thread_id: str,
+        metadata: Optional[Dict[str, Any]],
+        replace: bool = False,
+    ) -> Dict[str, Any]:
+        try:
+            return self.store.update_session_metadata(thread_id=thread_id, metadata=metadata, replace=replace)
+        except Exception:
+            logging.exception("[Runtime] Failed to update metadata for thread %s", thread_id)
+            return {}
+
+    def mark_current_session(
+        self,
+        thread_id: str,
+        mode: Optional[str] = None,
+        avatar_preset_id: Optional[str] = None,
+        display_title: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        normalized_thread_id = str(thread_id or "").strip()
+        if not normalized_thread_id:
+            return None
+
+        try:
+            self.store.clear_current_session_flags()
+            metadata_updates: Dict[str, Any] = {"is_current": True}
+            if mode is not None:
+                metadata_updates["mode"] = str(mode or "chat").strip().lower() or "chat"
+            if avatar_preset_id is not None:
+                metadata_updates["avatar_preset_id"] = str(avatar_preset_id or "").strip()
+            if display_title is not None:
+                metadata_updates["display_title"] = str(display_title or "").strip()
+
+            self.store.ensure_session(normalized_thread_id, metadata=metadata_updates)
+            self.store.update_session_metadata(normalized_thread_id, metadata_updates)
+
+            state_updates = {"current_thread_id": normalized_thread_id}
+            if mode is not None:
+                state_updates["current_mode"] = metadata_updates["mode"]
+            if avatar_preset_id is not None:
+                state_updates["current_avatar_preset_id"] = metadata_updates["avatar_preset_id"]
+            self.update_control_panel_state(state_updates)
+            return self.get_conversation_session(normalized_thread_id)
+        except Exception:
+            logging.exception("[Runtime] Failed to mark current session %s", normalized_thread_id)
+            return None
 
     def register_executor_device(
         self,

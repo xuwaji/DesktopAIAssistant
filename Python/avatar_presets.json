@@ -1,0 +1,24 @@
+[
+  {
+    "id": "default",
+    "name": "默认外观",
+    "description": "保持当前爱莉希雅的默认视觉表现。",
+    "tts_voice": "alloy",
+    "chat_model_id": "",
+    "agent_model_id": "",
+    "accent_color": "#F7B7C5",
+    "bubble_background": "#18202E",
+    "material_tint": "#FFFFFF"
+  },
+  {
+    "id": "sunrise",
+    "name": "晨曦换皮",
+    "description": "更暖的材质与气泡色调，用于陪伴或轻聊天场景。",
+    "tts_voice": "alloy",
+    "chat_model_id": "",
+    "agent_model_id": "",
+    "accent_color": "#FFB78A",
+    "bubble_background": "#2D1F1A",
+    "material_tint": "#FFE3D4"
+  }
+]

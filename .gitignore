@@ -24,6 +24,7 @@ Python/*
 !Python/runtime_store.py
 !Python/tts_service.py
 !Python/voice_profiles.json
+!Python/avatar_presets.json
 
 # Safety rules for local-only files
 .claude/

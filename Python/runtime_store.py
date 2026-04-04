@@ -210,6 +210,10 @@ class ConversationSessionSummary:
     last_model_id: str = ""
     last_message_role: str = ""
     last_message_preview: str = ""
+    display_title: str = ""
+    mode: str = "chat"
+    is_current: bool = False
+    avatar_preset_id: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -220,6 +224,10 @@ class ConversationSessionSummary:
             "last_model_id": self.last_model_id,
             "last_message_role": self.last_message_role,
             "last_message_preview": self.last_message_preview,
+            "display_title": self.display_title,
+            "mode": self.mode,
+            "is_current": self.is_current,
+            "avatar_preset_id": self.avatar_preset_id,
         }
 
 
@@ -364,7 +372,11 @@ class RuntimeStore:
 
         self._ensure_ready()
         now = utc_now_iso()
-        payload = json.dumps(metadata, ensure_ascii=False) if metadata is not None else "{}"
+        merged_metadata = None
+        if metadata is not None:
+            merged_metadata = self.get_session_metadata(thread_id)
+            merged_metadata.update(metadata)
+        payload = json.dumps(merged_metadata, ensure_ascii=False) if merged_metadata is not None else "{}"
         metadata_provided = 1 if metadata is not None else 0
         with self._lock:
             with self._connect() as connection:
@@ -388,6 +400,169 @@ class RuntimeStore:
                     (thread_id, user_id, client_type, transport, model_id, payload, now, now, metadata_provided),
                 )
                 connection.commit()
+
+    def get_session_metadata(self, thread_id: str) -> Dict[str, Any]:
+        normalized_thread_id = str(thread_id or "").strip()
+        if not normalized_thread_id:
+            return {}
+
+        self._ensure_ready()
+        with self._lock:
+            with self._connect() as connection:
+                row = connection.execute(
+                    """
+                    SELECT metadata_json
+                    FROM sessions
+                    WHERE thread_id = ?
+                    LIMIT 1
+                    """,
+                    (normalized_thread_id,),
+                ).fetchone()
+        return self._json_dict(row["metadata_json"]) if row is not None else {}
+
+    def update_session_metadata(
+        self,
+        thread_id: str,
+        metadata: Optional[Dict[str, Any]],
+        replace: bool = False,
+    ) -> Dict[str, Any]:
+        normalized_thread_id = str(thread_id or "").strip()
+        if not normalized_thread_id:
+            return {}
+
+        next_metadata = dict(metadata or {}) if replace else self.get_session_metadata(normalized_thread_id)
+        if not replace:
+            next_metadata.update(metadata or {})
+
+        self.ensure_session(normalized_thread_id, metadata=next_metadata)
+        return next_metadata
+
+    def clear_current_session_flags(self) -> None:
+        self._ensure_ready()
+        with self._lock:
+            with self._connect() as connection:
+                rows = connection.execute(
+                    """
+                    SELECT thread_id, metadata_json
+                    FROM sessions
+                    """
+                ).fetchall()
+
+                for row in rows:
+                    metadata = self._json_dict(row["metadata_json"])
+                    if not metadata.get("is_current", False):
+                        continue
+
+                    metadata["is_current"] = False
+                    connection.execute(
+                        """
+                        UPDATE sessions
+                        SET metadata_json = ?, updated_at = ?
+                        WHERE thread_id = ?
+                        """,
+                        (json.dumps(metadata, ensure_ascii=False), utc_now_iso(), str(row["thread_id"] or "")),
+                    )
+
+                connection.commit()
+
+    def get_session_summary(self, thread_id: str) -> Optional[ConversationSessionSummary]:
+        normalized_thread_id = str(thread_id or "").strip()
+        if not normalized_thread_id:
+            return None
+
+        self._ensure_ready()
+        with self._lock:
+            with self._connect() as connection:
+                row = connection.execute(
+                    """
+                    SELECT
+                        s.thread_id,
+                        s.created_at,
+                        s.updated_at,
+                        COALESCE(stats.message_count, 0) AS message_count,
+                        COALESCE(s.last_model_id, '') AS last_model_id,
+                        COALESCE(s.metadata_json, '{}') AS metadata_json,
+                        COALESCE(last_message.role, '') AS last_message_role,
+                        COALESCE(last_message.content, '') AS last_message_content
+                    FROM sessions AS s
+                    LEFT JOIN (
+                        SELECT thread_id, COUNT(*) AS message_count
+                        FROM messages
+                        GROUP BY thread_id
+                    ) AS stats
+                        ON stats.thread_id = s.thread_id
+                    LEFT JOIN messages AS last_message
+                        ON last_message.message_id = (
+                            SELECT nested.message_id
+                            FROM messages AS nested
+                            WHERE nested.thread_id = s.thread_id
+                            ORDER BY nested.created_at DESC, nested.message_id DESC
+                            LIMIT 1
+                        )
+                    WHERE s.thread_id = ?
+                    LIMIT 1
+                    """,
+                    (normalized_thread_id,),
+                ).fetchone()
+
+        return self._conversation_session_from_row(row) if row is not None else None
+
+    def put_memory_entry(self, scope: str, memory_key: str, value: Dict[str, Any]) -> Dict[str, Any]:
+        normalized_scope = str(scope or "").strip()
+        normalized_key = str(memory_key or "").strip()
+        if not normalized_scope or not normalized_key:
+            return {}
+
+        payload = dict(value or {})
+        now = utc_now_iso()
+        self._ensure_ready()
+        with self._lock:
+            with self._connect() as connection:
+                connection.execute(
+                    """
+                    INSERT INTO memory_entries (
+                        memory_id,
+                        scope,
+                        memory_key,
+                        value_json,
+                        updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(scope, memory_key) DO UPDATE SET
+                        value_json = excluded.value_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        uuid.uuid4().hex,
+                        normalized_scope,
+                        normalized_key,
+                        json.dumps(payload, ensure_ascii=False),
+                        now,
+                    ),
+                )
+                connection.commit()
+
+        return payload
+
+    def get_memory_entry(self, scope: str, memory_key: str) -> Dict[str, Any]:
+        normalized_scope = str(scope or "").strip()
+        normalized_key = str(memory_key or "").strip()
+        if not normalized_scope or not normalized_key:
+            return {}
+
+        self._ensure_ready()
+        with self._lock:
+            with self._connect() as connection:
+                row = connection.execute(
+                    """
+                    SELECT value_json
+                    FROM memory_entries
+                    WHERE scope = ? AND memory_key = ?
+                    LIMIT 1
+                    """,
+                    (normalized_scope, normalized_key),
+                ).fetchone()
+        return self._json_dict(row["value_json"]) if row is not None else {}
 
     def append_message(
         self,
@@ -482,6 +657,7 @@ class RuntimeStore:
                         s.updated_at,
                         COALESCE(stats.message_count, 0) AS message_count,
                         COALESCE(s.last_model_id, '') AS last_model_id,
+                        COALESCE(s.metadata_json, '{}') AS metadata_json,
                         COALESCE(last_message.role, '') AS last_message_role,
                         COALESCE(last_message.content, '') AS last_message_content
                     FROM sessions AS s
@@ -1317,6 +1493,15 @@ class RuntimeStore:
         )
 
     def _conversation_session_from_row(self, row: sqlite3.Row) -> ConversationSessionSummary:
+        metadata = self._json_dict(row["metadata_json"])
+        display_title = str(metadata.get("display_title", "") or "").strip()
+        mode = str(metadata.get("mode", "chat") or "chat").strip().lower() or "chat"
+        avatar_preset_id = str(metadata.get("avatar_preset_id", "") or "").strip()
+        is_current = bool(metadata.get("is_current", False))
+        last_preview = build_message_preview(row["last_message_content"])
+        if not display_title:
+            display_title = last_preview or f"会话 {str(row['thread_id'] or '')[:8]}"
+
         return ConversationSessionSummary(
             thread_id=str(row["thread_id"] or ""),
             created_at=str(row["created_at"] or ""),
@@ -1324,7 +1509,11 @@ class RuntimeStore:
             message_count=int(row["message_count"] or 0),
             last_model_id=str(row["last_model_id"] or ""),
             last_message_role=str(row["last_message_role"] or ""),
-            last_message_preview=build_message_preview(row["last_message_content"]),
+            last_message_preview=last_preview,
+            display_title=display_title,
+            mode=mode,
+            is_current=is_current,
+            avatar_preset_id=avatar_preset_id,
         )
 
     def _conversation_history_message_from_row(self, row: sqlite3.Row) -> ConversationHistoryMessage:
