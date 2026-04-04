@@ -4980,8 +4980,8 @@ async def init_route(_request: RequestAdapter) -> Response:
 
 
 def build_fastapi_endpoint(handler):
-    async def endpoint(request: Request, **path_params) -> Response:
-        return await handler(RequestAdapter(request), **path_params)
+    async def endpoint(request: Request) -> Response:
+        return await handler(RequestAdapter(request), **dict(request.path_params))
 
     endpoint.__name__ = f"{handler.__name__}_endpoint"
     return endpoint
