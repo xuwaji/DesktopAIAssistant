@@ -1,0 +1,48 @@
+import unittest
+
+from mode_skills import (
+    classify_tool_action,
+    normalize_mode,
+    resolve_route_strategy,
+    select_active_skill_ids,
+)
+
+
+class ModeSkillsTests(unittest.TestCase):
+    def test_normalize_mode_maps_legacy_values(self) -> None:
+        self.assertEqual(normalize_mode("agent"), "coding")
+        self.assertEqual(normalize_mode("execute"), "coding")
+        self.assertEqual(normalize_mode("coding"), "coding")
+        self.assertEqual(normalize_mode("unknown"), "chat")
+
+    def test_companion_mode_disables_skills(self) -> None:
+        self.assertEqual(select_active_skill_ids("帮我解释这个报错", "companion"), [])
+
+    def test_chat_mode_selects_general_and_safe_execute_skill(self) -> None:
+        skills = select_active_skill_ids("帮我打开这个文件夹并搜索日志", "chat")
+        self.assertIn("general-assistant", skills)
+        self.assertIn("desktop-execute-safe", skills)
+
+    def test_coding_mode_avoids_review_and_planning_overlap(self) -> None:
+        skills = select_active_skill_ids("请帮我 review 这个重构方案并做代码审查", "coding")
+        self.assertFalse("code-review" in skills and "feature-planning" in skills)
+
+    def test_route_strategy_uses_runtime_for_coding_repo_work(self) -> None:
+        strategy = resolve_route_strategy("请在这个项目里实现并修改相关文件", "coding", ["code-explain"])
+        self.assertEqual(strategy, "coding_runtime")
+
+    def test_tool_policy_blocks_companion_and_confirms_commands(self) -> None:
+        blocked = classify_tool_action("open", "notepad", "companion")
+        self.assertEqual(blocked["strategy"], "blocked")
+
+        command = classify_tool_action("cmd", "git status", "chat")
+        self.assertEqual(command["strategy"], "confirm")
+        self.assertFalse(command["allow_direct"])
+
+        url = classify_tool_action("url", "https://example.com", "chat")
+        self.assertEqual(url["strategy"], "direct")
+        self.assertTrue(url["allow_direct"])
+
+
+if __name__ == "__main__":
+    unittest.main()

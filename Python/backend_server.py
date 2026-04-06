@@ -10,7 +10,7 @@ Desktop AI Assistant — Python HTTP 后端（FastAPI）
 
 主要路由（见 ``create_app``）：
     GET  /health, /runtime/capabilities, /chat_models, /agent/pending_commands, /system_info
-    POST /stt, /tts, /chat, /agent/chat, /one_shot, /agent/one_shot,
+    POST /stt, /tts, /assistant/turn, /chat, /agent/chat, /one_shot, /agent/one_shot,
          /agent/request_command, /agent/confirm_command, /agent/reject_command,
          /command, /open, /init
 
@@ -53,6 +53,15 @@ from agent_confirmations import (
 from agent_runtime import DesktopAgentRuntime  # 从包 agent_runtime 导入
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect  # 从包 fastapi 导入
 from fastapi.responses import JSONResponse, Response, StreamingResponse  # 从包 fastapi.responses 导入
+from mode_skills import (
+    VALID_SESSION_MODES as MODE_SKILL_VALID_SESSION_MODES,
+    build_mode_system_messages,
+    build_presentation_policy,
+    classify_tool_action,
+    normalize_mode as normalize_skill_mode,
+    resolve_route_strategy,
+    select_active_skill_ids,
+)
 from runtime_context import DesktopRuntimeContext
 from starlette.datastructures import FormData, UploadFile
 from tts_service import TTSServiceUnavailableError, split_text_for_streaming
@@ -64,7 +73,7 @@ ROOT_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT_DIR / "backend_config.json"
 AVATAR_PRESETS_PATH = ROOT_DIR / "avatar_presets.json"
 MAX_REQUEST_SIZE_BYTES = 25 * 1024 * 1024
-VALID_SESSION_MODES = {"companion", "chat", "agent", "execute"}
+VALID_SESSION_MODES = set(MODE_SKILL_VALID_SESSION_MODES)
 
 
 class MultipartFieldAdapter:
@@ -840,10 +849,7 @@ def reload_runtime_configuration() -> None:
 
 
 def normalize_session_mode(value: Optional[str]) -> str:
-    normalized = str(value or "").strip().lower()
-    if normalized in VALID_SESSION_MODES:
-        return normalized
-    return "chat"
+    return normalize_skill_mode(value, default="chat")
 
 
 def serialize_avatar_preset(preset: Dict[str, Any]) -> Dict[str, Any]:
@@ -1637,7 +1643,12 @@ def resolve_chat_generation_settings(user_message: str, profile: ChatProfile) ->
     return min(temperature, 0.30), min(max_tokens, 640)
 
 
-def build_chat_messages(user_message: str, profile: ChatProfile, thread_id: Optional[str] = None) -> List[Dict[str, str]]:
+def build_chat_messages(
+    user_message: str,
+    profile: ChatProfile,
+    thread_id: Optional[str] = None,
+    extra_system_messages: Optional[List[str]] = None,
+) -> List[Dict[str, str]]:
     configured_history_messages = max(0, int(CONFIG["max_history_turns"])) * 2
     if configured_history_messages > 0:
         ensure_conversation_history_seeded(profile.profile_id, thread_id, configured_history_messages)
@@ -1649,6 +1660,11 @@ def build_chat_messages(user_message: str, profile: ChatProfile, thread_id: Opti
     request_guidance = build_request_guidance_message(user_message)
     if request_guidance:
         messages.append({"role": "system", "content": request_guidance})
+    if extra_system_messages:
+        for extra_message in extra_system_messages:
+            content = str(extra_message or "").strip()
+            if content:
+                messages.append({"role": "system", "content": content})
 
     if max_messages > 0:
         messages.extend(history[-max_messages:])
@@ -3417,6 +3433,7 @@ async def chat_with_ai(
     model_id: Optional[str] = None,
     thread_id: Optional[str] = None,
     user_id: Optional[str] = None,
+    extra_system_messages: Optional[List[str]] = None,
 ) -> Tuple[Optional[str], Optional[str], Optional[ChatProfile], Optional[str]]:
     """Send a chat request using the selected profile."""
     import aiohttp  # 导入模块 aiohttp
@@ -3430,7 +3447,12 @@ async def chat_with_ai(
 
     payload = {
         "model": profile.model,
-        "messages": build_chat_messages(user_message, profile, thread_id=runtime_thread_id),
+        "messages": build_chat_messages(
+            user_message,
+            profile,
+            thread_id=runtime_thread_id,
+            extra_system_messages=extra_system_messages,
+        ),
         "max_tokens": max_tokens,
         "temperature": temperature,
     }
@@ -3466,6 +3488,37 @@ async def chat_with_ai(
         logging.exception("[Chat] Request failed")
         error_message = str(exception)
         return None, error_message, profile, infer_chat_error_code(error_message)
+
+
+def build_turn_context(user_message: str, requested_mode: Optional[str]) -> Dict[str, Any]:
+    normalized_mode = normalize_session_mode(requested_mode)
+    active_skills = select_active_skill_ids(user_message, normalized_mode)
+    extra_system_messages = build_mode_system_messages(user_message, normalized_mode, active_skills)
+    route_strategy = resolve_route_strategy(user_message, normalized_mode, active_skills)
+    presentation = build_presentation_policy(normalized_mode, active_skills)
+    return {
+        "mode": normalized_mode,
+        "active_skills": active_skills,
+        "extra_system_messages": extra_system_messages,
+        "route_strategy": route_strategy,
+        "presentation": presentation,
+    }
+
+
+def resolve_requested_mode(
+    payload: Optional[Dict[str, Any]],
+    fallback_mode: Optional[str] = None,
+    force_mode: Optional[str] = None,
+) -> str:
+    data = payload or {}
+    if force_mode:
+        return normalize_session_mode(force_mode)
+    return normalize_session_mode(
+        data.get("modeHint")
+        or data.get("mode_hint")
+        or data.get("mode")
+        or fallback_mode
+    )
 
 
 async def _execute_command_local(command: str) -> Tuple[bool, str]:
@@ -3644,7 +3697,7 @@ def extract_tagged_commands(text: str, tag: str, handler):
             break
 
         value = match.group(1).strip()
-        results.append((tag.lower(), value, handler(value)))
+        results.append((tag.lower(), value, handler))
         cleaned_text = cleaned_text[: match.start()] + cleaned_text[match.end() :]
 
     return cleaned_text, results
@@ -3667,26 +3720,263 @@ def parse_commands(text: str):
     return sanitize_model_response(remaining), results
 
 
-async def execute_parsed_commands(results):
-    """Execute parsed commands and collect results."""
+async def execute_parsed_commands(results, mode: Optional[str] = None, thread_id: Optional[str] = None):
+    """Execute parsed commands with mode-aware risk controls and collect results."""
     command_results = []
+    normalized_mode = normalize_session_mode(mode)
 
-    for cmd_type, cmd_value, coroutine in results:
+    for cmd_type, cmd_value, handler in results:
+        policy = classify_tool_action(cmd_type, cmd_value, normalized_mode)
+        result_payload: Dict[str, Any] = {
+            "type": cmd_type,
+            "value": cmd_value,
+            "mode": normalized_mode,
+            "risk": policy.get("risk", ""),
+            "strategy": policy.get("strategy", ""),
+            "requires_confirmation": bool(policy.get("requires_confirmation", False)),
+        }
+
+        if not policy.get("allow_direct", False):
+            if result_payload["requires_confirmation"] and str(cmd_type or "").strip().lower() == "cmd":
+                confirmation = create_pending_command_confirmation(cmd_value)
+                result_payload.update(
+                    {
+                        "success": True,
+                        "approved": False,
+                        "executed": False,
+                        "request_id": confirmation.request_id,
+                        "expires_at_unix": confirmation.expires_at_unix,
+                        "output": "命令已进入确认队列，确认后才会执行。",
+                    }
+                )
+            else:
+                result_payload.update(
+                    {
+                        "success": False,
+                        "approved": False,
+                        "executed": False,
+                        "output": str(policy.get("reason", "") or "该动作被当前模式或风险策略拦截。"),
+                    }
+                )
+            command_results.append(result_payload)
+            continue
+
         try:
-            success, output = await coroutine
+            success, output = await handler(
+                cmd_value,
+                requested_by=f"mode:{normalized_mode}",
+                thread_id=thread_id,
+            )
         except Exception as exception:
             success, output = False, str(exception)
 
-        command_results.append(
+        result_payload.update(
             {
-                "type": cmd_type,
-                "value": cmd_value,
                 "success": success,
+                "approved": True,
+                "executed": True,
                 "output": output,
             }
         )
+        command_results.append(result_payload)
 
     return command_results
+
+
+def mark_turn_session(thread_id: str, mode: str) -> None:
+    current_state = get_control_panel_state()
+    RUNTIME.mark_current_session(
+        thread_id,
+        mode=mode,
+        avatar_preset_id=current_state.get("current_avatar_preset_id") or get_current_avatar_preset_id(),
+    )
+
+
+async def run_direct_chat_turn(
+    user_message: str,
+    model_id: Optional[str],
+    thread_id: str,
+    user_id: Optional[str],
+    turn_context: Dict[str, Any],
+    *,
+    route_label: str,
+    source_label: str,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str], int, Optional[str]]:
+    response, error, profile, error_code = await chat_with_ai(
+        user_message,
+        model_id=model_id,
+        thread_id=thread_id,
+        user_id=user_id,
+        extra_system_messages=turn_context.get("extra_system_messages"),
+    )
+    if error:
+        status = 503 if get_configuration_error(model_id) == error else 500
+        return None, error, status, error_code
+
+    clean_response, parsed_commands = parse_commands(response)
+    visible_response = clean_response or "……"
+    resolved_model_id = profile.profile_id if profile else model_id or DEFAULT_CHAT_PROFILE_ID
+    persist_conversation_turn(
+        resolved_model_id,
+        thread_id,
+        user_message,
+        visible_response,
+        user_id=user_id,
+        model_id=resolved_model_id,
+        source=source_label,
+        metadata={
+            "provider": profile.provider if profile else "",
+            "route": route_label,
+            "mode": turn_context.get("mode", "chat"),
+            "route_strategy": turn_context.get("route_strategy", ""),
+            "active_skills": turn_context.get("active_skills", []),
+        },
+    )
+    command_results = (
+        await execute_parsed_commands(
+            parsed_commands,
+            mode=turn_context.get("mode"),
+            thread_id=thread_id,
+        )
+        if parsed_commands
+        else []
+    )
+    return (
+        {
+            "response": visible_response,
+            "commands": command_results,
+            "model_id": resolved_model_id,
+            "model_name": profile.name if profile else "",
+            "thread_id": thread_id,
+            "mode": turn_context.get("mode", "chat"),
+            "active_skills": turn_context.get("active_skills", []),
+            "route_strategy": turn_context.get("route_strategy", ""),
+            "presentation": turn_context.get("presentation", {}),
+        },
+        None,
+        200,
+        None,
+    )
+
+
+async def run_coding_agent_turn(
+    user_message: str,
+    model_id: Optional[str],
+    thread_id: str,
+    user_id: Optional[str],
+    turn_context: Dict[str, Any],
+    *,
+    route_label: str,
+    source_label: str,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str], int, Optional[str]]:
+    agent_status = get_agent_status(model_id=model_id)
+    if not agent_status.get("available", False):
+        return None, agent_status.get("reason", "Experimental LangGraph agent is unavailable."), 503, "agent_unavailable"
+
+    try:
+        result = await AGENT_RUNTIME.run(
+            user_message,
+            model_id=model_id,
+            thread_id=thread_id,
+            user_id=user_id,
+        )
+    except Exception as exception:
+        logging.exception("[Agent] Coding turn failed")
+        return None, str(exception), 500, "agent_runtime_error"
+
+    assistant_response = sanitize_model_response(result.response) or "……"
+    resolved_thread_id = ensure_runtime_thread_id(result.thread_id or thread_id)
+    persist_conversation_turn(
+        profile_id=result.model_id or model_id or DEFAULT_CHAT_PROFILE_ID,
+        thread_id=resolved_thread_id,
+        user_message=user_message,
+        assistant_message=assistant_response,
+        user_id=user_id,
+        model_id=result.model_id,
+        source=source_label,
+        metadata={
+            "route": route_label,
+            "mode": turn_context.get("mode", "coding"),
+            "route_strategy": turn_context.get("route_strategy", "coding_runtime"),
+            "active_skills": turn_context.get("active_skills", []),
+            "agent_mode": "langgraph",
+        },
+    )
+    return (
+        {
+            "response": assistant_response,
+            "commands": result.commands,
+            "model_id": result.model_id,
+            "model_name": result.model_name,
+            "thread_id": resolved_thread_id,
+            "mode": turn_context.get("mode", "coding"),
+            "active_skills": turn_context.get("active_skills", []),
+            "route_strategy": turn_context.get("route_strategy", "coding_runtime"),
+            "presentation": turn_context.get("presentation", {}),
+            "agent_mode": "langgraph",
+        },
+        None,
+        200,
+        None,
+    )
+
+
+async def process_text_turn(
+    user_message: str,
+    model_id: Optional[str],
+    thread_id: str,
+    user_id: Optional[str],
+    *,
+    requested_mode: str,
+    route_label: str,
+    source_label: str,
+) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any], Optional[str], int, Optional[str]]:
+    turn_context = build_turn_context(user_message, requested_mode)
+    mark_turn_session(thread_id, turn_context["mode"])
+
+    if turn_context["route_strategy"] == "coding_runtime":
+        payload, error, status, error_code = await run_coding_agent_turn(
+            user_message,
+            model_id,
+            thread_id,
+            user_id,
+            turn_context,
+            route_label=route_label,
+            source_label=source_label,
+        )
+        if payload is not None:
+            return payload, turn_context, None, status, error_code
+
+        fallback_context = dict(turn_context)
+        fallback_context["route_strategy"] = "coding_augmented_chat"
+        fallback_context["extra_system_messages"] = list(turn_context.get("extra_system_messages", []))
+        fallback_context["extra_system_messages"].append(
+            "The coding runtime is unavailable right now. Continue in coding mode without live tool reasoning and be explicit about that limitation."
+        )
+        direct_payload, direct_error, direct_status, direct_error_code = await run_direct_chat_turn(
+            user_message,
+            model_id,
+            thread_id,
+            user_id,
+            fallback_context,
+            route_label=route_label,
+            source_label=f"{source_label}_fallback",
+        )
+        if direct_payload is not None:
+            direct_payload["runtime_fallback_reason"] = error or ""
+            return direct_payload, fallback_context, None, direct_status, direct_error_code
+        return None, fallback_context, direct_error or error, direct_status, direct_error_code or error_code
+
+    payload, error, status, error_code = await run_direct_chat_turn(
+        user_message,
+        model_id,
+        thread_id,
+        user_id,
+        turn_context,
+        route_label=route_label,
+        source_label=source_label,
+    )
+    return payload, turn_context, error, status, error_code
 
 
 async def read_uploaded_audio(
@@ -3797,10 +4087,10 @@ def classify_control_intent(text: str) -> Dict[str, Any]:
         return {"handled": True, "command": "set_mode", "mode": "companion"}
     if "聊天模式" in normalized:
         return {"handled": True, "command": "set_mode", "mode": "chat"}
-    if "agent模式" in normalized or "代理模式" in normalized:
-        return {"handled": True, "command": "set_mode", "mode": "agent"}
-    if "执行模式" in normalized:
-        return {"handled": True, "command": "set_mode", "mode": "execute"}
+    if "编程模式" in normalized or "coding模式" in normalized:
+        return {"handled": True, "command": "set_mode", "mode": "coding"}
+    if "agent模式" in normalized or "代理模式" in normalized or "执行模式" in normalized:
+        return {"handled": True, "command": "set_mode", "mode": "coding"}
     if "上一个对话" in normalized or "上个对话" in normalized or "最近对话" in normalized:
         sessions = RUNTIME.list_conversation_sessions(limit=3, offset=0)
         state = get_control_panel_state()
@@ -4125,57 +4415,34 @@ async def chat_route(request: RequestAdapter) -> Response:
         return json_error("Message is required", status=400)
 
     current_state = get_control_panel_state()
-    effective_mode = normalize_session_mode(current_state.get("current_mode"))
-    RUNTIME.mark_current_session(
-        thread_id,
-        mode=effective_mode if effective_mode in {"companion", "chat"} else "chat",
-        avatar_preset_id=current_state.get("current_avatar_preset_id") or get_current_avatar_preset_id(),
+    requested_mode = resolve_requested_mode(
+        data,
+        fallback_mode=current_state.get("current_mode"),
     )
-
-    response, error, profile, error_code = await chat_with_ai(
+    response_payload, _turn_context, error, status, error_code = await process_text_turn(
         message,
         model_id=model_id,
         thread_id=thread_id,
         user_id=user_id,
+        requested_mode=requested_mode,
+        route_label="/chat",
+        source_label="chat",
     )
     if error:
-        return json_error(
-            error,
-            status=503 if get_configuration_error(model_id) == error else 500,
-            code=error_code,
-        )
+        return json_error(error, status=status, code=error_code)
 
-    clean_response, parsed_commands = parse_commands(response)
-    visible_response = clean_response or "……"
-    persist_conversation_turn(
-        profile.profile_id if profile else model_id or DEFAULT_CHAT_PROFILE_ID,
-        thread_id,
-        message,
-        visible_response,
-        user_id=user_id,
-        model_id=profile.profile_id if profile else model_id or DEFAULT_CHAT_PROFILE_ID,
-        source="chat",
-        metadata={"provider": profile.provider if profile else "", "route": "/chat"},
-    )
-    command_results = await execute_parsed_commands(parsed_commands) if parsed_commands else []
+    visible_response = str(response_payload.get("response", "") or "……")
     tts_payload = None
     tts_error = None
     if include_tts:
         tts_payload, tts_error = await synthesize_optional_tts(
             visible_response,
             voice=voice,
-            thread_id=thread_id,
+            thread_id=str(response_payload.get("thread_id", "") or thread_id),
             user_id=user_id,
             options=tts_options,
         )
 
-    response_payload: Dict[str, Any] = {
-        "response": visible_response,
-        "commands": command_results,
-        "model_id": profile.profile_id if profile else model_id or DEFAULT_CHAT_PROFILE_ID,
-        "model_name": profile.name if profile else "",
-        "thread_id": thread_id,
-    }
     if tts_payload is not None:
         response_payload["tts"] = tts_payload
     if tts_error:
@@ -4199,59 +4466,35 @@ async def agent_chat_route(request: RequestAdapter) -> Response:
         return json_error("Message is required", status=400)
 
     current_state = get_control_panel_state()
-    effective_mode = normalize_session_mode(current_state.get("current_mode"))
-    RUNTIME.mark_current_session(
-        thread_id,
-        mode=effective_mode if effective_mode in {"agent", "execute"} else "agent",
-        avatar_preset_id=current_state.get("current_avatar_preset_id") or get_current_avatar_preset_id(),
+    requested_mode = resolve_requested_mode(
+        data,
+        fallback_mode=current_state.get("current_mode"),
+        force_mode="coding",
     )
-
-    agent_status = get_agent_status(model_id=model_id)
-    if not agent_status.get("available", False):
-        return json_error(agent_status.get("reason", "Experimental LangGraph agent is unavailable."), status=503)
-
-    try:
-        result = await AGENT_RUNTIME.run(
-            message,
-            model_id=model_id,
-            thread_id=thread_id,
-            user_id=user_id,
-        )
-    except Exception as exception:
-        logging.exception("[Agent] Chat request failed")
-        return json_error(str(exception), status=500)
-
-    assistant_response = sanitize_model_response(result.response)
-    resolved_thread_id = ensure_runtime_thread_id(result.thread_id or thread_id)
-    persist_conversation_turn(
-        profile_id=result.model_id or model_id or DEFAULT_CHAT_PROFILE_ID,
-        thread_id=resolved_thread_id,
-        user_message=message,
-        assistant_message=assistant_response,
+    response_payload, _turn_context, error, status, error_code = await process_text_turn(
+        message,
+        model_id=model_id,
+        thread_id=thread_id,
         user_id=user_id,
-        model_id=result.model_id,
-        source="agent_chat",
-        metadata={"route": "/agent/chat", "agent_mode": "langgraph"},
+        requested_mode=requested_mode,
+        route_label="/agent/chat",
+        source_label="agent_chat",
     )
+    if error:
+        return json_error(error, status=status, code=error_code)
+
+    visible_response = str(response_payload.get("response", "") or "……")
     tts_payload = None
     tts_error = None
     if include_tts:
         tts_payload, tts_error = await synthesize_optional_tts(
-            assistant_response,
+            visible_response,
             voice=voice,
-            thread_id=resolved_thread_id,
+            thread_id=str(response_payload.get("thread_id", "") or thread_id),
             user_id=user_id,
             options=tts_options,
         )
 
-    response_payload = {
-        "response": assistant_response,
-        "commands": result.commands,
-        "model_id": result.model_id,
-        "model_name": result.model_name,
-        "thread_id": resolved_thread_id,
-        "agent_mode": "langgraph",
-    }
     if tts_payload is not None:
         response_payload["tts"] = tts_payload
     if tts_error:
@@ -4267,11 +4510,9 @@ async def one_shot_route(request: RequestAdapter) -> Response:
 
     thread_id = ensure_runtime_thread_id(thread_id)
     current_state = get_control_panel_state()
-    effective_mode = normalize_session_mode(current_state.get("current_mode"))
-    RUNTIME.mark_current_session(
-        thread_id,
-        mode=effective_mode if effective_mode in {"companion", "chat"} else "chat",
-        avatar_preset_id=current_state.get("current_avatar_preset_id") or get_current_avatar_preset_id(),
+    requested_mode = resolve_requested_mode(
+        extra_fields,
+        fallback_mode=current_state.get("current_mode"),
     )
     voice, include_tts, _response_mode, tts_options = parse_tts_request_options(extra_fields)
     stt_result = await recognize_speech(audio_data)
@@ -4284,59 +4525,34 @@ async def one_shot_route(request: RequestAdapter) -> Response:
     if not stt_result.text:
         return json_error("No speech recognized", status=400, code=STT_NO_SPEECH_CODE)
 
-    response, error, profile, error_code = await chat_with_ai(
+    response_payload, _turn_context, error, status, error_code = await process_text_turn(
         stt_result.text,
         model_id=model_id,
         thread_id=thread_id,
         user_id=user_id,
+        requested_mode=requested_mode,
+        route_label="/one_shot",
+        source_label="one_shot",
     )
     if error:
-        return json_error(
-            f"Chat error: {error}",
-            status=503 if get_configuration_error(model_id) == error else 500,
-            code=error_code,
-        )
+        return json_error(error, status=status, code=error_code)
 
-    clean_response, parsed_commands = parse_commands(response)
-    visible_response = clean_response or "……"
-    persist_conversation_turn(
-        profile.profile_id if profile else model_id or DEFAULT_CHAT_PROFILE_ID,
-        thread_id,
-        stt_result.text,
-        visible_response,
-        user_id=user_id,
-        model_id=profile.profile_id if profile else model_id or DEFAULT_CHAT_PROFILE_ID,
-        source="one_shot",
-        metadata={
-            "provider": profile.provider if profile else "",
-            "route": "/one_shot",
-            "stt_provider": stt_result.provider,
-            "stt_fallback_provider": stt_result.fallback_provider,
-        },
-    )
-    command_results = await execute_parsed_commands(parsed_commands) if parsed_commands else []
+    visible_response = str(response_payload.get("response", "") or "……")
     tts_payload = None
     tts_error = None
     if include_tts:
         tts_payload, tts_error = await synthesize_optional_tts(
             visible_response,
             voice=voice,
-            thread_id=thread_id,
+            thread_id=str(response_payload.get("thread_id", "") or thread_id),
             user_id=user_id,
             options=tts_options,
         )
 
-    response_payload = {
-        "text": stt_result.text,
-        "response": visible_response,
-        "commands": command_results,
-        "model_id": profile.profile_id if profile else model_id or DEFAULT_CHAT_PROFILE_ID,
-        "model_name": profile.name if profile else "",
-        "thread_id": thread_id,
-        "stt_provider": stt_result.provider,
-        "stt_fallback_provider": stt_result.fallback_provider,
-        "diagnostics": stt_result.diagnostics if CONFIG["stt_debug_enabled"] else None,
-    }
+    response_payload["text"] = stt_result.text
+    response_payload["stt_provider"] = stt_result.provider
+    response_payload["stt_fallback_provider"] = stt_result.fallback_provider
+    response_payload["diagnostics"] = stt_result.diagnostics if CONFIG["stt_debug_enabled"] else None
     if tts_payload is not None:
         response_payload["tts"] = tts_payload
     if tts_error:
@@ -4352,17 +4568,12 @@ async def agent_one_shot_route(request: RequestAdapter) -> Response:
 
     thread_id = ensure_runtime_thread_id(thread_id)
     current_state = get_control_panel_state()
-    effective_mode = normalize_session_mode(current_state.get("current_mode"))
-    RUNTIME.mark_current_session(
-        thread_id,
-        mode=effective_mode if effective_mode in {"agent", "execute"} else "agent",
-        avatar_preset_id=current_state.get("current_avatar_preset_id") or get_current_avatar_preset_id(),
+    requested_mode = resolve_requested_mode(
+        extra_fields,
+        fallback_mode=current_state.get("current_mode"),
+        force_mode="coding",
     )
     voice, include_tts, _response_mode, tts_options = parse_tts_request_options(extra_fields)
-    agent_status = get_agent_status(model_id=model_id)
-    if not agent_status.get("available", False):
-        return json_error(agent_status.get("reason", "Experimental LangGraph agent is unavailable."), status=503)
-
     stt_result = await recognize_speech(audio_data)
     if stt_result.error:
         return json_error(
@@ -4373,61 +4584,87 @@ async def agent_one_shot_route(request: RequestAdapter) -> Response:
     if not stt_result.text:
         return json_error("No speech recognized", status=400, code=STT_NO_SPEECH_CODE)
 
-    try:
-        result = await AGENT_RUNTIME.run(
-            stt_result.text,
-            model_id=model_id,
-            thread_id=thread_id,
-            user_id=user_id,
-        )
-    except Exception as exception:
-        logging.exception("[Agent] One-shot request failed")
-        return json_error(str(exception), status=500)
-
-    assistant_response = sanitize_model_response(result.response)
-    resolved_thread_id = ensure_runtime_thread_id(result.thread_id or thread_id)
-    persist_conversation_turn(
-        profile_id=result.model_id or model_id or DEFAULT_CHAT_PROFILE_ID,
-        thread_id=resolved_thread_id,
-        user_message=stt_result.text,
-        assistant_message=assistant_response,
+    response_payload, _turn_context, error, status, error_code = await process_text_turn(
+        stt_result.text,
+        model_id=model_id,
+        thread_id=thread_id,
         user_id=user_id,
-        model_id=result.model_id,
-        source="agent_one_shot",
-        metadata={
-            "route": "/agent/one_shot",
-            "agent_mode": "langgraph",
-            "stt_provider": stt_result.provider,
-            "stt_fallback_provider": stt_result.fallback_provider,
-        },
+        requested_mode=requested_mode,
+        route_label="/agent/one_shot",
+        source_label="agent_one_shot",
     )
+    if error:
+        return json_error(error, status=status, code=error_code)
+
+    assistant_response = str(response_payload.get("response", "") or "……")
     tts_payload = None
     tts_error = None
     if include_tts:
         tts_payload, tts_error = await synthesize_optional_tts(
             assistant_response,
             voice=voice,
-            thread_id=resolved_thread_id,
+            thread_id=str(response_payload.get("thread_id", "") or thread_id),
             user_id=user_id,
             options=tts_options,
         )
 
-    response_payload = {
-        "text": stt_result.text,
-        "response": assistant_response,
-        "commands": result.commands,
-        "model_id": result.model_id,
-        "model_name": result.model_name,
-        "thread_id": resolved_thread_id,
-        "agent_mode": "langgraph",
-        "stt_provider": stt_result.provider,
-        "stt_fallback_provider": stt_result.fallback_provider,
-        "diagnostics": stt_result.diagnostics if CONFIG["stt_debug_enabled"] else None,
-    }
+    response_payload["text"] = stt_result.text
+    response_payload["stt_provider"] = stt_result.provider
+    response_payload["stt_fallback_provider"] = stt_result.fallback_provider
+    response_payload["diagnostics"] = stt_result.diagnostics if CONFIG["stt_debug_enabled"] else None
     if tts_payload is not None:
         response_payload["tts"] = tts_payload
     if tts_error:
         response_payload["tts_error"] = tts_error
+    publish_panel_state_event()
+    return json_success(response_payload)
+
+
+async def assistant_turn_route(request: RequestAdapter) -> Response:
+    try:
+        data = await request.json()
+    except Exception as exception:
+        return json_error(f"Invalid JSON body: {exception}", status=400)
+
+    message = str(data.get("message", "")).strip()
+    model_id = str(data.get("modelId", data.get("model_id", ""))).strip() or None
+    thread_id = ensure_runtime_thread_id(str(data.get("threadId", data.get("thread_id", ""))).strip() or None)
+    user_id = str(data.get("userId", data.get("user_id", ""))).strip() or None
+    voice, include_tts, _response_mode, tts_options = parse_tts_request_options(data)
+    if not message:
+        return json_error("Message is required", status=400)
+
+    current_state = get_control_panel_state()
+    requested_mode = resolve_requested_mode(
+        data,
+        fallback_mode=current_state.get("current_mode"),
+    )
+    response_payload, _turn_context, error, status, error_code = await process_text_turn(
+        message,
+        model_id=model_id,
+        thread_id=thread_id,
+        user_id=user_id,
+        requested_mode=requested_mode,
+        route_label="/assistant/turn",
+        source_label="assistant_turn",
+    )
+    if error:
+        return json_error(error, status=status, code=error_code)
+
+    visible_response = str(response_payload.get("response", "") or "……")
+    if include_tts:
+        tts_payload, tts_error = await synthesize_optional_tts(
+            visible_response,
+            voice=voice,
+            thread_id=str(response_payload.get("thread_id", "") or thread_id),
+            user_id=user_id,
+            options=tts_options,
+        )
+        if tts_payload is not None:
+            response_payload["tts"] = tts_payload
+        if tts_error:
+            response_payload["tts_error"] = tts_error
+
     publish_panel_state_event()
     return json_success(response_payload)
 
@@ -5076,6 +5313,7 @@ def create_app() -> FastAPI:
         (["POST"], "/executor/result", executor_result_route),
         (["POST"], "/stt", stt_route),
         (["POST"], "/tts", tts_route),
+        (["POST"], "/assistant/turn", assistant_turn_route),
         (["POST"], "/chat", chat_route),
         (["POST"], "/agent/chat", agent_chat_route),
         (["POST"], "/one_shot", one_shot_route),
@@ -5151,6 +5389,7 @@ def print_startup_banner() -> None:
     print("  POST /executor/result")
     print("  POST /stt")
     print("  POST /tts")
+    print("  POST /assistant/turn")
     print("  POST /chat")
     print("  POST /agent/chat")
     print("  POST /one_shot")

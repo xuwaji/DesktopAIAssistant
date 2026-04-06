@@ -1,0 +1,573 @@
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+
+VALID_SESSION_MODES = {"companion", "chat", "coding"}
+LEGACY_MODE_ALIASES = {
+    "agent": "coding",
+    "execute": "coding",
+}
+
+MODE_SKILL_ALLOWLISTS: Dict[str, Tuple[str, ...]] = {
+    "chat": (
+        "general-assistant",
+        "desktop-execute-safe",
+        "code-explain",
+        "error-analysis",
+        "learning-style",
+        "memory-manager",
+    ),
+    "coding": (
+        "code-explain",
+        "error-analysis",
+        "code-review",
+        "feature-planning",
+        "learning-style",
+        "security-guard",
+        "memory-manager",
+    ),
+}
+
+BASE_SKILL_BY_MODE = {
+    "chat": "general-assistant",
+}
+
+MAX_SPECIAL_SKILLS = {
+    "chat": 1,
+    "coding": 2,
+}
+
+SKILL_LIBRARY: Dict[str, Dict[str, Any]] = {
+    "general-assistant": {
+        "kind": "base",
+        "modes": {"chat"},
+        "keywords": (),
+        "system_prompt": (
+            "Active skill: general-assistant. Keep the reply natural and warm, "
+            "balance companionship with practical help, and avoid over-structuring light requests."
+        ),
+        "pet_tone": "soft-helpful",
+        "bubble_style": "short_summary",
+        "reaction_hint": "gentle_acknowledge",
+        "speech_brief": True,
+        "panel_detail_level": "minimal",
+    },
+    "desktop-execute-safe": {
+        "kind": "special",
+        "modes": {"chat"},
+        "keywords": (
+            "打开",
+            "启动",
+            "open",
+            "link",
+            "url",
+            "网址",
+            "文件",
+            "文件夹",
+            "目录",
+            "搜索",
+            "查找",
+        ),
+        "system_prompt": (
+            "Active skill: desktop-execute-safe. For desktop actions, prefer low-risk one-step actions, "
+            "summarize what will happen, and treat shell commands or multi-step execution as confirmation-required."
+        ),
+        "pet_tone": "steady-practical",
+        "bubble_style": "brief_action",
+        "reaction_hint": "ready_to_help",
+        "speech_brief": True,
+        "panel_detail_level": "compact",
+    },
+    "code-explain": {
+        "kind": "special",
+        "modes": {"chat", "coding"},
+        "keywords": (
+            "代码",
+            "函数",
+            "class",
+            "method",
+            "解释",
+            "explain",
+            "看懂",
+            "什么意思",
+            "逻辑",
+            "报错",
+            "error",
+        ),
+        "system_prompt": (
+            "Active skill: code-explain. Explain code with clear reasoning, concrete terminology, "
+            "and small digestible steps instead of vague summaries."
+        ),
+        "pet_tone": "clear-patient",
+        "bubble_style": "explain_brief",
+        "reaction_hint": "thoughtful",
+        "speech_brief": True,
+        "panel_detail_level": "medium",
+    },
+    "error-analysis": {
+        "kind": "special",
+        "modes": {"chat", "coding"},
+        "keywords": (
+            "报错",
+            "异常",
+            "错误",
+            "error",
+            "exception",
+            "traceback",
+            "stack",
+            "失败",
+            "崩溃",
+            "bug",
+        ),
+        "system_prompt": (
+            "Active skill: error-analysis. Prioritize root cause, likely failure path, reproduction clues, "
+            "and the smallest viable next fix."
+        ),
+        "pet_tone": "calm-diagnostic",
+        "bubble_style": "diagnosis_brief",
+        "reaction_hint": "diagnose",
+        "speech_brief": True,
+        "panel_detail_level": "medium",
+    },
+    "learning-style": {
+        "kind": "special",
+        "modes": {"chat", "coding"},
+        "keywords": (
+            "学习",
+            "教我",
+            "一步步",
+            "详细",
+            "教程",
+            "怎么做",
+            "为什么",
+            "思路",
+        ),
+        "system_prompt": (
+            "Active skill: learning-style. Teach progressively, make tradeoffs explicit, "
+            "and prefer approachable examples over dense theory."
+        ),
+        "pet_tone": "encouraging",
+        "bubble_style": "coach_brief",
+        "reaction_hint": "supportive",
+        "speech_brief": False,
+        "panel_detail_level": "medium",
+    },
+    "memory-manager": {
+        "kind": "special",
+        "modes": {"chat", "coding"},
+        "keywords": (
+            "记住",
+            "偏好",
+            "以后",
+            "下次",
+            "提醒",
+            "帮我记",
+        ),
+        "system_prompt": (
+            "Active skill: memory-manager. Surface stable preferences succinctly and avoid claiming to store "
+            "anything permanently unless the surrounding system explicitly supports it."
+        ),
+        "pet_tone": "attentive",
+        "bubble_style": "memory_brief",
+        "reaction_hint": "affirm",
+        "speech_brief": True,
+        "panel_detail_level": "compact",
+    },
+    "code-review": {
+        "kind": "special",
+        "modes": {"coding"},
+        "keywords": (
+            "review",
+            "代码审查",
+            "代码评审",
+            "检查代码",
+            "找问题",
+            "风险",
+            "regression",
+        ),
+        "system_prompt": (
+            "Active skill: code-review. Focus on bugs, behavioral regressions, risk, and missing tests. "
+            "Lead with findings instead of broad summaries."
+        ),
+        "pet_tone": "sharp-careful",
+        "bubble_style": "review_summary",
+        "reaction_hint": "focused",
+        "speech_brief": True,
+        "panel_detail_level": "high",
+    },
+    "feature-planning": {
+        "kind": "special",
+        "modes": {"coding"},
+        "keywords": (
+            "规划",
+            "方案",
+            "设计",
+            "roadmap",
+            "plan",
+            "架构",
+            "实现计划",
+            "重构",
+        ),
+        "system_prompt": (
+            "Active skill: feature-planning. Structure work into phases, assumptions, dependencies, and validation steps."
+        ),
+        "pet_tone": "organized",
+        "bubble_style": "plan_summary",
+        "reaction_hint": "planning",
+        "speech_brief": True,
+        "panel_detail_level": "high",
+    },
+    "security-guard": {
+        "kind": "special",
+        "modes": {"coding"},
+        "keywords": (
+            "安全",
+            "权限",
+            "注入",
+            "漏洞",
+            "secret",
+            "token",
+            "credential",
+            "攻击",
+        ),
+        "system_prompt": (
+            "Active skill: security-guard. Call out security, privacy, and trust-boundary risks alongside safer alternatives."
+        ),
+        "pet_tone": "alert-careful",
+        "bubble_style": "security_summary",
+        "reaction_hint": "warning",
+        "speech_brief": True,
+        "panel_detail_level": "high",
+    },
+}
+
+MODE_SYSTEM_PROMPTS = {
+    "companion": (
+        "You are in companion mode for a desktop pet assistant. Keep replies warm, light, short, and emotionally present. "
+        "Do not rely on tools, workflows, or dynamic skills. Prefer low-pressure companionship and brief helpfulness."
+    ),
+    "chat": (
+        "You are in chat mode for a desktop pet assistant. Balance warmth with usefulness. "
+        "You may use lightweight skill guidance and low-risk or read-only help when needed, "
+        "but avoid turning casual requests into heavy engineering workflows."
+    ),
+    "coding": (
+        "You are in coding mode for a desktop pet assistant. Be structured, precise, and engineering-oriented. "
+        "Prefer workflow-style reasoning, make assumptions explicit, and keep the speech-bubble summary short while the detailed answer can stay comprehensive."
+    ),
+}
+
+MODE_PRESENTATION = {
+    "companion": {
+        "panel_preferred": False,
+        "bubble_style": "full_reply",
+        "bubble_max_chars": 180,
+        "pet_tone": "playful-warm",
+        "reaction_hint": "lively",
+        "speech_brief": False,
+        "panel_detail_level": "minimal",
+    },
+    "chat": {
+        "panel_preferred": "optional",
+        "bubble_style": "short_summary",
+        "bubble_max_chars": 110,
+        "pet_tone": "balanced",
+        "reaction_hint": "attentive",
+        "speech_brief": True,
+        "panel_detail_level": "medium",
+    },
+    "coding": {
+        "panel_preferred": True,
+        "bubble_style": "summary_only",
+        "bubble_max_chars": 72,
+        "pet_tone": "focused",
+        "reaction_hint": "thinking",
+        "speech_brief": True,
+        "panel_detail_level": "high",
+    },
+}
+
+CODING_RUNTIME_KEYWORDS = (
+    "实现",
+    "修改",
+    "重构",
+    "修复",
+    "review",
+    "审查",
+    "评审",
+    "规划",
+    "方案",
+    "plan",
+    "feature",
+    "代码库",
+    "仓库",
+    "项目",
+    "工程",
+    "workspace",
+    "repo",
+    "目录",
+    "文件",
+    "search",
+    "查找",
+    "搜索",
+    "git",
+    "terminal",
+    "命令",
+    "shell",
+    "tool",
+    "tools",
+    "workflow",
+    "agent",
+    "深入分析",
+    "完整实现",
+)
+
+CODE_CONTEXT_KEYWORDS = (
+    "代码",
+    "函数",
+    "class",
+    "method",
+    "接口",
+    "api",
+    "bug",
+    "报错",
+    "error",
+    "异常",
+    "stack",
+    "traceback",
+    "compile",
+    "编译",
+    "测试",
+    "test",
+    "unity",
+    "python",
+    "c#",
+    ".cs",
+    ".py",
+)
+
+DANGEROUS_OPEN_KEYWORDS = (
+    "powershell",
+    "cmd",
+    "terminal",
+    "shell",
+    "regedit",
+    "控制台",
+    "命令行",
+)
+
+
+def normalize_mode(value: Optional[str], default: str = "chat") -> str:
+    normalized = str(value or "").strip().lower()
+    if normalized in LEGACY_MODE_ALIASES:
+        return LEGACY_MODE_ALIASES[normalized]
+    if normalized in VALID_SESSION_MODES:
+        return normalized
+    return default if default in VALID_SESSION_MODES else "chat"
+
+
+def mode_supports_skills(mode: Optional[str]) -> bool:
+    return normalize_mode(mode) in {"chat", "coding"}
+
+
+def _count_keyword_hits(text: str, keywords: Sequence[str]) -> int:
+    total = 0
+    for keyword in keywords:
+        normalized_keyword = str(keyword or "").strip().lower()
+        if normalized_keyword and normalized_keyword in text:
+            total += 1
+    return total
+
+
+def looks_like_code_request(user_message: str) -> bool:
+    text = str(user_message or "").strip().lower()
+    if not text:
+        return False
+    return _count_keyword_hits(text, CODE_CONTEXT_KEYWORDS) > 0
+
+
+def select_active_skill_ids(user_message: str, mode: Optional[str]) -> List[str]:
+    normalized_mode = normalize_mode(mode)
+    if normalized_mode == "companion":
+        return []
+
+    allowed_skill_ids = MODE_SKILL_ALLOWLISTS.get(normalized_mode, ())
+    if not allowed_skill_ids:
+        return []
+
+    text = str(user_message or "").strip().lower()
+    selected: List[str] = []
+
+    base_skill_id = BASE_SKILL_BY_MODE.get(normalized_mode)
+    if base_skill_id and base_skill_id in allowed_skill_ids:
+        selected.append(base_skill_id)
+
+    scored_candidates: List[Tuple[int, str]] = []
+    for skill_id in allowed_skill_ids:
+        if skill_id == base_skill_id:
+            continue
+
+        skill_config = SKILL_LIBRARY.get(skill_id, {})
+        keywords = tuple(skill_config.get("keywords", ()) or ())
+        score = _count_keyword_hits(text, keywords)
+        if score <= 0:
+            continue
+        scored_candidates.append((score, skill_id))
+
+    if normalized_mode == "coding":
+        review_score = next((score for score, skill_id in scored_candidates if skill_id == "code-review"), 0)
+        planning_score = next((score for score, skill_id in scored_candidates if skill_id == "feature-planning"), 0)
+        if review_score > 0 and planning_score > 0:
+            drop_skill = "feature-planning" if review_score >= planning_score else "code-review"
+            scored_candidates = [(score, skill_id) for score, skill_id in scored_candidates if skill_id != drop_skill]
+
+    scored_candidates.sort(key=lambda item: (-item[0], item[1]))
+    max_special_skills = MAX_SPECIAL_SKILLS.get(normalized_mode, 0)
+    for _score, skill_id in scored_candidates:
+        if skill_id not in selected:
+            selected.append(skill_id)
+        special_count = len([item for item in selected if item != base_skill_id])
+        if special_count >= max_special_skills:
+            break
+
+    if normalized_mode == "coding" and len(selected) == 0 and looks_like_code_request(text):
+        selected.append("code-explain")
+
+    return selected
+
+
+def build_mode_system_messages(user_message: str, mode: Optional[str], active_skill_ids: Sequence[str]) -> List[str]:
+    normalized_mode = normalize_mode(mode)
+    messages = [MODE_SYSTEM_PROMPTS.get(normalized_mode, MODE_SYSTEM_PROMPTS["chat"])]
+
+    if normalized_mode == "companion":
+        return messages
+
+    if normalized_mode == "chat" and looks_like_code_request(user_message):
+        messages.append(
+            "In chat mode, lightweight code explanation is allowed, but avoid turning this into a large refactor or long implementation plan unless the user asks for deeper engineering help."
+        )
+
+    if normalized_mode == "coding":
+        messages.append(
+            "In coding mode, summarize key conclusions briefly for the pet bubble, but keep enough structure in the main answer for planning, review, or implementation work."
+        )
+
+    for skill_id in active_skill_ids:
+        skill_prompt = str(SKILL_LIBRARY.get(skill_id, {}).get("system_prompt", "") or "").strip()
+        if skill_prompt:
+            messages.append(skill_prompt)
+
+    return messages
+
+
+def should_use_coding_agent_runtime(user_message: str, mode: Optional[str], active_skill_ids: Sequence[str]) -> bool:
+    normalized_mode = normalize_mode(mode)
+    if normalized_mode != "coding":
+        return False
+
+    text = str(user_message or "").strip().lower()
+    if not text:
+        return False
+
+    if "code-review" in active_skill_ids or "feature-planning" in active_skill_ids or "security-guard" in active_skill_ids:
+        return True
+
+    return _count_keyword_hits(text, CODING_RUNTIME_KEYWORDS) > 0
+
+
+def resolve_route_strategy(user_message: str, mode: Optional[str], active_skill_ids: Sequence[str]) -> str:
+    normalized_mode = normalize_mode(mode)
+    if normalized_mode == "companion":
+        return "companion_direct"
+    if normalized_mode == "coding":
+        return "coding_runtime" if should_use_coding_agent_runtime(user_message, normalized_mode, active_skill_ids) else "coding_augmented_chat"
+    if "desktop-execute-safe" in active_skill_ids:
+        return "chat_light_workflow"
+    return "chat_augmented"
+
+
+def build_presentation_policy(mode: Optional[str], active_skill_ids: Sequence[str]) -> Dict[str, Any]:
+    normalized_mode = normalize_mode(mode)
+    policy = dict(MODE_PRESENTATION.get(normalized_mode, MODE_PRESENTATION["chat"]))
+    policy["mode"] = normalized_mode
+    policy["active_skills"] = list(active_skill_ids)
+
+    for skill_id in active_skill_ids:
+        skill_config = SKILL_LIBRARY.get(skill_id, {})
+        for field_name in ("pet_tone", "bubble_style", "reaction_hint", "speech_brief", "panel_detail_level"):
+            field_value = skill_config.get(field_name)
+            if field_value is not None and field_value != "":
+                policy[field_name] = field_value
+
+    return policy
+
+
+def classify_tool_action(command_type: str, value: str, mode: Optional[str]) -> Dict[str, Any]:
+    normalized_mode = normalize_mode(mode)
+    normalized_type = str(command_type or "").strip().lower()
+    normalized_value = str(value or "").strip()
+    lowered_value = normalized_value.lower()
+
+    if normalized_mode == "companion":
+        return {
+            "mode": normalized_mode,
+            "risk": "blocked",
+            "strategy": "blocked",
+            "allow_direct": False,
+            "requires_confirmation": False,
+            "reason": "companion mode does not execute tools or commands",
+        }
+
+    if normalized_type == "cmd":
+        is_multi_step = any(token in normalized_value for token in ("&&", "||", ";", "|", "\n"))
+        return {
+            "mode": normalized_mode,
+            "risk": "high" if is_multi_step else "medium",
+            "strategy": "confirm",
+            "allow_direct": False,
+            "requires_confirmation": True,
+            "reason": "shell commands always require confirmation in chat/coding modes",
+        }
+
+    if normalized_type == "url":
+        low_risk = lowered_value.startswith("http://") or lowered_value.startswith("https://")
+        return {
+            "mode": normalized_mode,
+            "risk": "low" if low_risk else "medium",
+            "strategy": "direct" if low_risk else "confirm",
+            "allow_direct": low_risk,
+            "requires_confirmation": not low_risk,
+            "reason": "web links may open directly only for standard http/https URLs",
+        }
+
+    if normalized_type == "open":
+        risky_open = any(keyword in lowered_value for keyword in DANGEROUS_OPEN_KEYWORDS)
+        return {
+            "mode": normalized_mode,
+            "risk": "medium" if risky_open else "low",
+            "strategy": "confirm" if risky_open else "direct",
+            "allow_direct": not risky_open,
+            "requires_confirmation": risky_open,
+            "reason": "opening command-line style apps requires confirmation",
+        }
+
+    if normalized_type == "folder":
+        return {
+            "mode": normalized_mode,
+            "risk": "low",
+            "strategy": "direct",
+            "allow_direct": True,
+            "requires_confirmation": False,
+            "reason": "opening folders is treated as a low-risk one-step action",
+        }
+
+    return {
+        "mode": normalized_mode,
+        "risk": "medium",
+        "strategy": "confirm",
+        "allow_direct": False,
+        "requires_confirmation": True,
+        "reason": "unknown tool actions require confirmation by default",
+    }
