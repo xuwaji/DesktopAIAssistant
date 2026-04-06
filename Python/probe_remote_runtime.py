@@ -138,6 +138,13 @@ def print_skip(label: str, detail: str) -> None:
     print(f"[SKIP] {label}: {detail}")
 
 
+def extract_runtime_capabilities_payload(data: Dict[str, Any]) -> Dict[str, Any]:
+    runtime = data.get("runtime")
+    if isinstance(runtime, dict):
+        return runtime
+    return data
+
+
 def probe_health(base_url: str, timeout: int) -> None:
     data = load_json_response("GET", build_url(base_url, "/health"), payload=None, timeout=timeout)
     if data.get("status") != "ok":
@@ -155,8 +162,9 @@ def probe_health(base_url: str, timeout: int) -> None:
 
 def probe_capabilities(base_url: str, timeout: int, voice: str) -> None:
     data = load_json_response("GET", build_url(base_url, "/runtime/capabilities"), payload=None, timeout=timeout)
-    storage = data.get("storage") or {}
-    tts = data.get("tts") or {}
+    runtime = extract_runtime_capabilities_payload(data)
+    storage = runtime.get("storage") or {}
+    tts = runtime.get("tts") or {}
     if not storage.get("ready", False):
         raise ProbeError("/runtime/capabilities reported storage.ready=false")
     if str(tts.get("provider", "") or "").strip().lower() != "indextts":
