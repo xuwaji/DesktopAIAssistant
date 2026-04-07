@@ -58,6 +58,7 @@ from mode_skills import (
     build_mode_system_messages,
     build_presentation_policy,
     classify_tool_action,
+    infer_chat_light_actions,
     normalize_mode as normalize_skill_mode,
     resolve_route_strategy,
     select_active_skill_ids,
@@ -214,12 +215,66 @@ FOLLOW_UP_CONTEXT_REGEX = re.compile(
 # STT 错误码：供路由层区分 400（可重录）与 500（硬错误）
 STT_NO_SPEECH_CODE = "stt_no_speech"
 STT_RETRYABLE_AUDIO_CODE = "stt_retryable_audio"
+WAKE_FOLLOWUP_PURPOSE = "wake_followup"
 WAKEWORD_SUMMON_SUFFIXES = ("在吗", "你在吗", "在不在", "你好", "你好呀")
 WAKEWORD_LEAD_IN_TOKENS = ("喂", "欸", "诶", "哎", "嗯", "那个", "请问")
 WAKEWORD_TRAILING_FILLER_TOKENS = ("啊", "呀")
 DEFAULT_WAKEWORD_CANONICAL_PHRASES = ("爱丽", "爱莉", "爱丽希雅", "爱莉希雅")
 DEFAULT_WAKEWORD_GUIDE_PHRASES = ("爱丽在吗", "喂爱丽在吗", "爱莉在吗", "喂爱莉在吗")
 DEFAULT_WAKEWORD_BLOCKED_PHRASES = ()
+WAKE_FOLLOWUP_PROMPT_HINT_REGEX = re.compile(
+    r"(已唤醒后的短句识别|已唤醒前的补全短句识别|唤醒后短句识别)",
+    re.IGNORECASE,
+)
+WAKE_FOLLOWUP_FILLER_TOKENS = (
+    "thank you",
+    "thanks",
+    "yeah",
+    "yes",
+    "hey",
+    "hmm",
+    "ah",
+    "oh",
+    "uh",
+    "um",
+    "でも",
+    "あの",
+    "えっと",
+    "嗯",
+    "啊",
+    "哦",
+    "喔",
+    "呃",
+    "额",
+    "欸",
+    "诶",
+    "哎",
+)
+WAKE_FOLLOWUP_ALLOWED_MIXED_SCRIPT_TOKENS = (
+    "coding",
+    "agent",
+    "panel",
+    "chat",
+    "companion",
+    "skill",
+    "github",
+    "python",
+    "unity",
+    "vscode",
+    "visual studio",
+)
+WAKE_FOLLOWUP_TAIL_COMMAND_CUES = (
+    "打开",
+    "进入",
+    "切换",
+    "模式",
+    "面板",
+    "搜索",
+    "帮我",
+    "请",
+    "执行",
+)
+WAKE_FOLLOWUP_JAPANESE_CHAR_REGEX = re.compile(r"[\u3040-\u30ff]")
 DEFAULT_TECHNICAL_STT_PROMPT = (
     "如果语音里出现英文技术术语，请优先按原词转写，不要改成普通英文单词。"
     "常见术语包括：Python, C#, C++, JavaScript, TypeScript, Java, Go, Rust, Unity, Unreal, "
@@ -2270,7 +2325,7 @@ def _build_whisper_options(
     purpose: Optional[str] = None,
     fast_decode: bool = False,
 ) -> Dict[str, Any]:
-    wakeword_mode = str(purpose or "").strip().lower() == "wakeword"
+    wakeword_mode = _is_wakeword_purpose(purpose)
     options: Dict[str, Any] = {
         "task": "transcribe",
         "temperature": 0.0,
@@ -2294,8 +2349,32 @@ def _build_whisper_options(
     return options
 
 
+def _normalize_stt_purpose(purpose: Optional[str], prompt_override: Optional[str] = None) -> str:
+    normalized = str(purpose or "").strip().lower().replace("-", "_")
+    if normalized in {"wakefollowup", "wake_follow_up", WAKE_FOLLOWUP_PURPOSE}:
+        return WAKE_FOLLOWUP_PURPOSE
+    if normalized in {"wakeword", "wake_word"}:
+        return "wakeword"
+    if normalized:
+        return normalized
+
+    prompt_text = str(prompt_override or "").strip()
+    if prompt_text and WAKE_FOLLOWUP_PROMPT_HINT_REGEX.search(prompt_text):
+        return WAKE_FOLLOWUP_PURPOSE
+    return ""
+
+
+def _is_wakeword_purpose(purpose: Optional[str]) -> bool:
+    return _normalize_stt_purpose(purpose) == "wakeword"
+
+
+def _is_wake_followup_purpose(purpose: Optional[str]) -> bool:
+    return _normalize_stt_purpose(purpose) == WAKE_FOLLOWUP_PURPOSE
+
+
 def _resolve_stt_initial_prompt(prompt_override: Optional[str], purpose: Optional[str] = None) -> str:
-    wakeword_mode = str(purpose or "").strip().lower() == "wakeword"
+    wakeword_mode = _is_wakeword_purpose(purpose)
+    wake_followup_mode = _is_wake_followup_purpose(purpose)
     if wakeword_mode:
         prompt_tokens = _collect_dynamic_wakeword_prompt_tokens(prompt_override)
         return " ".join(prompt_tokens[:6]).strip()
@@ -2309,6 +2388,9 @@ def _resolve_stt_initial_prompt(prompt_override: Optional[str], purpose: Optiona
         parts.append(override_prompt)
     elif configured_prompt:
         parts.append(configured_prompt)
+
+    if wake_followup_mode:
+        parts.append("这是已唤醒后的中文短句识别，优先保留自然中文内容，不要输出 oh、ah、yeah、でも 这类口头填充词或杂音词。")
 
     if not wakeword_mode:
         parts.append(DEFAULT_TECHNICAL_STT_PROMPT)
@@ -2585,12 +2667,87 @@ def _normalize_stt_text(text: str, diagnostics: Optional[Dict[str, Any]] = None)
         return normalized
 
     original = normalized
+    if _is_wake_followup_purpose((diagnostics or {}).get("stt_purpose")):
+        normalized = _clean_wake_followup_transcript(normalized, diagnostics=diagnostics)
+
     if PYTHON_CORRECTION_REGEX.search(normalized) and _looks_like_technical_python_request(normalized):
         normalized = PYTHON_CORRECTION_REGEX.sub("Python", normalized)
 
     if diagnostics is not None and normalized != original:
         corrections = diagnostics.setdefault("text_corrections", [])
         corrections.append({"from": original, "to": normalized})
+
+    return normalized
+
+
+def _strip_wake_followup_noise_tokens(text: str) -> str:
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return ""
+
+    for token in sorted(WAKE_FOLLOWUP_FILLER_TOKENS, key=len, reverse=True):
+        cleaned = re.sub(re.escape(token), " ", cleaned, flags=re.IGNORECASE)
+
+    cleaned = WHITESPACE_REGEX.sub(" ", cleaned).strip()
+    cleaned = cleaned.strip(" ,，。.!！?？、：:；;")
+
+    trailing_fillers = {"嗯", "啊", "哦", "喔", "呃", "额", "欸", "诶", "哎"}
+    while cleaned and cleaned[-1] in trailing_fillers:
+        cleaned = cleaned[:-1].rstrip(" ,，。.!！?？、：:；;")
+
+    return cleaned
+
+
+def _find_wake_followup_suspicious_tail_index(text: str) -> int:
+    raw_text = str(text or "").strip()
+    if not raw_text:
+        return -1
+
+    first_foreign_index = -1
+    for index, character in enumerate(raw_text):
+        if ("a" <= character.lower() <= "z") or ("\u3040" <= character <= "\u30ff"):
+            first_foreign_index = index
+            break
+
+    if first_foreign_index <= 0:
+        return -1
+
+    prefix = raw_text[:first_foreign_index].strip()
+    tail = raw_text[first_foreign_index:].strip()
+    if _count_cjk_characters(prefix) < 4:
+        return -1
+
+    lowered_tail = tail.lower()
+    if any(token in lowered_tail for token in WAKE_FOLLOWUP_ALLOWED_MIXED_SCRIPT_TOKENS):
+        return -1
+
+    if any(cue in tail for cue in WAKE_FOLLOWUP_TAIL_COMMAND_CUES):
+        return -1
+
+    if WAKE_FOLLOWUP_JAPANESE_CHAR_REGEX.search(tail):
+        return first_foreign_index
+
+    if re.search(r"[A-Za-z]{2,}", tail):
+        return first_foreign_index
+
+    return -1
+
+
+def _clean_wake_followup_transcript(text: str, diagnostics: Optional[Dict[str, Any]] = None) -> str:
+    normalized = str(text or "").strip()
+    if not normalized:
+        return normalized
+
+    original = normalized
+    suspicious_tail_index = _find_wake_followup_suspicious_tail_index(normalized)
+    if suspicious_tail_index > 0:
+        normalized = normalized[:suspicious_tail_index].rstrip()
+
+    normalized = _strip_wake_followup_noise_tokens(normalized)
+
+    if diagnostics is not None:
+        diagnostics["wake_followup_tail_truncated"] = suspicious_tail_index > 0
+        diagnostics["wake_followup_cleanup_applied"] = normalized != original
 
     return normalized
 
@@ -3218,6 +3375,13 @@ class LocalWhisperProvider(STTProvider):
             return STTResult(error=f"STT error: {exception}", provider=self.name)
 
 
+def _build_dashscope_asr_options(purpose: Optional[str]) -> Dict[str, Any]:
+    options: Dict[str, Any] = {"enable_itn": False}
+    if _is_wakeword_purpose(purpose) or _is_wake_followup_purpose(purpose):
+        options["language"] = "zh"
+    return options
+
+
 class DashScopeSTTProvider(STTProvider):
     name = "dashscope"
 
@@ -3232,7 +3396,7 @@ class DashScopeSTTProvider(STTProvider):
             "fallback_provider": CONFIG["stt_fallback_provider"],
             "fallback_used": False,
             "cloud_model": CONFIG["stt_dashscope_model"],
-            "stt_purpose": str(purpose or "").strip().lower(),
+            "stt_purpose": _normalize_stt_purpose(purpose),
         }
 
         api_key = str(CONFIG.get("dashscope_api_key", "")).strip()
@@ -3241,6 +3405,10 @@ class DashScopeSTTProvider(STTProvider):
 
         audio_base64 = base64.b64encode(audio_data).decode("ascii")
         data_uri = f"data:audio/wav;base64,{audio_base64}"
+
+        asr_options = _build_dashscope_asr_options(purpose)
+        if "language" in asr_options:
+            diagnostics["forced_language"] = str(asr_options["language"])
 
         payload = {
             "model": CONFIG["stt_dashscope_model"],
@@ -3253,9 +3421,7 @@ class DashScopeSTTProvider(STTProvider):
                 }
             ],
             "stream": False,
-            "asr_options": {
-                "enable_itn": False,
-            },
+            "asr_options": asr_options,
         }
 
         headers = {
@@ -3284,7 +3450,7 @@ class DashScopeSTTProvider(STTProvider):
                     )
 
                 data = json.loads(response_text)
-                text = _extract_dashscope_stt_text(data)
+                text = _normalize_stt_text(_extract_dashscope_stt_text(data), diagnostics)
                 diagnostics["response_id"] = str(data.get("id", "") or "")
                 diagnostics["retry_recommended"] = False
                 diagnostics["selected_text_length"] = len(text)
@@ -3337,16 +3503,17 @@ async def recognize_speech(
     purpose: Optional[str] = None,
 ) -> STTResult:
     """先走主 STT，再视结果与配置决定是否调用 fallback；合并诊断写入 last_stt_diagnostics。"""
+    resolved_purpose = _normalize_stt_purpose(purpose, prompt_override=prompt_override)
     primary_provider = _get_stt_provider(CONFIG["stt_provider"])
     fallback_provider = _get_stt_provider(CONFIG["stt_fallback_provider"])
 
-    primary_result = await primary_provider.transcribe(audio_data, prompt_override=prompt_override, purpose=purpose)
+    primary_result = await primary_provider.transcribe(audio_data, prompt_override=prompt_override, purpose=resolved_purpose)
     primary_result.fallback_provider = fallback_provider.name
     primary_result.diagnostics["fallback_provider"] = fallback_provider.name
     primary_result.diagnostics["fallback_used"] = False
     primary_result.diagnostics["fallback_trigger_reason"] = ""
     primary_result.diagnostics["prompt_override_applied"] = bool(str(prompt_override or "").strip())
-    primary_result.diagnostics["stt_purpose"] = str(purpose or "").strip().lower()
+    primary_result.diagnostics["stt_purpose"] = resolved_purpose
 
     should_try_fallback = False
     if fallback_provider.name != "none":
@@ -3361,14 +3528,14 @@ async def recognize_speech(
         backend.last_stt_diagnostics = dict(primary_result.diagnostics)
         return primary_result
 
-    fallback_result = await fallback_provider.transcribe(audio_data, prompt_override=prompt_override, purpose=purpose)
+    fallback_result = await fallback_provider.transcribe(audio_data, prompt_override=prompt_override, purpose=resolved_purpose)
     fallback_result.fallback_provider = fallback_provider.name
     fallback_result.fallback_used = True
     fallback_result.diagnostics["fallback_provider"] = fallback_provider.name
     fallback_result.diagnostics["fallback_used"] = True
     fallback_result.diagnostics["fallback_trigger_reason"] = primary_result.diagnostics["fallback_trigger_reason"]
     fallback_result.diagnostics["prompt_override_applied"] = bool(str(prompt_override or "").strip())
-    fallback_result.diagnostics["stt_purpose"] = str(purpose or "").strip().lower()
+    fallback_result.diagnostics["stt_purpose"] = resolved_purpose
 
     if fallback_result.text:
         backend.last_stt_diagnostics = dict(fallback_result.diagnostics)
@@ -3590,6 +3757,42 @@ async def _open_folder_local(path: str) -> Tuple[bool, str]:
         return False, str(exception)
 
 
+async def _search_files_local(query: str) -> Tuple[bool, str]:
+    """Search files and folders by partial name."""
+    normalized_query = str(query or "").strip()
+    if not normalized_query:
+        return False, "Search query is required."
+
+    candidate_roots: List[str] = []
+    workspace_root = str(ROOT_DIR.parent)
+    user_home = os.path.expanduser("~")
+    for candidate in (workspace_root, user_home):
+        if candidate and os.path.isdir(candidate) and candidate not in candidate_roots:
+            candidate_roots.append(candidate)
+
+    lowered_query = normalized_query.lower()
+    matches: List[str] = []
+    max_results = 12
+
+    for root in candidate_roots:
+        try:
+            for current_root, dirnames, filenames in os.walk(root):
+                for entry in list(dirnames) + list(filenames):
+                    if lowered_query not in entry.lower():
+                        continue
+
+                    matches.append(os.path.join(current_root, entry))
+                    if len(matches) >= max_results:
+                        return True, f"Found {len(matches)} result(s) for '{normalized_query}':\n" + "\n".join(matches)
+        except OSError:
+            continue
+
+    if not matches:
+        return True, f"No files or folders matched '{normalized_query}'."
+
+    return True, f"Found {len(matches)} result(s) for '{normalized_query}':\n" + "\n".join(matches)
+
+
 async def queue_or_execute_action(
     action_type: str,
     value: str,
@@ -3686,6 +3889,23 @@ async def open_folder(
     )
 
 
+async def search_files(
+    query: str,
+    device_id: Optional[str] = None,
+    requested_by: Optional[str] = None,
+    thread_id: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Search files locally or queue the action for the configured remote executor."""
+    return await queue_or_execute_action(
+        "search_files",
+        query,
+        _search_files_local,
+        device_id=device_id,
+        requested_by=requested_by,
+        thread_id=thread_id,
+    )
+
+
 def extract_tagged_commands(text: str, tag: str, handler):
     pattern = re.compile(rf"\[{tag}:(.*?)\]", re.IGNORECASE | re.DOTALL)
     results = []
@@ -3716,8 +3936,14 @@ def parse_commands(text: str):
     results.extend(parsed)
     remaining, parsed = extract_tagged_commands(remaining, "FOLDER", open_folder)
     results.extend(parsed)
+    remaining, parsed = extract_tagged_commands(remaining, "SEARCH", search_files)
+    results.extend(parsed)
 
     return sanitize_model_response(remaining), results
+
+
+def is_queued_action_output(output: str) -> bool:
+    return str(output or "").strip().lower().startswith("queued ")
 
 
 async def execute_parsed_commands(results, mode: Optional[str] = None, thread_id: Optional[str] = None):
@@ -3734,6 +3960,8 @@ async def execute_parsed_commands(results, mode: Optional[str] = None, thread_id
             "risk": policy.get("risk", ""),
             "strategy": policy.get("strategy", ""),
             "requires_confirmation": bool(policy.get("requires_confirmation", False)),
+            "queued": False,
+            "executed": False,
         }
 
         if not policy.get("allow_direct", False):
@@ -3746,6 +3974,7 @@ async def execute_parsed_commands(results, mode: Optional[str] = None, thread_id
                         "executed": False,
                         "request_id": confirmation.request_id,
                         "expires_at_unix": confirmation.expires_at_unix,
+                        "queued": False,
                         "output": "命令已进入确认队列，确认后才会执行。",
                     }
                 )
@@ -3755,6 +3984,7 @@ async def execute_parsed_commands(results, mode: Optional[str] = None, thread_id
                         "success": False,
                         "approved": False,
                         "executed": False,
+                        "queued": False,
                         "output": str(policy.get("reason", "") or "该动作被当前模式或风险策略拦截。"),
                     }
                 )
@@ -3770,11 +4000,13 @@ async def execute_parsed_commands(results, mode: Optional[str] = None, thread_id
         except Exception as exception:
             success, output = False, str(exception)
 
+        queued = success and is_queued_action_output(output)
         result_payload.update(
             {
                 "success": success,
                 "approved": True,
-                "executed": True,
+                "executed": bool(success and not queued),
+                "queued": queued,
                 "output": output,
             }
         )
@@ -3790,6 +4022,39 @@ def mark_turn_session(thread_id: str, mode: str) -> None:
         mode=mode,
         avatar_preset_id=current_state.get("current_avatar_preset_id") or get_current_avatar_preset_id(),
     )
+
+
+def resolve_chat_light_workflow_handler(action_type: str):
+    normalized_type = str(action_type or "").strip().lower()
+    if normalized_type == "open":
+        return open_application
+    if normalized_type == "url":
+        return open_url
+    if normalized_type == "folder":
+        return open_folder
+    if normalized_type == "search":
+        return search_files
+    return None
+
+
+def build_chat_light_workflow_response(command_results: List[Dict[str, Any]]) -> str:
+    if not command_results:
+        return "我这边没有识别到可以直接执行的轻量桌面动作。"
+
+    summaries: List[str] = []
+    for command in command_results:
+        command_type = str(command.get("type", "") or "").strip() or "action"
+        value = str(command.get("value", "") or "").strip()
+        if command.get("requires_confirmation", False):
+            summaries.append(f"{command_type} {value} 需要你确认后再执行")
+        elif command.get("queued", False):
+            summaries.append(f"{command_type} {value} 已发给桌面端执行")
+        elif command.get("success", False):
+            summaries.append(f"{command_type} {value} 已处理")
+        else:
+            summaries.append(f"{command_type} {value} 这次没有成功")
+
+    return "我先帮你处理这几个轻量动作：" + "；".join(summaries) + "。"
 
 
 async def run_direct_chat_turn(
@@ -3851,6 +4116,76 @@ async def run_direct_chat_turn(
             "mode": turn_context.get("mode", "chat"),
             "active_skills": turn_context.get("active_skills", []),
             "route_strategy": turn_context.get("route_strategy", ""),
+            "presentation": turn_context.get("presentation", {}),
+        },
+        None,
+        200,
+        None,
+    )
+
+
+async def run_chat_light_workflow_turn(
+    user_message: str,
+    model_id: Optional[str],
+    thread_id: str,
+    user_id: Optional[str],
+    turn_context: Dict[str, Any],
+    *,
+    route_label: str,
+    source_label: str,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str], int, Optional[str]]:
+    inferred_actions = infer_chat_light_actions(user_message)
+    parsed_commands = []
+    for action in inferred_actions:
+        handler = resolve_chat_light_workflow_handler(action.get("type", ""))
+        if handler is None:
+            continue
+        parsed_commands.append((action.get("type", ""), action.get("value", ""), handler))
+
+    if not parsed_commands:
+        return await run_direct_chat_turn(
+            user_message,
+            model_id,
+            thread_id,
+            user_id,
+            turn_context,
+            route_label=route_label,
+            source_label=source_label,
+        )
+
+    command_results = await execute_parsed_commands(
+        parsed_commands,
+        mode=turn_context.get("mode"),
+        thread_id=thread_id,
+    )
+    visible_response = build_chat_light_workflow_response(command_results)
+    resolved_model_id = model_id or DEFAULT_CHAT_PROFILE_ID
+    persist_conversation_turn(
+        resolved_model_id,
+        thread_id,
+        user_message,
+        visible_response,
+        user_id=user_id,
+        model_id=resolved_model_id,
+        source=source_label,
+        metadata={
+            "route": route_label,
+            "mode": turn_context.get("mode", "chat"),
+            "route_strategy": turn_context.get("route_strategy", "chat_light_workflow"),
+            "active_skills": turn_context.get("active_skills", []),
+            "workflow_actions": inferred_actions,
+        },
+    )
+    return (
+        {
+            "response": visible_response,
+            "commands": command_results,
+            "model_id": resolved_model_id,
+            "model_name": "",
+            "thread_id": thread_id,
+            "mode": turn_context.get("mode", "chat"),
+            "active_skills": turn_context.get("active_skills", []),
+            "route_strategy": turn_context.get("route_strategy", "chat_light_workflow"),
             "presentation": turn_context.get("presentation", {}),
         },
         None,
@@ -3966,6 +4301,18 @@ async def process_text_turn(
             direct_payload["runtime_fallback_reason"] = error or ""
             return direct_payload, fallback_context, None, direct_status, direct_error_code
         return None, fallback_context, direct_error or error, direct_status, direct_error_code or error_code
+
+    if turn_context["route_strategy"] == "chat_light_workflow":
+        payload, error, status, error_code = await run_chat_light_workflow_turn(
+            user_message,
+            model_id,
+            thread_id,
+            user_id,
+            turn_context,
+            route_label=route_label,
+            source_label=f"{source_label}_workflow",
+        )
+        return payload, turn_context, error, status, error_code
 
     payload, error, status, error_code = await run_direct_chat_turn(
         user_message,

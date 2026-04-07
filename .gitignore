@@ -22,9 +22,24 @@ Python/*
 !Python/requirements-web.txt
 !Python/runtime_context.py
 !Python/runtime_store.py
+!Python/test_stt_wake_followup.py
 !Python/tts_service.py
 !Python/voice_profiles.json
 !Python/avatar_presets.json
+!Assets/
+Assets/*
+!Assets/Scripts/
+Assets/Scripts/*
+!Assets/Scripts/Core/
+Assets/Scripts/Core/*
+!Assets/Scripts/Speech/
+Assets/Scripts/Speech/*
+!Assets/Scripts/Core/BackendClient.cs
+!Assets/Scripts/Core/MainSceneController.cs
+!Assets/Scripts/Speech/WakeWordListener.cs
+!Assets/Scripts/Core/BackendClient.cs.meta
+!Assets/Scripts/Core/MainSceneController.cs.meta
+!Assets/Scripts/Speech/WakeWordListener.cs.meta
 
 # Safety rules for local-only files
 .claude/

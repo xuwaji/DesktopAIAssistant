@@ -1,0 +1,4580 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Text;
+using System.Threading.Tasks;
+using UnityEngine;
+using UnityEngine.Networking;
+
+namespace DesktopAI
+{
+    public class BackendClient : MonoBehaviour
+    {
+        private const int StablePreferredSampleRate = 16000;
+        private const float StableMicrophoneStartTimeoutSeconds = 3f;
+        private const float StableSpeechAutoGainTargetPeak = 0.88f;
+        private const float StableSpeechAutoGainVeryQuietPeak = 0.18f;
+        private const float StableSpeechAutoGainMinChange = 1.08f;
+        private const float StableSpeechAutoGainMax = 8f;
+        private const int StableRequestTimeoutSeconds = 300;
+        private const int StableChatRequestTimeoutSeconds = 60;
+        private const int RecommendedLocalChatRequestTimeoutSeconds = 90;
+        private const int WakeWordRecognitionTimeoutSeconds = 7;
+        private const float ShortTransientRejectDurationSeconds = 0.62f;
+        private const float VeryShortTransientRejectDurationSeconds = 0.36f;
+        private const float ShortTransientRejectPeakToRmsRatio = 18f;
+        private const float ShortTransientRejectMinPeak = 0.32f;
+        private const float VeryShortTransientRejectMaxRms = 0.01f;
+        private const float VeryShortTransientRejectMaxPeak = 0.24f;
+
+        [Header("Backend Server")]
+        [SerializeField] private string serverUrl = Config.BACKEND_URL;
+        [SerializeField] private bool autoInitializeOnStart = true;
+        [SerializeField] private float backendReadyTimeoutSeconds = 45f;
+
+        [Header("Settings")]
+        [SerializeField] private float recordDuration = 5f;
+        [SerializeField] private string preferredMicrophoneDevice = "";
+        [SerializeField] private int preferredSampleRate = 16000;
+        [SerializeField] private bool preferDeviceNativeHighSampleRate = false;
+        [SerializeField] private float microphoneStartTimeoutSeconds = 3f;
+        [SerializeField] private int speechRecognitionTimeoutSeconds = 300;
+        [SerializeField] private int chatRequestTimeoutSeconds = 300;
+        [SerializeField] private int oneShotTimeoutSeconds = 300;
+        [SerializeField] private bool preferSequentialSpeechPipeline = false;
+        [SerializeField] private bool dumpRecentRecordingInDebugBuilds = true;
+        [SerializeField] private bool useExperimentalAgentChat = false;
+        [SerializeField] private bool useStreamingTts = true;
+
+        private static BackendClient instance;
+
+        private AudioClip recordedClip;
+        private bool isRecording;
+        private bool isStartingRecording;
+        private bool isInitialized;
+        private Task<bool> initializationTask;
+        private AppSettingsData settings;
+        private HealthResponse lastHealthResponse;
+        private ChatModelCatalogResponse chatModelCatalog;
+        private string lastReportedBackendIssue;
+        private string activeMicrophoneDevice;
+        private string selectedChatModelId;
+        private string selectedAgentModelId;
+        private string backendClientToken;
+        private string conversationThreadId;
+        private string currentSessionMode = SessionModes.Chat;
+        private string currentAvatarPresetId = string.Empty;
+        private PanelBootstrapResult cachedPanelBootstrap;
+        private int activeRecordingSampleRate = 16000;
+        private int activeRecordingSampleCount;
+        private byte[] lastRecordedWav;
+        private float lastAppliedRecordingGain = 1f;
+        private string lastErrorCode;
+        private int raisedErrorSequence;
+        private readonly Dictionary<string, BufferedAssistantStream> bufferedAssistantStreams = new Dictionary<string, BufferedAssistantStream>();
+
+        public event Action<string> OnSpeechRecognized;
+        public event Action<AssistantReply> OnAssistantReply;
+        public event Action<string> OnAIResponse;
+        public event Action<string> OnCommandExecuted;
+        public event Action<string> OnError;
+        public event Action OnInitialized;
+
+        public static BackendClient Instance => instance;
+        public bool IsRecording => isRecording || isStartingRecording;
+        public bool AutoInitializeOnStart => autoInitializeOnStart;
+        public bool IsInitialized => isInitialized;
+        public string ServerUrl => serverUrl;
+        public string SelectedChatModelId => ResolveActiveSelectedModelId();
+        public string SelectedStandardChatModelId => selectedChatModelId;
+        public string SelectedAgentModelId => selectedAgentModelId;
+        public ChatModelOptionData[] AvailableChatModels => chatModelCatalog?.models ?? Array.Empty<ChatModelOptionData>();
+        public string SelectedChatModelName => ResolveSelectedChatModelName();
+        public bool UseExperimentalAgentChat => useExperimentalAgentChat;
+        public string ConversationThreadId => EnsureConversationThreadId();
+        public string CurrentSessionMode => currentSessionMode;
+        public string CurrentAvatarPresetId => currentAvatarPresetId;
+        public PanelBootstrapResult CurrentPanelBootstrap => cachedPanelBootstrap;
+        public string LastErrorCode => lastErrorCode;
+        public string PreferredMicrophoneDeviceName => ResolveMicrophoneDevice();
+        public string[] AvailableMicrophoneDevices => GetAvailableMicrophoneDevices();
+        public string CurrentMicrophoneDeviceName => ResolveCurrentMicrophoneDevice();
+        public bool UsesLocalSpeechRecognition =>
+            string.IsNullOrWhiteSpace(lastHealthResponse?.stt_provider) ||
+            string.Equals(lastHealthResponse.stt_provider, "local", StringComparison.OrdinalIgnoreCase);
+        public bool HasPreferredMicrophoneSelection => !string.IsNullOrWhiteSpace(preferredMicrophoneDevice);
+        public float MicrophoneStartTimeoutSeconds => Mathf.Max(StableMicrophoneStartTimeoutSeconds, microphoneStartTimeoutSeconds);
+        public float ManualRecordDurationSeconds => Mathf.Max(1f, recordDuration);
+        public int ActiveRecordingSampleRate =>
+            activeRecordingSampleRate > 0
+                ? activeRecordingSampleRate
+                : (recordedClip != null ? recordedClip.frequency : 16000);
+        public string CurrentMicrophoneDisplayName =>
+            string.IsNullOrWhiteSpace(CurrentMicrophoneDeviceName)
+                ? (HasPreferredMicrophoneSelection ? $"{preferredMicrophoneDevice} (不可用)" : "未检测到麦克风")
+                : CurrentMicrophoneDeviceName;
+
+        private void Awake()
+        {
+            if (!RegisterSingleton())
+            {
+                return;
+            }
+
+            NormalizeRuntimeAudioSettings();
+            LoadSettings();
+        }
+
+        private void Start()
+        {
+            if (autoInitializeOnStart)
+            {
+                Initialize();
+            }
+        }
+
+        public void Initialize()
+        {
+            if (initializationTask == null || initializationTask.IsFaulted || initializationTask.IsCanceled)
+            {
+                initializationTask = InitializeInternalAsync();
+            }
+        }
+
+        public async Task<bool> EnsureInitializedAsync()
+        {
+            if (isInitialized)
+            {
+                return true;
+            }
+
+            Initialize();
+            return initializationTask != null && await initializationTask;
+        }
+
+        public void StartRecording()
+        {
+            _ = StartRecordingAsync();
+        }
+
+        public async Task<bool> StartRecordingAsync(float maxDurationSeconds = -1f)
+        {
+            if (isRecording || isStartingRecording)
+            {
+                return true;
+            }
+
+            if (Microphone.devices.Length == 0)
+            {
+                RaiseError("No microphone found");
+                return false;
+            }
+
+            string[] candidateDevices = GetRecordingStartDeviceCandidates();
+            if (candidateDevices == null || candidateDevices.Length == 0)
+            {
+                RaiseError(BuildUnavailableMicrophoneMessage());
+                return false;
+            }
+
+            string lastFailureReason = null;
+            string requestedDevice = ResolveMicrophoneDevice();
+            for (int deviceIndex = 0; deviceIndex < candidateDevices.Length; deviceIndex++)
+            {
+                string candidateDevice = candidateDevices[deviceIndex];
+                activeMicrophoneDevice = candidateDevice;
+                activeRecordingSampleRate = ResolveRecordingSampleRate(activeMicrophoneDevice);
+                activeRecordingSampleCount = 0;
+                lastRecordedWav = null;
+
+                try
+                {
+                    isStartingRecording = true;
+                    int clipLengthSeconds = ResolveRecordingClipLengthSeconds(maxDurationSeconds);
+                    bool microphoneReady = await TryStartRecordingClipAsync(activeMicrophoneDevice, clipLengthSeconds);
+                    if (!microphoneReady)
+                    {
+                        lastFailureReason = BuildMicrophoneStartTimeoutMessage(activeMicrophoneDevice);
+                        continue;
+                    }
+
+                    isStartingRecording = false;
+                    isRecording = true;
+
+                    if (!string.IsNullOrWhiteSpace(requestedDevice) &&
+                        !string.Equals(requestedDevice, activeMicrophoneDevice, StringComparison.OrdinalIgnoreCase))
+                    {
+                        Debug.LogWarning(
+                            $"[Backend] Preferred microphone {FormatDeviceName(requestedDevice)} failed to start. " +
+                            $"Fell back to {FormatDeviceName(activeMicrophoneDevice)}.");
+                    }
+
+                    Debug.Log(
+                        $"[Backend] Recording started. Device={FormatDeviceName(activeMicrophoneDevice)}, " +
+                        $"sampleRate={activeRecordingSampleRate}Hz, channels={(recordedClip != null ? recordedClip.channels : 1)}");
+
+                    return true;
+                }
+                catch (Exception exception)
+                {
+                    isStartingRecording = false;
+                    recordedClip = null;
+                    lastFailureReason = exception.Message;
+                    Debug.LogWarning(
+                        $"[Backend] Failed to start microphone {FormatDeviceName(activeMicrophoneDevice)}. {exception.Message}");
+                }
+            }
+
+            activeMicrophoneDevice = !string.IsNullOrWhiteSpace(requestedDevice)
+                ? requestedDevice
+                : candidateDevices[0];
+            RaiseError(BuildMicrophoneStartFailureMessage(candidateDevices, lastFailureReason));
+            return false;
+        }
+
+        public async Task<string> StopRecordingAndProcessAsync()
+        {
+            byte[] wavData = await StopRecordingAndBuildWavAsync(reportErrors: true);
+            if (wavData == null)
+            {
+                return null;
+            }
+
+            if (!await EnsureInitializedAsync())
+            {
+                return null;
+            }
+
+            System.Diagnostics.Stopwatch processTimer = System.Diagnostics.Stopwatch.StartNew();
+            string result;
+
+            if (preferSequentialSpeechPipeline)
+            {
+                Debug.Log("[Backend] Processing captured audio with staged STT -> Chat pipeline.");
+                result = await ProcessAudioSequentiallyAsync(wavData);
+            }
+            else
+            {
+                result = await SendOneShotAsync(wavData);
+            }
+
+            processTimer.Stop();
+            Debug.Log($"[Backend] Speech pipeline finished in {processTimer.ElapsedMilliseconds} ms.");
+            return result;
+        }
+
+        public async Task<string> StopRecordingAndRecognizeAsync(bool notifyRecognized = false)
+        {
+            byte[] wavData = await StopRecordingAndBuildWavAsync(reportErrors: true);
+            if (wavData == null)
+            {
+                return null;
+            }
+
+            System.Diagnostics.Stopwatch processTimer = System.Diagnostics.Stopwatch.StartNew();
+            string result = await RecognizeSpeechInternalAsync(wavData, notifyRecognized, true, null, null, null);
+            processTimer.Stop();
+            Debug.Log($"[Backend] Speech recognition pipeline finished in {processTimer.ElapsedMilliseconds} ms.");
+            return result;
+        }
+
+        public async Task<string> StopRecordingAndRecognizeSilentlyAsync()
+        {
+            byte[] wavData = await StopRecordingAndBuildWavAsync(reportErrors: false);
+            if (wavData == null)
+            {
+                return null;
+            }
+
+            System.Diagnostics.Stopwatch processTimer = System.Diagnostics.Stopwatch.StartNew();
+            string result = await RecognizeSpeechInternalAsync(wavData, false, false, null, null, null);
+            processTimer.Stop();
+            Debug.Log($"[Backend] Silent speech recognition pipeline finished in {processTimer.ElapsedMilliseconds} ms.");
+            return result;
+        }
+
+        public async Task<string> StopRecordingAndRecognizeSilentlyAsync(string promptHint, int timeoutSeconds)
+        {
+            byte[] wavData = await StopRecordingAndBuildWavAsync(reportErrors: false);
+            if (wavData == null)
+            {
+                return null;
+            }
+
+            System.Diagnostics.Stopwatch processTimer = System.Diagnostics.Stopwatch.StartNew();
+            string result = await RecognizeSpeechInternalAsync(wavData, false, false, promptHint, null, timeoutSeconds);
+            processTimer.Stop();
+            Debug.Log($"[Backend] Silent speech recognition pipeline finished in {processTimer.ElapsedMilliseconds} ms.");
+            return result;
+        }
+
+        public Task<string> RecognizeSpeechAsync(byte[] audioData)
+        {
+            return RecognizeSpeechInternalAsync(audioData, true, true, null, null, null);
+        }
+
+        public Task<string> RecognizeSpeechSilentlyAsync(byte[] audioData)
+        {
+            return RecognizeSpeechInternalAsync(audioData, false, false, null, null, null);
+        }
+
+        public Task<string> RecognizeSpeechSilentlyWithHintAsync(byte[] audioData, string promptHint)
+        {
+            return RecognizeSpeechInternalAsync(audioData, false, false, promptHint, null, null);
+        }
+
+        public Task<string> RecognizeSpeechSilentlyWithHintAsync(byte[] audioData, string promptHint, int timeoutSeconds)
+        {
+            return RecognizeSpeechInternalAsync(audioData, false, false, promptHint, null, timeoutSeconds);
+        }
+
+        public Task<string> RecognizeWakeWordSilentlyAsync(byte[] audioData, string promptHint)
+        {
+            return RecognizeSpeechInternalAsync(audioData, false, false, promptHint, "wakeword", null);
+        }
+
+        public int ResolvePreferredRecordingSampleRate(string deviceName = null)
+        {
+            string resolvedDevice = string.IsNullOrWhiteSpace(deviceName)
+                ? ResolveMicrophoneDevice()
+                : deviceName;
+
+            return ResolveRecordingSampleRate(resolvedDevice);
+        }
+
+        public int[] GetRecordingSampleRateCandidates(string deviceName = null)
+        {
+            string resolvedDevice = string.IsNullOrWhiteSpace(deviceName)
+                ? ResolveMicrophoneDevice()
+                : deviceName;
+
+            List<int> candidates = new List<int>();
+            AddRecordingSampleRateCandidate(candidates, ResolveRecordingSampleRate(resolvedDevice));
+            AddRecordingSampleRateCandidate(candidates, ClampSampleRateToDevice(resolvedDevice, preferredSampleRate > 0 ? preferredSampleRate : 16000));
+            AddRecordingSampleRateCandidate(candidates, ClampSampleRateToDevice(resolvedDevice, 16000));
+            AddRecordingSampleRateCandidate(candidates, ClampSampleRateToDevice(resolvedDevice, 24000));
+            AddRecordingSampleRateCandidate(candidates, ClampSampleRateToDevice(resolvedDevice, 32000));
+            AddRecordingSampleRateCandidate(candidates, ClampSampleRateToDevice(resolvedDevice, 44100));
+            AddRecordingSampleRateCandidate(candidates, ClampSampleRateToDevice(resolvedDevice, 48000));
+            return candidates.ToArray();
+        }
+
+        public int[] GetWakeWordMonitoringSampleRateCandidates(string deviceName = null)
+        {
+            string resolvedDevice = string.IsNullOrWhiteSpace(deviceName)
+                ? ResolveMicrophoneDevice()
+                : deviceName;
+
+            List<int> candidates = new List<int>();
+            AddRecordingSampleRateCandidate(candidates, ClampSampleRateToDevice(resolvedDevice, 16000));
+            AddRecordingSampleRateCandidate(candidates, ClampSampleRateToDevice(resolvedDevice, 24000));
+            AddRecordingSampleRateCandidate(candidates, ClampSampleRateToDevice(resolvedDevice, 32000));
+            AddRecordingSampleRateCandidate(candidates, 16000);
+            AddRecordingSampleRateCandidate(candidates, 24000);
+            AddRecordingSampleRateCandidate(candidates, 32000);
+
+            int resolvedPreferredRate = ResolveRecordingSampleRate(resolvedDevice);
+            int configuredPreferredRate = preferredSampleRate > 0 ? preferredSampleRate : StablePreferredSampleRate;
+            if (configuredPreferredRate > 0 && configuredPreferredRate <= 32000)
+            {
+                AddRecordingSampleRateCandidate(candidates, ClampSampleRateToDevice(resolvedDevice, configuredPreferredRate));
+            }
+
+            if (resolvedPreferredRate > 0 && resolvedPreferredRate <= 32000)
+            {
+                AddRecordingSampleRateCandidate(candidates, resolvedPreferredRate);
+            }
+
+            AddRecordingSampleRateCandidate(candidates, ClampSampleRateToDevice(resolvedDevice, 44100));
+            AddRecordingSampleRateCandidate(candidates, ClampSampleRateToDevice(resolvedDevice, 48000));
+
+            if (configuredPreferredRate > 32000)
+            {
+                AddRecordingSampleRateCandidate(candidates, ClampSampleRateToDevice(resolvedDevice, configuredPreferredRate));
+            }
+
+            if (resolvedPreferredRate > 32000)
+            {
+                AddRecordingSampleRateCandidate(candidates, resolvedPreferredRate);
+            }
+
+            return candidates.ToArray();
+        }
+
+        public bool TryGetRecentRecordingLevels(float recentSeconds, out float rms, out float peak, out float capturedSeconds)
+        {
+            rms = 0f;
+            peak = 0f;
+            capturedSeconds = 0f;
+
+            if ((!isRecording && !isStartingRecording) || recordedClip == null || string.IsNullOrWhiteSpace(activeMicrophoneDevice))
+            {
+                return false;
+            }
+
+            try
+            {
+                int currentSampleCount = GetRecordedSampleCount(activeMicrophoneDevice, recordedClip);
+                int sampleRate = activeRecordingSampleRate > 0 ? activeRecordingSampleRate : recordedClip.frequency;
+                if (currentSampleCount <= 0 || sampleRate <= 0)
+                {
+                    return false;
+                }
+
+                capturedSeconds = currentSampleCount / (float)sampleRate;
+                int channels = Mathf.Max(1, recordedClip.channels);
+                int recentFrameCount = Mathf.Clamp(
+                    Mathf.CeilToInt(Mathf.Max(0.15f, recentSeconds) * sampleRate),
+                    1,
+                    currentSampleCount);
+
+                float[] interleavedSamples = new float[recentFrameCount * channels];
+                int startFrame = Mathf.Max(0, currentSampleCount - recentFrameCount);
+                recordedClip.GetData(interleavedSamples, startFrame);
+
+                AudioLevelStats stats = AnalyzeSampleLevels(interleavedSamples, recentFrameCount, channels);
+                rms = stats.Rms;
+                peak = stats.Peak;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public bool TryGetRecentRecordingSamples(float recentSeconds, out float[] monoSamples, out float capturedSeconds)
+        {
+            monoSamples = null;
+            capturedSeconds = 0f;
+
+            if ((!isRecording && !isStartingRecording) || recordedClip == null || string.IsNullOrWhiteSpace(activeMicrophoneDevice))
+            {
+                return false;
+            }
+
+            try
+            {
+                int currentSampleCount = GetRecordedSampleCount(activeMicrophoneDevice, recordedClip);
+                int sampleRate = ActiveRecordingSampleRate;
+                if (currentSampleCount <= 0 || sampleRate <= 0)
+                {
+                    return false;
+                }
+
+                capturedSeconds = currentSampleCount / (float)sampleRate;
+                int channels = Mathf.Max(1, recordedClip.channels);
+                int recentFrameCount = Mathf.Clamp(
+                    Mathf.CeilToInt(Mathf.Max(0.15f, recentSeconds) * sampleRate),
+                    1,
+                    currentSampleCount);
+
+                float[] interleavedSamples = new float[recentFrameCount * channels];
+                int startFrame = Mathf.Max(0, currentSampleCount - recentFrameCount);
+                recordedClip.GetData(interleavedSamples, startFrame);
+                monoSamples = ConvertToMono(interleavedSamples, recentFrameCount, channels);
+                return monoSamples != null && monoSamples.Length > 0;
+            }
+            catch
+            {
+                monoSamples = null;
+                return false;
+            }
+        }
+
+        public bool TryGetRecordingProgress(out int sampleFrames, out float capturedSeconds)
+        {
+            sampleFrames = 0;
+            capturedSeconds = 0f;
+
+            if ((!isRecording && !isStartingRecording) || recordedClip == null || string.IsNullOrWhiteSpace(activeMicrophoneDevice))
+            {
+                return false;
+            }
+
+            try
+            {
+                sampleFrames = GetRecordedSampleCount(activeMicrophoneDevice, recordedClip);
+                int sampleRate = ActiveRecordingSampleRate;
+                if (sampleFrames <= 0 || sampleRate <= 0)
+                {
+                    sampleFrames = 0;
+                    return false;
+                }
+
+                capturedSeconds = sampleFrames / (float)sampleRate;
+                return true;
+            }
+            catch
+            {
+                sampleFrames = 0;
+                capturedSeconds = 0f;
+                return false;
+            }
+        }
+
+        public bool TryBuildRecordingSegmentWav(
+            int startSampleFrameInclusive,
+            int endSampleFrameExclusive,
+            out byte[] wavData,
+            out float durationSeconds)
+        {
+            wavData = null;
+            durationSeconds = 0f;
+
+            if ((!isRecording && !isStartingRecording) || recordedClip == null || string.IsNullOrWhiteSpace(activeMicrophoneDevice))
+            {
+                return false;
+            }
+
+            try
+            {
+                int currentSampleCount = GetRecordedSampleCount(activeMicrophoneDevice, recordedClip);
+                int sampleRate = ActiveRecordingSampleRate;
+                if (currentSampleCount <= 0 || sampleRate <= 0)
+                {
+                    return false;
+                }
+
+                int clampedStart = Mathf.Clamp(startSampleFrameInclusive, 0, currentSampleCount);
+                int clampedEnd = Mathf.Clamp(endSampleFrameExclusive, clampedStart, currentSampleCount);
+                int segmentSampleFrames = clampedEnd - clampedStart;
+                if (segmentSampleFrames <= 0)
+                {
+                    return false;
+                }
+
+                wavData = AudioClipToWav(recordedClip, clampedStart, segmentSampleFrames);
+                durationSeconds = segmentSampleFrames / (float)sampleRate;
+                return wavData != null && wavData.Length > 44;
+            }
+            catch
+            {
+                wavData = null;
+                durationSeconds = 0f;
+                return false;
+            }
+        }
+
+        public void ResetAudioCaptureState()
+        {
+            try
+            {
+                if ((isRecording || isStartingRecording) && !string.IsNullOrWhiteSpace(activeMicrophoneDevice))
+                {
+                    Microphone.End(activeMicrophoneDevice);
+                }
+            }
+            catch (Exception exception)
+            {
+                Debug.LogWarning($"[Backend] Failed to end microphone cleanly during reset. {exception.Message}");
+            }
+
+            recordedClip = null;
+            isRecording = false;
+            isStartingRecording = false;
+            activeRecordingSampleCount = 0;
+        }
+
+        private async Task<byte[]> StopRecordingAndBuildWavAsync(bool reportErrors)
+        {
+            if (!isRecording)
+            {
+                return null;
+            }
+
+            activeRecordingSampleCount = GetRecordedSampleCount(activeMicrophoneDevice, recordedClip);
+            Microphone.End(activeMicrophoneDevice);
+            isRecording = false;
+            isStartingRecording = false;
+
+            await Task.Delay(30);
+
+            if (recordedClip == null || activeRecordingSampleCount <= 0)
+            {
+                if (reportErrors)
+                {
+                    RaiseError("Recording failed");
+                }
+
+                return null;
+            }
+
+            byte[] wavData = AudioClipToWav(recordedClip, activeRecordingSampleCount);
+            lastRecordedWav = wavData;
+            TryDumpRecentRecording(wavData);
+
+            float recordedSeconds = activeRecordingSampleRate > 0
+                ? activeRecordingSampleCount / (float)activeRecordingSampleRate
+                : 0f;
+            AudioLevelStats audioStats = AnalyzeWavLevels(wavData);
+
+            Debug.Log(
+                $"[Backend] Captured recording. Device={FormatDeviceName(activeMicrophoneDevice)}, " +
+                $"sampleRate={activeRecordingSampleRate}Hz, sourceChannels={recordedClip.channels}, " +
+                $"sampleFrames={activeRecordingSampleCount}, duration={recordedSeconds:F2}s, wavBytes={wavData.Length}, " +
+                $"gain={lastAppliedRecordingGain:F2}x");
+
+            if (Application.isEditor || Debug.isDebugBuild)
+            {
+                Debug.Log(
+                    $"[Backend] Recording audio stats. Device={FormatDeviceName(activeMicrophoneDevice)}, " +
+                    $"sampleRate={activeRecordingSampleRate}Hz, duration={recordedSeconds:F2}s, " +
+                    $"peak={audioStats.Peak:F4}, rms={audioStats.Rms:F4}, peakToRms={audioStats.PeakToRmsRatio:F2}, gain={lastAppliedRecordingGain:F2}x");
+            }
+
+            if (ShouldRejectTransientCapturedRecording(audioStats, recordedSeconds))
+            {
+                const string transientRejectMessage = "No speech recognized";
+                lastErrorCode = "stt_no_speech";
+                Debug.Log(
+                    $"[Backend] Rejected captured recording before STT as transient noise. " +
+                    $"duration={recordedSeconds:F2}s, peak={audioStats.Peak:F4}, rms={audioStats.Rms:F4}, peakToRms={audioStats.PeakToRmsRatio:F2}");
+                if (reportErrors)
+                {
+                    RaiseError(transientRejectMessage, "stt_no_speech");
+                }
+
+                return null;
+            }
+
+            lastErrorCode = null;
+            return wavData;
+        }
+
+        private async Task<string> RecognizeSpeechInternalAsync(
+            byte[] audioData,
+            bool notifyRecognized,
+            bool notifyErrors,
+            string promptHint,
+            string sttPurpose,
+            int? timeoutSecondsOverride)
+        {
+            if (!await EnsureInitializedAsync())
+            {
+                return null;
+            }
+
+            try
+            {
+                System.Diagnostics.Stopwatch requestTimer = System.Diagnostics.Stopwatch.StartNew();
+                WWWForm form = new WWWForm();
+                form.AddBinaryData("file", audioData, "audio.wav", "audio/wav");
+                if (!string.IsNullOrWhiteSpace(promptHint))
+                {
+                    form.AddField("sttPrompt", promptHint.Trim());
+                }
+
+                if (!string.IsNullOrWhiteSpace(sttPurpose))
+                {
+                    form.AddField("sttPurpose", sttPurpose.Trim());
+                }
+
+                UnityWebRequest request = UnityWebRequest.Post($"{serverUrl}/stt", form);
+                ApplyBackendAuthorizationHeaders(request);
+                bool wakeWordRecognition = string.Equals(sttPurpose, "wakeword", StringComparison.OrdinalIgnoreCase);
+                int resolvedTimeoutSeconds = timeoutSecondsOverride.HasValue
+                    ? Mathf.Clamp(timeoutSecondsOverride.Value, 5, StableRequestTimeoutSeconds)
+                    : wakeWordRecognition
+                        ? Mathf.Clamp(WakeWordRecognitionTimeoutSeconds, 2, 10)
+                        : Mathf.Clamp(speechRecognitionTimeoutSeconds, 20, StableRequestTimeoutSeconds);
+                request.timeout = resolvedTimeoutSeconds;
+                await request.SendWebRequest();
+                requestTimer.Stop();
+
+                if (request.result == UnityWebRequest.Result.Success)
+                {
+                    Debug.Log($"[Backend] STT request completed in {requestTimer.ElapsedMilliseconds} ms.");
+                    STTResponse response = JsonUtility.FromJson<STTResponse>(request.downloadHandler.text);
+                    if (response.success)
+                    {
+                        lastErrorCode = null;
+                        if (notifyRecognized)
+                        {
+                            OnSpeechRecognized?.Invoke(response.text);
+                        }
+                        return response.text;
+                    }
+
+                    lastErrorCode = InferSpeechErrorCodeFromMessage(response.error, response.code);
+                    if (notifyErrors)
+                    {
+                        RaiseError(response.error);
+                    }
+                    else if (!string.IsNullOrWhiteSpace(response.error))
+                    {
+                        Debug.LogWarning($"[Backend] Speech recognition returned error: {response.error}");
+                    }
+                    return null;
+                }
+
+                RequestErrorInfo errorInfo = GetRequestErrorInfo(request, "Speech recognition");
+                lastErrorCode = errorInfo.Code;
+                if (notifyErrors)
+                {
+                    if (!IsRecoverableRequestErrorCode(errorInfo.Code))
+                    {
+                        Debug.LogWarning($"[Backend] STT request failed after {requestTimer.ElapsedMilliseconds} ms.");
+                    }
+
+                    ReportRequestError(request, "Speech recognition", errorInfo);
+                }
+                else
+                {
+                    Debug.LogWarning($"[Backend] {errorInfo.Message}");
+                }
+            }
+            catch (Exception exception)
+            {
+                lastErrorCode = InferSpeechErrorCodeFromMessage(exception.Message);
+                if (notifyErrors)
+                {
+                    RaiseError(exception.Message);
+                }
+                else
+                {
+                    Debug.LogWarning($"[Backend] Silent speech recognition exception: {exception.Message}");
+                }
+            }
+
+            return null;
+        }
+
+        public async Task<string> SendChatAsync(string message)
+        {
+            AssistantReply reply = await SendChatReplyAsync(message, null, true, true);
+            return reply != null ? reply.DisplayText : null;
+        }
+
+        public async Task<AssistantReply> BuildAssistantReplyFromTextAsync(
+            string message,
+            string threadIdOverride = null,
+            string modelIdOverride = null,
+            string modelNameOverride = null)
+        {
+            string displayResponse = AIResponseSanitizer.SanitizeForDisplay(message, "……");
+            if (string.IsNullOrWhiteSpace(displayResponse))
+            {
+                return AssistantReply.CreateTextOnly(displayResponse, threadId: threadIdOverride);
+            }
+
+            string resolvedThreadId = string.IsNullOrWhiteSpace(threadIdOverride)
+                ? EnsureConversationThreadId()
+                : threadIdOverride.Trim();
+            string resolvedModelId = string.IsNullOrWhiteSpace(modelIdOverride)
+                ? ResolveSelectedModelIdForCurrentRoute()
+                : modelIdOverride.Trim();
+            string resolvedModelName = string.IsNullOrWhiteSpace(modelNameOverride)
+                ? SelectedChatModelName
+                : modelNameOverride.Trim();
+
+            try
+            {
+                return await BuildAssistantReplyAsync(
+                    displayResponse,
+                    null,
+                    resolvedThreadId,
+                    resolvedModelId,
+                    resolvedModelName);
+            }
+            catch (Exception exception)
+            {
+                Debug.LogWarning($"[Backend] Failed to build local assistant reply with TTS fallback. {exception.Message}");
+                return AssistantReply.CreateTextOnly(displayResponse, threadId: resolvedThreadId);
+            }
+        }
+
+        public async Task<AssistantReply> SendChatReplyAsync(
+            string message,
+            string threadIdOverride = null,
+            bool emitAssistantEvents = false,
+            bool reportErrors = true)
+        {
+            if (!await EnsureInitializedAsync())
+            {
+                return null;
+            }
+
+            if (!ShouldUseAgentRoute() &&
+                (chatModelCatalog == null || chatModelCatalog.models == null || chatModelCatalog.models.Length == 0))
+            {
+                await RefreshChatModelsAsync(true);
+            }
+
+            try
+            {
+                string selectedModelId = ResolveSelectedModelIdForCurrentRoute();
+                ChatAttemptResult attempt = await SendChatRequestAttemptAsync(
+                    message,
+                    selectedModelId,
+                    threadIdOverride,
+                    emitAssistantEvents);
+                if (!attempt.Success &&
+                    ShouldRetryChatWithFallback(attempt.ErrorInfo, selectedModelId, out ChatModelOptionData fallbackModel))
+                {
+                    Debug.Log(
+                        $"[Backend] Chat timed out with model {FormatChatModelLabel(selectedModelId)}. " +
+                        $"Retrying once with faster model {FormatChatModelLabel(fallbackModel.id)}.");
+
+                    ChatAttemptResult fallbackAttempt = await SendChatRequestAttemptAsync(
+                        message,
+                        fallbackModel.id,
+                        threadIdOverride,
+                        emitAssistantEvents);
+                    if (fallbackAttempt.Success)
+                    {
+                        OnCommandExecuted?.Invoke($"已自动改用更快模型：{fallbackModel.DisplayName}");
+                        return fallbackAttempt.Reply;
+                    }
+
+                    attempt = fallbackAttempt;
+                }
+
+                if (attempt.Success)
+                {
+                    return attempt.Reply;
+                }
+
+                RequestErrorInfo errorInfo = attempt.ErrorInfo;
+                if (errorInfo == null)
+                {
+                    if (reportErrors)
+                    {
+                        RaiseError("Chat failed");
+                    }
+                    else
+                    {
+                        Debug.LogWarning("[Backend] Chat request failed without detailed error info.");
+                    }
+                    return null;
+                }
+
+                if (IsRecoverableRequestErrorCode(errorInfo.Code))
+                {
+                    Debug.Log($"[Backend] Chat request ended without response after {attempt.ElapsedMilliseconds} ms. {errorInfo.Message}");
+                }
+                else
+                {
+                    Debug.LogWarning($"[Backend] Chat request failed after {attempt.ElapsedMilliseconds} ms.");
+                }
+
+                if (reportErrors)
+                {
+                    ReportRequestError(attempt.Request, "Chat", errorInfo);
+                }
+            }
+            catch (Exception exception)
+            {
+                if (reportErrors)
+                {
+                    RaiseError(exception.Message);
+                }
+                else
+                {
+                    Debug.LogWarning($"[Backend] Chat request exception (suppressed): {exception.Message}");
+                }
+            }
+
+            return null;
+        }
+
+        private async Task<ChatAttemptResult> SendChatRequestAttemptAsync(
+            string message,
+            string modelIdOverride,
+            string threadIdOverride,
+            bool emitAssistantEvents)
+        {
+            System.Diagnostics.Stopwatch requestTimer = System.Diagnostics.Stopwatch.StartNew();
+            ChatRequest payload = new ChatRequest { message = message };
+            payload.modelId = string.IsNullOrWhiteSpace(modelIdOverride) ? ResolveSelectedModelIdForCurrentRoute() : modelIdOverride.Trim();
+            payload.threadId = string.IsNullOrWhiteSpace(threadIdOverride)
+                ? EnsureConversationThreadId()
+                : threadIdOverride.Trim();
+            payload.includeTts = useStreamingTts ? "false" : string.Empty;
+            string json = JsonUtility.ToJson(payload);
+            byte[] body = System.Text.Encoding.UTF8.GetBytes(json);
+
+            string route = ShouldUseAgentRoute() ? "/agent/chat" : "/chat";
+            UnityWebRequest request = new UnityWebRequest($"{serverUrl}{route}", "POST");
+            request.uploadHandler = new UploadHandlerRaw(body);
+            request.downloadHandler = new DownloadHandlerBuffer();
+            request.SetRequestHeader("Content-Type", "application/json");
+            ApplyBackendAuthorizationHeaders(request);
+            request.timeout = ResolveChatRequestTimeoutSeconds(payload.modelId);
+
+            await request.SendWebRequest();
+            requestTimer.Stop();
+
+            if (request.result == UnityWebRequest.Result.Success)
+            {
+                Debug.Log(
+                    $"[Backend] Chat request completed in {requestTimer.ElapsedMilliseconds} ms. " +
+                    $"Model={FormatChatModelLabel(payload.modelId)}");
+
+                ChatResponse response = JsonUtility.FromJson<ChatResponse>(request.downloadHandler.text);
+                if (response != null && response.success)
+                {
+                    if (string.IsNullOrWhiteSpace(threadIdOverride) && !string.IsNullOrWhiteSpace(response.thread_id))
+                    {
+                        conversationThreadId = response.thread_id.Trim();
+                    }
+
+                    string displayResponse = AIResponseSanitizer.SanitizeForDisplay(response.response, "……");
+                    AssistantReply reply = await BuildAssistantReplyAsync(
+                        displayResponse,
+                        response.tts,
+                        response.thread_id,
+                        response.model_id,
+                        response.model_name);
+                    if (emitAssistantEvents)
+                    {
+                        OnAssistantReply?.Invoke(reply);
+                        OnAIResponse?.Invoke(displayResponse);
+                    }
+                    RaiseCommandEvents(response.commands);
+                    return ChatAttemptResult.SuccessResult(request, displayResponse, reply, requestTimer.ElapsedMilliseconds);
+                }
+
+                string responseError = response != null ? response.error : "Chat response parse failed";
+                return ChatAttemptResult.FailureResult(
+                    request,
+                    new RequestErrorInfo(responseError, responseError, null),
+                    requestTimer.ElapsedMilliseconds);
+            }
+
+            RequestErrorInfo errorInfo = GetRequestErrorInfo(request, "Chat");
+            return ChatAttemptResult.FailureResult(request, errorInfo, requestTimer.ElapsedMilliseconds);
+        }
+
+        public async Task<string> ExecuteCommandAsync(string command)
+        {
+            if (!await EnsureInitializedAsync())
+            {
+                return null;
+            }
+
+            try
+            {
+                CommandRequest payload = new CommandRequest { command = command };
+                string json = JsonUtility.ToJson(payload);
+                byte[] body = System.Text.Encoding.UTF8.GetBytes(json);
+
+                UnityWebRequest request = new UnityWebRequest($"{serverUrl}/command", "POST");
+                request.uploadHandler = new UploadHandlerRaw(body);
+                request.downloadHandler = new DownloadHandlerBuffer();
+                request.SetRequestHeader("Content-Type", "application/json");
+                ApplyBackendAuthorizationHeaders(request);
+                request.timeout = Mathf.Max(120, Mathf.CeilToInt(backendReadyTimeoutSeconds) + 60);
+
+                await request.SendWebRequest();
+
+                if (request.result == UnityWebRequest.Result.Success)
+                {
+                    CommandResponse response = JsonUtility.FromJson<CommandResponse>(request.downloadHandler.text);
+                    string result = !string.IsNullOrWhiteSpace(response.output) ? response.output : response.error;
+                    OnCommandExecuted?.Invoke(result);
+                    return result;
+                }
+
+                ReportRequestError(request, "Command execution");
+            }
+            catch (Exception exception)
+            {
+                RaiseError(exception.Message);
+            }
+
+            return null;
+        }
+
+        public async Task<bool> IsServerRunningAsync()
+        {
+            return await CheckHealthAsync();
+        }
+
+        public async Task<string> GetSystemInfoAsync()
+        {
+            if (!await EnsureInitializedAsync())
+            {
+                return null;
+            }
+
+            try
+            {
+                UnityWebRequest request = UnityWebRequest.Get($"{serverUrl}/system_info");
+                ApplyBackendAuthorizationHeaders(request);
+                request.timeout = 10;
+                await request.SendWebRequest();
+
+                if (request.result == UnityWebRequest.Result.Success)
+                {
+                    return request.downloadHandler.text;
+                }
+            }
+            catch (Exception exception)
+            {
+                Debug.LogWarning($"[Backend] Failed to query system info. {exception.Message}");
+            }
+
+            return null;
+        }
+
+        public async Task<bool> RefreshChatModelsAsync(bool silent = false)
+        {
+            if (!await EnsureInitializedAsync())
+            {
+                return false;
+            }
+
+            try
+            {
+                UnityWebRequest request = UnityWebRequest.Get($"{serverUrl}/chat_models");
+                ApplyBackendAuthorizationHeaders(request);
+                request.timeout = 10;
+                await request.SendWebRequest();
+
+                if (request.result == UnityWebRequest.Result.Success)
+                {
+                    ChatModelCatalogResponse response = TryParseJson<ChatModelCatalogResponse>(request.downloadHandler.text);
+                    if (response != null && response.success)
+                    {
+                        response.models ??= Array.Empty<ChatModelOptionData>();
+                        chatModelCatalog = response;
+                        NormalizeSelectedModelsAgainstCatalog();
+                        return true;
+                    }
+
+                    if (!silent)
+                    {
+                        RaiseError(response != null ? response.error : "Chat model catalog parse failed");
+                    }
+
+                    return false;
+                }
+
+                if (!silent)
+                {
+                    ReportRequestError(request, "Chat model catalog");
+                }
+            }
+            catch (Exception exception)
+            {
+                if (!silent)
+                {
+                    RaiseError(exception.Message);
+                }
+            }
+
+            return false;
+        }
+
+        public async Task<ConversationHistoryResult> GetHistorySessionsAsync(int limit = 30, int offset = 0, bool reportErrors = false)
+        {
+            if (!await EnsureInitializedAsync())
+            {
+                return CreateHistoryErrorResult("Backend unavailable");
+            }
+
+            try
+            {
+                int normalizedLimit = Mathf.Max(0, limit);
+                int normalizedOffset = Mathf.Max(0, offset);
+                string route = $"{serverUrl}/history/sessions?limit={normalizedLimit}&offset={normalizedOffset}";
+                UnityWebRequest request = UnityWebRequest.Get(route);
+                ApplyBackendAuthorizationHeaders(request);
+                request.timeout = 10;
+                await request.SendWebRequest();
+
+                if (request.result == UnityWebRequest.Result.Success)
+                {
+                    ConversationHistoryResult response = TryParseJson<ConversationHistoryResult>(request.downloadHandler.text);
+                    if (response != null && response.success)
+                    {
+                        response.sessions ??= Array.Empty<ConversationSessionSummary>();
+                        response.messages ??= Array.Empty<ConversationHistoryMessage>();
+                        return response;
+                    }
+
+                    string error = response != null && !string.IsNullOrWhiteSpace(response.error)
+                        ? response.error
+                        : "Conversation history sessions parse failed";
+                    if (reportErrors)
+                    {
+                        RaiseError(error);
+                    }
+                    else
+                    {
+                        Debug.LogWarning($"[Backend] {error}");
+                    }
+
+                    return CreateHistoryErrorResult(error);
+                }
+
+                RequestErrorInfo errorInfo = GetRequestErrorInfo(request, "Conversation history sessions");
+                if (reportErrors)
+                {
+                    ReportRequestError(request, "Conversation history sessions", errorInfo);
+                }
+                else
+                {
+                    Debug.LogWarning($"[Backend] {errorInfo.Message}");
+                }
+
+                return CreateHistoryErrorResult(errorInfo.BackendError ?? errorInfo.Message);
+            }
+            catch (Exception exception)
+            {
+                if (reportErrors)
+                {
+                    RaiseError(exception.Message);
+                }
+                else
+                {
+                    Debug.LogWarning($"[Backend] History sessions request exception (suppressed): {exception.Message}");
+                }
+
+                return CreateHistoryErrorResult(exception.Message);
+            }
+        }
+
+        public async Task<ConversationHistoryResult> GetHistoryMessagesAsync(string threadId, int limit = 0, bool reportErrors = false)
+        {
+            string normalizedThreadId = string.IsNullOrWhiteSpace(threadId) ? string.Empty : threadId.Trim();
+            if (string.IsNullOrWhiteSpace(normalizedThreadId))
+            {
+                return CreateHistoryErrorResult("threadId is required");
+            }
+
+            if (!await EnsureInitializedAsync())
+            {
+                return CreateHistoryErrorResult("Backend unavailable");
+            }
+
+            try
+            {
+                int normalizedLimit = Mathf.Max(0, limit);
+                string route =
+                    $"{serverUrl}/history/messages?thread_id={UnityWebRequest.EscapeURL(normalizedThreadId)}&limit={normalizedLimit}";
+                UnityWebRequest request = UnityWebRequest.Get(route);
+                ApplyBackendAuthorizationHeaders(request);
+                request.timeout = 10;
+                await request.SendWebRequest();
+
+                if (request.result == UnityWebRequest.Result.Success)
+                {
+                    ConversationHistoryResult response = TryParseJson<ConversationHistoryResult>(request.downloadHandler.text);
+                    if (response != null && response.success)
+                    {
+                        response.sessions ??= Array.Empty<ConversationSessionSummary>();
+                        response.messages ??= Array.Empty<ConversationHistoryMessage>();
+                        return response;
+                    }
+
+                    string error = response != null && !string.IsNullOrWhiteSpace(response.error)
+                        ? response.error
+                        : "Conversation history messages parse failed";
+                    if (reportErrors)
+                    {
+                        RaiseError(error);
+                    }
+                    else
+                    {
+                        Debug.LogWarning($"[Backend] {error}");
+                    }
+
+                    return CreateHistoryErrorResult(error);
+                }
+
+                RequestErrorInfo errorInfo = GetRequestErrorInfo(request, "Conversation history messages");
+                if (reportErrors)
+                {
+                    ReportRequestError(request, "Conversation history messages", errorInfo);
+                }
+                else
+                {
+                    Debug.LogWarning($"[Backend] {errorInfo.Message}");
+                }
+
+                return CreateHistoryErrorResult(errorInfo.BackendError ?? errorInfo.Message);
+            }
+            catch (Exception exception)
+            {
+                if (reportErrors)
+                {
+                    RaiseError(exception.Message);
+                }
+                else
+                {
+                    Debug.LogWarning($"[Backend] History messages request exception (suppressed): {exception.Message}");
+                }
+
+                return CreateHistoryErrorResult(exception.Message);
+            }
+        }
+
+        public async Task<PanelBootstrapResult> GetPanelBootstrapAsync(bool reportErrors = false)
+        {
+            if (!await EnsureInitializedAsync())
+            {
+                return CreatePanelBootstrapErrorResult("Backend unavailable");
+            }
+
+            try
+            {
+                UnityWebRequest request = UnityWebRequest.Get($"{serverUrl}/panel/bootstrap");
+                ApplyBackendAuthorizationHeaders(request);
+                request.timeout = 10;
+                await request.SendWebRequest();
+
+                if (request.result == UnityWebRequest.Result.Success)
+                {
+                    PanelBootstrapResult response = TryParseJson<PanelBootstrapResult>(request.downloadHandler.text);
+                    if (response != null && response.success)
+                    {
+                        ApplyPanelBootstrap(response);
+                        return response;
+                    }
+
+                    string error = response != null && !string.IsNullOrWhiteSpace(response.error)
+                        ? response.error
+                        : "Panel bootstrap parse failed";
+                    if (reportErrors)
+                    {
+                        RaiseError(error);
+                    }
+                    else
+                    {
+                        Debug.LogWarning($"[Backend] {error}");
+                    }
+
+                    return CreatePanelBootstrapErrorResult(error);
+                }
+
+                RequestErrorInfo errorInfo = GetRequestErrorInfo(request, "Panel bootstrap");
+                if (reportErrors)
+                {
+                    ReportRequestError(request, "Panel bootstrap", errorInfo);
+                }
+                else
+                {
+                    Debug.LogWarning($"[Backend] {errorInfo.Message}");
+                }
+
+                return CreatePanelBootstrapErrorResult(errorInfo.BackendError ?? errorInfo.Message);
+            }
+            catch (Exception exception)
+            {
+                if (reportErrors)
+                {
+                    RaiseError(exception.Message);
+                }
+                else
+                {
+                    Debug.LogWarning($"[Backend] Panel bootstrap request exception (suppressed): {exception.Message}");
+                }
+
+                return CreatePanelBootstrapErrorResult(exception.Message);
+            }
+        }
+
+        public async Task<PanelBootstrapResult> SendPanelCommandAsync(
+            string command,
+            string panel = null,
+            string section = null,
+            string mode = null,
+            string threadId = null,
+            string presetId = null,
+            string taskId = null,
+            bool reportErrors = false)
+        {
+            if (string.IsNullOrWhiteSpace(command))
+            {
+                return CreatePanelBootstrapErrorResult("command is required");
+            }
+
+            if (!await EnsureInitializedAsync())
+            {
+                return CreatePanelBootstrapErrorResult("Backend unavailable");
+            }
+
+            try
+            {
+                PanelCommandRequest payload = new PanelCommandRequest
+                {
+                    command = command.Trim(),
+                    panel = string.IsNullOrWhiteSpace(panel) ? string.Empty : panel.Trim(),
+                    section = string.IsNullOrWhiteSpace(section) ? string.Empty : section.Trim(),
+                    mode = string.IsNullOrWhiteSpace(mode) ? string.Empty : SessionModes.Normalize(mode),
+                    thread_id = string.IsNullOrWhiteSpace(threadId) ? string.Empty : threadId.Trim(),
+                    preset_id = string.IsNullOrWhiteSpace(presetId) ? string.Empty : presetId.Trim(),
+                    task_id = string.IsNullOrWhiteSpace(taskId) ? string.Empty : taskId.Trim(),
+                };
+
+                UnityWebRequest request = new UnityWebRequest($"{serverUrl}/panel/commands", "POST");
+                request.uploadHandler = new UploadHandlerRaw(Encoding.UTF8.GetBytes(JsonUtility.ToJson(payload)));
+                request.downloadHandler = new DownloadHandlerBuffer();
+                request.SetRequestHeader("Content-Type", "application/json");
+                ApplyBackendAuthorizationHeaders(request);
+                request.timeout = 10;
+                await request.SendWebRequest();
+
+                if (request.result == UnityWebRequest.Result.Success)
+                {
+                    PanelBootstrapResult response = TryParseJson<PanelBootstrapResult>(request.downloadHandler.text);
+                    if (response != null && response.success)
+                    {
+                        ApplyPanelBootstrap(response);
+                        return response;
+                    }
+
+                    string error = response != null && !string.IsNullOrWhiteSpace(response.error)
+                        ? response.error
+                        : "Panel command parse failed";
+                    if (reportErrors)
+                    {
+                        RaiseError(error);
+                    }
+                    else
+                    {
+                        Debug.LogWarning($"[Backend] {error}");
+                    }
+
+                    return CreatePanelBootstrapErrorResult(error);
+                }
+
+                RequestErrorInfo errorInfo = GetRequestErrorInfo(request, $"Panel command {command}");
+                if (reportErrors)
+                {
+                    ReportRequestError(request, $"Panel command {command}", errorInfo);
+                }
+                else
+                {
+                    Debug.LogWarning($"[Backend] {errorInfo.Message}");
+                }
+
+                return CreatePanelBootstrapErrorResult(errorInfo.BackendError ?? errorInfo.Message);
+            }
+            catch (Exception exception)
+            {
+                if (reportErrors)
+                {
+                    RaiseError(exception.Message);
+                }
+                else
+                {
+                    Debug.LogWarning($"[Backend] Panel command exception (suppressed): {exception.Message}");
+                }
+
+                return CreatePanelBootstrapErrorResult(exception.Message);
+            }
+        }
+
+        public async Task<PanelBootstrapResult> SendControlIntentAsync(string text, bool reportErrors = false)
+        {
+            if (!await EnsureInitializedAsync())
+            {
+                return CreatePanelBootstrapErrorResult("Backend unavailable");
+            }
+
+            try
+            {
+                ControlIntentRequest payload = new ControlIntentRequest
+                {
+                    text = string.IsNullOrWhiteSpace(text) ? string.Empty : text.Trim(),
+                };
+
+                UnityWebRequest request = new UnityWebRequest($"{serverUrl}/control/intent", "POST");
+                request.uploadHandler = new UploadHandlerRaw(Encoding.UTF8.GetBytes(JsonUtility.ToJson(payload)));
+                request.downloadHandler = new DownloadHandlerBuffer();
+                request.SetRequestHeader("Content-Type", "application/json");
+                ApplyBackendAuthorizationHeaders(request);
+                request.timeout = 10;
+                await request.SendWebRequest();
+
+                if (request.result == UnityWebRequest.Result.Success)
+                {
+                    PanelBootstrapResult response = TryParseJson<PanelBootstrapResult>(request.downloadHandler.text);
+                    if (response != null && response.success)
+                    {
+                        ApplyPanelBootstrap(response);
+                        return response;
+                    }
+
+                    string error = response != null && !string.IsNullOrWhiteSpace(response.error)
+                        ? response.error
+                        : "Control intent parse failed";
+                    if (reportErrors)
+                    {
+                        RaiseError(error);
+                    }
+                    else
+                    {
+                        Debug.LogWarning($"[Backend] {error}");
+                    }
+
+                    return CreatePanelBootstrapErrorResult(error);
+                }
+
+                RequestErrorInfo errorInfo = GetRequestErrorInfo(request, "Control intent");
+                if (reportErrors)
+                {
+                    ReportRequestError(request, "Control intent", errorInfo);
+                }
+                else
+                {
+                    Debug.LogWarning($"[Backend] {errorInfo.Message}");
+                }
+
+                return CreatePanelBootstrapErrorResult(errorInfo.BackendError ?? errorInfo.Message);
+            }
+            catch (Exception exception)
+            {
+                if (reportErrors)
+                {
+                    RaiseError(exception.Message);
+                }
+                else
+                {
+                    Debug.LogWarning($"[Backend] Control intent exception (suppressed): {exception.Message}");
+                }
+
+                return CreatePanelBootstrapErrorResult(exception.Message);
+            }
+        }
+
+        private async Task<AvatarPresetCatalogResult> GetAvatarPresetsAsync(bool reportErrors = false)
+        {
+            if (!await EnsureInitializedAsync())
+            {
+                return CreateAvatarPresetCatalogErrorResult("Backend unavailable");
+            }
+
+            try
+            {
+                UnityWebRequest request = UnityWebRequest.Get($"{serverUrl}/avatar/presets");
+                ApplyBackendAuthorizationHeaders(request);
+                request.timeout = 10;
+                await request.SendWebRequest();
+
+                if (request.result == UnityWebRequest.Result.Success)
+                {
+                    AvatarPresetCatalogResult response = TryParseJson<AvatarPresetCatalogResult>(request.downloadHandler.text);
+                    if (response != null && response.success)
+                    {
+                        currentAvatarPresetId = string.IsNullOrWhiteSpace(response.current_avatar_preset_id)
+                            ? currentAvatarPresetId
+                            : response.current_avatar_preset_id.Trim();
+                        return response;
+                    }
+
+                    string error = response != null && !string.IsNullOrWhiteSpace(response.error)
+                        ? response.error
+                        : "Avatar presets parse failed";
+                    if (reportErrors)
+                    {
+                        RaiseError(error);
+                    }
+                    else
+                    {
+                        Debug.LogWarning($"[Backend] {error}");
+                    }
+
+                    return CreateAvatarPresetCatalogErrorResult(error);
+                }
+
+                RequestErrorInfo errorInfo = GetRequestErrorInfo(request, "Avatar presets");
+                if (reportErrors)
+                {
+                    ReportRequestError(request, "Avatar presets", errorInfo);
+                }
+                else
+                {
+                    Debug.LogWarning($"[Backend] {errorInfo.Message}");
+                }
+
+                return CreateAvatarPresetCatalogErrorResult(errorInfo.BackendError ?? errorInfo.Message);
+            }
+            catch (Exception exception)
+            {
+                if (reportErrors)
+                {
+                    RaiseError(exception.Message);
+                }
+                else
+                {
+                    Debug.LogWarning($"[Backend] Avatar presets request exception (suppressed): {exception.Message}");
+                }
+
+                return CreateAvatarPresetCatalogErrorResult(exception.Message);
+            }
+        }
+
+        private async Task<AvatarPresetApplyResult> ApplyAvatarPresetAsync(string presetId, bool reportErrors = false)
+        {
+            string normalizedPresetId = string.IsNullOrWhiteSpace(presetId) ? string.Empty : presetId.Trim();
+            if (string.IsNullOrWhiteSpace(normalizedPresetId))
+            {
+                return CreateAvatarPresetApplyErrorResult("presetId is required");
+            }
+
+            if (!await EnsureInitializedAsync())
+            {
+                return CreateAvatarPresetApplyErrorResult("Backend unavailable");
+            }
+
+            try
+            {
+                UnityWebRequest request = new UnityWebRequest($"{serverUrl}/avatar/presets/{UnityWebRequest.EscapeURL(normalizedPresetId)}/apply", "POST");
+                request.downloadHandler = new DownloadHandlerBuffer();
+                request.uploadHandler = new UploadHandlerRaw(Array.Empty<byte>());
+                request.SetRequestHeader("Content-Type", "application/json");
+                ApplyBackendAuthorizationHeaders(request);
+                request.timeout = 10;
+                await request.SendWebRequest();
+
+                if (request.result == UnityWebRequest.Result.Success)
+                {
+                    AvatarPresetApplyResult response = TryParseJson<AvatarPresetApplyResult>(request.downloadHandler.text);
+                    if (response != null && response.success)
+                    {
+                        if (response.state != null)
+                        {
+                            ApplyPanelBootstrap(response.state);
+                        }
+                        else if (response.preset != null && !string.IsNullOrWhiteSpace(response.preset.id))
+                        {
+                            currentAvatarPresetId = response.preset.id.Trim();
+                        }
+
+                        return response;
+                    }
+
+                    string error = response != null && !string.IsNullOrWhiteSpace(response.error)
+                        ? response.error
+                        : "Apply avatar preset parse failed";
+                    if (reportErrors)
+                    {
+                        RaiseError(error);
+                    }
+                    else
+                    {
+                        Debug.LogWarning($"[Backend] {error}");
+                    }
+
+                    return CreateAvatarPresetApplyErrorResult(error);
+                }
+
+                RequestErrorInfo errorInfo = GetRequestErrorInfo(request, "Apply avatar preset");
+                if (reportErrors)
+                {
+                    ReportRequestError(request, "Apply avatar preset", errorInfo);
+                }
+                else
+                {
+                    Debug.LogWarning($"[Backend] {errorInfo.Message}");
+                }
+
+                return CreateAvatarPresetApplyErrorResult(errorInfo.BackendError ?? errorInfo.Message);
+            }
+            catch (Exception exception)
+            {
+                if (reportErrors)
+                {
+                    RaiseError(exception.Message);
+                }
+                else
+                {
+                    Debug.LogWarning($"[Backend] Apply avatar preset exception (suppressed): {exception.Message}");
+                }
+
+                return CreateAvatarPresetApplyErrorResult(exception.Message);
+            }
+        }
+
+        private async Task<bool> InitializeInternalAsync()
+        {
+            LoadSettings();
+
+            bool backendAvailable = await EnsureBackendReadyAsync();
+            if (!backendAvailable)
+            {
+                RaiseError($"Backend unavailable: {serverUrl}", "backend_unavailable");
+                initializationTask = null;
+                return false;
+            }
+
+            try
+            {
+                UnityWebRequest request = new UnityWebRequest($"{serverUrl}/init", "POST");
+                request.downloadHandler = new DownloadHandlerBuffer();
+                ApplyBackendAuthorizationHeaders(request);
+                request.timeout = Mathf.Max(120, Mathf.CeilToInt(backendReadyTimeoutSeconds) + 60);
+                await request.SendWebRequest();
+
+                if (request.result == UnityWebRequest.Result.Success)
+                {
+                    InitResponse response = TryParseJson<InitResponse>(request.downloadHandler.text);
+                    isInitialized = true;
+                    ApplyInitResponse(response);
+                    _ = WarmAfterInitializationAsync();
+                    Debug.Log("[Backend] Initialized successfully");
+                    OnInitialized?.Invoke();
+                    return true;
+                }
+
+                ReportRequestError(request, "Initialization");
+            }
+            catch (Exception exception)
+            {
+                Debug.LogError($"[Backend] Init error: {exception.Message}");
+                RaiseError(exception.Message);
+            }
+
+            initializationTask = null;
+            return false;
+        }
+
+        private async Task<bool> EnsureBackendReadyAsync()
+        {
+            if (settings == null)
+            {
+                LoadSettings();
+            }
+
+            float deadline = Time.realtimeSinceStartup + Mathf.Max(backendReadyTimeoutSeconds, 5f);
+            int embeddedStartAttempts = 0;
+            bool waitingForExistingBackend = false;
+            while (Time.realtimeSinceStartup < deadline)
+            {
+                if (await CheckHealthAsync())
+                {
+                    return true;
+                }
+
+                if (settings != null && settings.UseEmbeddedBackend)
+                {
+                    bool hostAlreadyRunning = BackendProcessHost.Shared.IsRunning;
+                    bool backendPortOccupied = BackendProcessHost.Shared.IsServerPortOccupied(serverUrl);
+                    if (!hostAlreadyRunning && !backendPortOccupied && embeddedStartAttempts < 2)
+                    {
+                        embeddedStartAttempts++;
+                        bool started = BackendProcessHost.Shared.EnsureStarted(settings);
+                        if (!started)
+                        {
+                            return false;
+                        }
+
+                        waitingForExistingBackend = false;
+                    }
+                    else if (!hostAlreadyRunning && backendPortOccupied && !waitingForExistingBackend)
+                    {
+                        waitingForExistingBackend = true;
+                        Debug.Log($"[Backend] Backend port is already occupied. Waiting for existing service at {serverUrl} to become ready.");
+                    }
+                }
+
+                await Task.Delay(500);
+            }
+
+            return false;
+        }
+
+        private async Task<bool> CheckHealthAsync()
+        {
+            try
+            {
+                UnityWebRequest request = UnityWebRequest.Get($"{serverUrl}/health");
+                request.timeout = 5;
+                await request.SendWebRequest();
+
+                if (request.result != UnityWebRequest.Result.Success)
+                {
+                    return false;
+                }
+
+                lastHealthResponse = TryParseJson<HealthResponse>(request.downloadHandler?.text);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private async Task<string> SendOneShotAsync(byte[] audioData)
+        {
+            try
+            {
+                WWWForm form = new WWWForm();
+                form.AddBinaryData("file", audioData, "audio.wav", "audio/wav");
+                ApplySelectedModelForCurrentRoute(form);
+                ApplyConversationThreadId(form);
+                if (useStreamingTts)
+                {
+                    form.AddField("includeTts", "false");
+                }
+
+                string route = ShouldUseAgentRoute() ? "/agent/one_shot" : "/one_shot";
+                UnityWebRequest request = UnityWebRequest.Post($"{serverUrl}{route}", form);
+                ApplyBackendAuthorizationHeaders(request);
+                request.timeout = Mathf.Max(60, oneShotTimeoutSeconds);
+                await request.SendWebRequest();
+
+                if (request.result == UnityWebRequest.Result.Success)
+                {
+                    string responseText = request.downloadHandler.text;
+                    Debug.Log($"[Backend] One-shot response: {responseText}");
+
+                    OneShotResponse response = JsonUtility.FromJson<OneShotResponse>(responseText);
+                    if (response.success)
+                    {
+                        if (!string.IsNullOrWhiteSpace(response.thread_id))
+                        {
+                            conversationThreadId = response.thread_id.Trim();
+                        }
+
+                        OnSpeechRecognized?.Invoke(response.text);
+                        string displayResponse = AIResponseSanitizer.SanitizeForDisplay(response.response, "……");
+                        AssistantReply reply = await BuildAssistantReplyAsync(
+                            displayResponse,
+                            response.tts,
+                            response.thread_id,
+                            response.model_id,
+                            response.model_name);
+                        OnAssistantReply?.Invoke(reply);
+                        OnAIResponse?.Invoke(displayResponse);
+                        RaiseCommandEvents(response.commands);
+                        return displayResponse;
+                    }
+
+                    RaiseError(response.error);
+                    return null;
+                }
+
+                RequestErrorInfo errorInfo = GetRequestErrorInfo(request, "One-shot");
+                if (IsRetryableSpeechErrorCode(errorInfo.Code))
+                {
+                    RaiseError(
+                        !string.IsNullOrWhiteSpace(errorInfo.BackendError) ? errorInfo.BackendError : errorInfo.Message,
+                        errorInfo.Code);
+                    return null;
+                }
+
+                Debug.LogWarning($"[Backend] {errorInfo.Message}. Falling back to step-by-step processing.");
+
+                int errorSequenceBeforeFallback = raisedErrorSequence;
+                string fallbackResponse = await ProcessAudioSequentiallyAsync(audioData);
+                if (!string.IsNullOrWhiteSpace(fallbackResponse))
+                {
+                    return fallbackResponse;
+                }
+
+                if (raisedErrorSequence != errorSequenceBeforeFallback)
+                {
+                    return null;
+                }
+
+                ReportRequestError(request, "One-shot", errorInfo);
+            }
+            catch (Exception exception)
+            {
+                Debug.LogError($"[Backend] One-shot exception: {exception.Message}");
+
+                int errorSequenceBeforeFallback = raisedErrorSequence;
+                string fallbackResponse = await ProcessAudioSequentiallyAsync(audioData);
+                if (!string.IsNullOrWhiteSpace(fallbackResponse))
+                {
+                    return fallbackResponse;
+                }
+
+                if (raisedErrorSequence != errorSequenceBeforeFallback)
+                {
+                    return null;
+                }
+
+                RaiseError(exception.Message);
+            }
+
+            return null;
+        }
+
+        private async Task<string> ProcessAudioSequentiallyAsync(byte[] audioData)
+        {
+            Debug.Log("[Backend] Starting staged speech pipeline.");
+            string recognizedText = await RecognizeSpeechInternalAsync(audioData, true, false, null, null, null);
+            if (string.IsNullOrWhiteSpace(recognizedText))
+            {
+                Debug.Log("[Backend] Staged speech pipeline ended because STT returned empty text.");
+                return null;
+            }
+
+            Debug.Log("[Backend] STT finished, sending recognized text to chat.");
+            return await SendChatAsync(recognizedText);
+        }
+
+        private async Task<AssistantReply> BuildAssistantReplyAsync(
+            string displayResponse,
+            TtsPayload ttsPayload,
+            string threadId,
+            string modelId,
+            string modelName)
+        {
+            if (ShouldUseStreamingTts(displayResponse))
+            {
+                AssistantReply streamReply = await TryBuildStreamedAssistantReplyAsync(
+                    displayResponse,
+                    threadId,
+                    modelId,
+                    modelName);
+                if (streamReply != null)
+                {
+                    return streamReply;
+                }
+
+                if (ttsPayload == null)
+                {
+                    ttsPayload = await RequestTtsPayloadAsync(displayResponse, threadId);
+                }
+            }
+
+            SpeechPresentationRequest presentationRequest = BuildSpeechPresentationRequest(displayResponse, ttsPayload);
+            return new AssistantReply(displayResponse, presentationRequest, threadId, modelId, modelName);
+        }
+
+        private bool ShouldUseStreamingTts(string displayResponse)
+        {
+            return useStreamingTts && !string.IsNullOrWhiteSpace(displayResponse);
+        }
+
+        private async Task<TtsPayload> RequestTtsPayloadAsync(string text, string threadId)
+        {
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return null;
+            }
+
+            try
+            {
+                TtsRequest payload = new TtsRequest
+                {
+                    text = text,
+                    threadId = threadId,
+                };
+
+                string json = JsonUtility.ToJson(payload);
+                byte[] body = Encoding.UTF8.GetBytes(json);
+                UnityWebRequest request = new UnityWebRequest($"{serverUrl}/tts", "POST");
+                request.uploadHandler = new UploadHandlerRaw(body);
+                request.downloadHandler = new DownloadHandlerBuffer();
+                request.SetRequestHeader("Content-Type", "application/json");
+                ApplyBackendAuthorizationHeaders(request);
+                request.timeout = ResolveChatRequestTimeoutSeconds(ResolveSelectedModelIdForCurrentRoute());
+
+                await request.SendWebRequest();
+                if (request.result != UnityWebRequest.Result.Success)
+                {
+                    RequestErrorInfo errorInfo = GetRequestErrorInfo(request, "TTS fallback");
+                    Debug.LogWarning($"[Backend] {errorInfo.Message}");
+                    return null;
+                }
+
+                TtsResponse response = TryParseJson<TtsResponse>(request.downloadHandler.text);
+                if (response == null || !response.success)
+                {
+                    Debug.LogWarning($"[Backend] TTS fallback parse failed. {response?.error}");
+                    return null;
+                }
+
+                return new TtsPayload
+                {
+                    audio_base64 = response.audio_base64,
+                    audio_format = response.audio_format,
+                    duration_seconds = response.duration_seconds,
+                    lip_sync = response.lip_sync,
+                    lip_sync_format = response.lip_sync_format,
+                };
+            }
+            catch (Exception exception)
+            {
+                Debug.LogWarning($"[Backend] TTS fallback request failed. {exception.Message}");
+                return null;
+            }
+        }
+
+        private async Task<AssistantReply> TryBuildStreamedAssistantReplyAsync(
+            string displayResponse,
+            string threadId,
+            string modelId,
+            string modelName)
+        {
+            string streamId = Guid.NewGuid().ToString("N");
+            HttpWebRequest request = null;
+            HttpWebResponse response = null;
+            Stream responseStream = null;
+            StreamReader reader = null;
+
+            try
+            {
+                TtsRequest payload = new TtsRequest
+                {
+                    text = displayResponse,
+                    threadId = threadId,
+                    responseMode = "stream",
+                };
+
+                request = CreateJsonRequest("/tts", ResolveChatRequestTimeoutSeconds(ResolveSelectedModelIdForCurrentRoute()));
+                await WriteJsonRequestBodyAsync(request, JsonUtility.ToJson(payload));
+                response = (HttpWebResponse)await request.GetResponseAsync();
+                responseStream = response.GetResponseStream();
+                if (responseStream == null)
+                {
+                    return null;
+                }
+
+                reader = new StreamReader(responseStream, Encoding.UTF8);
+                RegisterBufferedAssistantStream(streamId);
+
+                while (true)
+                {
+                    string line = await reader.ReadLineAsync();
+                    if (line == null)
+                    {
+                        break;
+                    }
+
+                    if (string.IsNullOrWhiteSpace(line))
+                    {
+                        continue;
+                    }
+
+                    TtsStreamEvent streamEvent = TryParseJson<TtsStreamEvent>(line);
+                    if (streamEvent == null)
+                    {
+                        continue;
+                    }
+
+                    if (string.Equals(streamEvent.type, "tts_chunk", StringComparison.OrdinalIgnoreCase))
+                    {
+                        AssistantReply initialReply = BuildStreamChunkAssistantReply(
+                            displayResponse,
+                            streamEvent.text,
+                            streamEvent,
+                            threadId,
+                            modelId,
+                            modelName,
+                            streamId,
+                            false);
+                        _ = ContinueStreamingAssistantReplyAsync(reader, response, streamId, threadId, modelId, modelName);
+                        return initialReply;
+                    }
+
+                    if (string.Equals(streamEvent.type, "error", StringComparison.OrdinalIgnoreCase))
+                    {
+                        Debug.LogWarning($"[Backend] Sentence streaming TTS failed before first chunk. {streamEvent.error}");
+                        break;
+                    }
+
+                    if (string.Equals(streamEvent.type, "done", StringComparison.OrdinalIgnoreCase))
+                    {
+                        break;
+                    }
+                }
+            }
+            catch (WebException exception)
+            {
+                string backendError = await TryReadWebExceptionAsync(exception);
+                Debug.LogWarning(
+                    $"[Backend] Sentence streaming TTS request failed. " +
+                    $"{(!string.IsNullOrWhiteSpace(backendError) ? backendError : exception.Message)}");
+            }
+            catch (Exception exception)
+            {
+                Debug.LogWarning($"[Backend] Sentence streaming TTS request failed. {exception.Message}");
+            }
+
+            reader?.Dispose();
+            responseStream?.Dispose();
+            response?.Dispose();
+            CompleteBufferedAssistantStream(streamId, acknowledgedOnly: false);
+            return null;
+        }
+
+        private async Task ContinueStreamingAssistantReplyAsync(
+            StreamReader reader,
+            HttpWebResponse response,
+            string streamId,
+            string threadId,
+            string modelId,
+            string modelName)
+        {
+            try
+            {
+                while (true)
+                {
+                    string line = await reader.ReadLineAsync();
+                    if (line == null)
+                    {
+                        break;
+                    }
+
+                    if (string.IsNullOrWhiteSpace(line))
+                    {
+                        continue;
+                    }
+
+                    TtsStreamEvent streamEvent = TryParseJson<TtsStreamEvent>(line);
+                    if (streamEvent == null)
+                    {
+                        continue;
+                    }
+
+                    if (string.Equals(streamEvent.type, "tts_chunk", StringComparison.OrdinalIgnoreCase))
+                    {
+                        AssistantReply continuationReply = BuildStreamChunkAssistantReply(
+                            streamEvent.text,
+                            streamEvent.text,
+                            streamEvent,
+                            threadId,
+                            modelId,
+                            modelName,
+                            streamId,
+                            true);
+                        BufferOrDispatchAssistantReply(continuationReply);
+                        continue;
+                    }
+
+                    if (string.Equals(streamEvent.type, "error", StringComparison.OrdinalIgnoreCase))
+                    {
+                        Debug.LogWarning($"[Backend] Sentence streaming TTS chunk failed. {streamEvent.error}");
+                        break;
+                    }
+
+                    if (string.Equals(streamEvent.type, "done", StringComparison.OrdinalIgnoreCase))
+                    {
+                        break;
+                    }
+                }
+            }
+            catch (Exception exception)
+            {
+                Debug.LogWarning($"[Backend] Sentence streaming continuation ended early. {exception.Message}");
+            }
+            finally
+            {
+                reader?.Dispose();
+                response?.Dispose();
+                CompleteBufferedAssistantStream(streamId, acknowledgedOnly: true);
+            }
+        }
+
+        private AssistantReply BuildStreamChunkAssistantReply(
+            string conversationText,
+            string presentationText,
+            TtsStreamEvent streamEvent,
+            string threadId,
+            string modelId,
+            string modelName,
+            string streamId,
+            bool skipConversationLine)
+        {
+            string resolvedConversationText = AIResponseSanitizer.SanitizeForDisplay(conversationText, "……");
+            string resolvedPresentationText = AIResponseSanitizer.SanitizeForDisplay(presentationText, resolvedConversationText);
+            SpeechPresentationRequest presentationRequest = BuildSpeechPresentationRequest(resolvedPresentationText, streamEvent != null ? streamEvent.tts : null);
+            return new AssistantReply(
+                resolvedConversationText,
+                presentationRequest,
+                threadId,
+                modelId,
+                modelName,
+                streamId,
+                skipConversationLine,
+                streamEvent != null && streamEvent.is_final);
+        }
+
+        private SpeechPresentationRequest BuildSpeechPresentationRequest(string displayResponse, TtsPayload ttsPayload)
+        {
+            float? preferredDuration = ResolvePreferredDuration(ttsPayload != null ? ttsPayload.duration_seconds : 0f);
+            string presentationText = BuildModeAwarePresentationText(displayResponse);
+            if (ttsPayload == null || string.IsNullOrWhiteSpace(ttsPayload.audio_base64))
+            {
+                return SpeechPresentationRequest.FromText(presentationText, preferredDuration);
+            }
+
+            byte[] audioData = TryDecodeBase64Audio(ttsPayload.audio_base64);
+            if (audioData == null || audioData.Length == 0)
+            {
+                return SpeechPresentationRequest.FromText(presentationText, preferredDuration);
+            }
+
+            return new SpeechPresentationRequest(
+                presentationText,
+                audioData,
+                ResolveAudioContentType(ttsPayload.audio_format),
+                preferredDuration,
+                ttsPayload.lip_sync,
+                ttsPayload.lip_sync_format);
+        }
+
+        private string BuildModeAwarePresentationText(string displayResponse)
+        {
+            int maxChars = SessionModes.Normalize(currentSessionMode) switch
+            {
+                SessionModes.Companion => 180,
+                SessionModes.Coding => 72,
+                _ => 110,
+            };
+
+            return AIResponseSanitizer.CreateBubbleText(displayResponse, maxChars);
+        }
+
+        private static byte[] TryDecodeBase64Audio(string encodedAudio)
+        {
+            if (string.IsNullOrWhiteSpace(encodedAudio))
+            {
+                return null;
+            }
+
+            try
+            {
+                return Convert.FromBase64String(encodedAudio);
+            }
+            catch (FormatException exception)
+            {
+                Debug.LogWarning($"[Backend] Failed to decode TTS audio payload. {exception.Message}");
+                return null;
+            }
+        }
+
+        private static float? ResolvePreferredDuration(float durationSeconds)
+        {
+            return durationSeconds > 0.05f ? durationSeconds : (float?)null;
+        }
+
+        private static string ResolveAudioContentType(string audioFormat)
+        {
+            string normalized = string.IsNullOrWhiteSpace(audioFormat) ? "wav" : audioFormat.Trim().ToLowerInvariant();
+            if (normalized.Contains("/"))
+            {
+                return normalized;
+            }
+
+            switch (normalized)
+            {
+                case "wav":
+                case "wave":
+                    return "audio/wav";
+                case "mp3":
+                    return "audio/mpeg";
+                case "ogg":
+                    return "audio/ogg";
+                default:
+                    return $"audio/{normalized}";
+            }
+        }
+
+        private void RaiseCommandEvents(CommandInfo[] commands)
+        {
+            if (commands == null)
+            {
+                return;
+            }
+
+            foreach (CommandInfo command in commands)
+            {
+                _ = HandleCommandEventAsync(command);
+            }
+        }
+
+        private async Task HandleCommandEventAsync(CommandInfo command)
+        {
+            if (command == null)
+            {
+                return;
+            }
+
+            if (command.requires_confirmation)
+            {
+                string requestId = string.IsNullOrWhiteSpace(command.request_id) ? "unknown" : command.request_id;
+                OnCommandExecuted?.Invoke($"待确认命令: {command.value} (requestId={requestId})");
+                return;
+            }
+
+            if (await TryExecuteQueuedSafeCommandLocallyAsync(command))
+            {
+                return;
+            }
+
+            OnCommandExecuted?.Invoke($"{command.type}: {command.value} -> {command.output}");
+        }
+
+        private bool IsRemoteBackendMode()
+        {
+            return settings?.backend != null &&
+                   string.Equals(settings.backend.mode, "remote", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsQueuedCommand(CommandInfo command)
+        {
+            if (command == null)
+            {
+                return false;
+            }
+
+            if (command.queued)
+            {
+                return true;
+            }
+
+            return !string.IsNullOrWhiteSpace(command.output) &&
+                   command.output.StartsWith("Queued ", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsLocallyRunnableSafeCommand(CommandInfo command)
+        {
+            if (command == null || string.IsNullOrWhiteSpace(command.value))
+            {
+                return false;
+            }
+
+            string normalizedType = string.IsNullOrWhiteSpace(command.type)
+                ? string.Empty
+                : command.type.Trim().ToLowerInvariant();
+            return normalizedType == "open" ||
+                   normalizedType == "url" ||
+                   normalizedType == "folder" ||
+                   normalizedType == "search";
+        }
+
+        private async Task<bool> TryExecuteQueuedSafeCommandLocallyAsync(CommandInfo command)
+        {
+            if (!IsRemoteBackendMode() || !IsQueuedCommand(command) || !IsLocallyRunnableSafeCommand(command))
+            {
+                return false;
+            }
+
+            (bool success, string output) = await ExecuteSafeCommandLocallyAsync(command);
+            if (success)
+            {
+                OnCommandExecuted?.Invoke($"本机已执行 {command.type}: {command.value} -> {output}");
+            }
+            else
+            {
+                string remoteOutput = string.IsNullOrWhiteSpace(command.output) ? "远端仅返回了排队结果。" : command.output;
+                OnCommandExecuted?.Invoke($"{command.type}: {command.value} -> {remoteOutput} | 本机补执行失败: {output}");
+            }
+
+            return true;
+        }
+
+        private async Task<(bool success, string output)> ExecuteSafeCommandLocallyAsync(CommandInfo command)
+        {
+            string normalizedType = string.IsNullOrWhiteSpace(command?.type)
+                ? string.Empty
+                : command.type.Trim().ToLowerInvariant();
+            string value = command?.value?.Trim() ?? string.Empty;
+            switch (normalizedType)
+            {
+                case "open":
+                    return await OpenApplicationLocallyAsync(value);
+                case "url":
+                    return OpenUrlLocally(value);
+                case "folder":
+                    return OpenFolderLocally(value);
+                case "search":
+                    return await SearchFilesLocallyAsync(value);
+                default:
+                    return (false, $"Unsupported local command type: {normalizedType}");
+            }
+        }
+
+        private static Task<(bool success, string output)> OpenApplicationLocallyAsync(string appName)
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = appName,
+                    UseShellExecute = true
+                });
+
+                return Task.FromResult((true, $"已打开: {appName}"));
+            }
+            catch
+            {
+                try
+                {
+                    Process.Start(new ProcessStartInfo
+                    {
+                        FileName = "cmd.exe",
+                        Arguments = $"/c start \"\" \"{appName}\"",
+                        UseShellExecute = false,
+                        CreateNoWindow = true
+                    });
+                    return Task.FromResult((true, $"已尝试打开: {appName}"));
+                }
+                catch (Exception exception)
+                {
+                    return Task.FromResult((false, $"无法打开: {appName} - {exception.Message}"));
+                }
+            }
+        }
+
+        private static (bool success, string output) OpenUrlLocally(string url)
+        {
+            try
+            {
+                string normalizedUrl = string.IsNullOrWhiteSpace(url) ? string.Empty : url.Trim();
+                if (!normalizedUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
+                    !normalizedUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                {
+                    normalizedUrl = "https://" + normalizedUrl;
+                }
+
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = normalizedUrl,
+                    UseShellExecute = true
+                });
+                return (true, $"已打开链接: {normalizedUrl}");
+            }
+            catch (Exception exception)
+            {
+                return (false, $"无法打开链接: {exception.Message}");
+            }
+        }
+
+        private static (bool success, string output) OpenFolderLocally(string path)
+        {
+            try
+            {
+                string normalizedPath = Path.GetFullPath(Environment.ExpandEnvironmentVariables(path.Trim()));
+                if (!Directory.Exists(normalizedPath))
+                {
+                    return (false, $"文件夹不存在: {normalizedPath}");
+                }
+
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = "explorer.exe",
+                    Arguments = $"\"{normalizedPath}\"",
+                    UseShellExecute = true
+                });
+                return (true, $"已打开文件夹: {normalizedPath}");
+            }
+            catch (Exception exception)
+            {
+                return (false, $"无法打开文件夹: {exception.Message}");
+            }
+        }
+
+        private static async Task<(bool success, string output)> SearchFilesLocallyAsync(string query)
+        {
+            try
+            {
+                string normalizedQuery = string.IsNullOrWhiteSpace(query) ? string.Empty : query.Trim().Replace("\"", string.Empty);
+                if (string.IsNullOrWhiteSpace(normalizedQuery))
+                {
+                    return (false, "搜索关键词不能为空");
+                }
+
+                string searchRoot = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                var processInfo = new ProcessStartInfo
+                {
+                    FileName = "cmd.exe",
+                    Arguments = $"/c dir /s /b \"{searchRoot}\\*{normalizedQuery}*\" 2>nul",
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true
+                };
+
+                using (var process = Process.Start(processInfo))
+                {
+                    if (process == null)
+                    {
+                        return (false, "未能启动本地搜索进程");
+                    }
+
+                    string output = await process.StandardOutput.ReadToEndAsync();
+                    string error = await process.StandardError.ReadToEndAsync();
+                    await process.WaitForExitAsync();
+
+                    if (!string.IsNullOrWhiteSpace(error))
+                    {
+                        return (false, error.Trim());
+                    }
+
+                    string[] results = output
+                        .Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+                        .Take(8)
+                        .ToArray();
+                    if (results.Length == 0)
+                    {
+                        return (true, $"没有找到包含“{normalizedQuery}”的文件");
+                    }
+
+                    return (true, $"找到 {results.Length} 个结果: {string.Join(" | ", results)}");
+                }
+            }
+            catch (Exception exception)
+            {
+                return (false, $"搜索失败: {exception.Message}");
+            }
+        }
+
+        private async Task ReportBackendHealthWarningsAsync()
+        {
+            if (lastHealthResponse == null)
+            {
+                await CheckHealthAsync();
+            }
+
+            string configurationIssue = GetBackendConfigurationIssue(lastHealthResponse);
+            if (string.IsNullOrWhiteSpace(configurationIssue) || string.Equals(configurationIssue, lastReportedBackendIssue, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            lastReportedBackendIssue = configurationIssue;
+            Debug.LogWarning($"[Backend] {configurationIssue}");
+            RaiseError(configurationIssue);
+        }
+
+        private string GetBackendConfigurationIssue(HealthResponse health)
+        {
+            if (health == null)
+            {
+                return null;
+            }
+
+            if (useExperimentalAgentChat && !health.agent_available && !string.IsNullOrWhiteSpace(health.agent_reason))
+            {
+                return health.agent_reason;
+            }
+
+            if (!string.IsNullOrWhiteSpace(health.configuration_error))
+            {
+                return health.configuration_error;
+            }
+
+            if (!health.chat_configured)
+            {
+                return "聊天模型未配置。请在 Python/backend_config.json 中填写 chat_profiles[].api_key，或继续使用旧字段 chat_api_key / DESKTOP_AI_CHAT_API_KEY。";
+            }
+
+            return null;
+        }
+
+        private void RaiseError(string message, string code = null)
+        {
+            lastErrorCode = string.IsNullOrWhiteSpace(code) ? null : code.Trim();
+            raisedErrorSequence++;
+            OnError?.Invoke(message);
+        }
+
+        private bool IsRetryableSpeechErrorCode(string code)
+        {
+            return string.Equals(code, "stt_no_speech", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(code, "stt_retryable_audio", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private string InferSpeechErrorCodeFromMessage(string message, string existingCode = null)
+        {
+            if (!string.IsNullOrWhiteSpace(existingCode))
+            {
+                return existingCode;
+            }
+
+            if (string.IsNullOrWhiteSpace(message))
+            {
+                return null;
+            }
+
+            if (message.IndexOf("No speech recognized", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return "stt_no_speech";
+            }
+
+            if (message.IndexOf("Audio signal is silent", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                message.IndexOf("Audio data is empty", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                message.IndexOf("未识别清楚", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                message.IndexOf("音量过低", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                message.IndexOf("噪声过大", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return "stt_retryable_audio";
+            }
+
+            if (message.IndexOf("对话请求超时", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                message.IndexOf("Chat request timed out", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                message.IndexOf("Chat timed out", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                message.IndexOf("chat timeout", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                (message.IndexOf("Chat error", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                 message.IndexOf("timed out", StringComparison.OrdinalIgnoreCase) >= 0))
+            {
+                return "chat_timeout";
+            }
+
+            if (message.IndexOf("后端处理超时", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                message.IndexOf("backend timeout", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return "backend_timeout";
+            }
+
+            return null;
+        }
+
+        private bool IsRecoverableRequestErrorCode(string code)
+        {
+            return IsRetryableSpeechErrorCode(code) ||
+                   string.Equals(code, "stt_timeout", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(code, "chat_timeout", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(code, "backend_timeout", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private void ReportRequestError(UnityWebRequest request, string operationName, RequestErrorInfo errorInfo = null)
+        {
+            errorInfo ??= GetRequestErrorInfo(request, operationName);
+            string errorMessage = errorInfo.Message;
+            if (IsRecoverableRequestErrorCode(errorInfo.Code))
+            {
+                Debug.Log($"[Backend] {errorMessage}");
+                RaiseError(
+                    !string.IsNullOrWhiteSpace(errorInfo.BackendError) ? errorInfo.BackendError : errorMessage,
+                    errorInfo.Code);
+                return;
+            }
+
+            Debug.LogError($"[Backend] {errorMessage}");
+            RaiseError(errorMessage, errorInfo.Code);
+        }
+
+        private string BuildRequestErrorMessage(UnityWebRequest request, string operationName)
+        {
+            return GetRequestErrorInfo(request, operationName).Message;
+        }
+
+        private RequestErrorInfo GetRequestErrorInfo(UnityWebRequest request, string operationName)
+        {
+            string responseBody = request?.downloadHandler?.text;
+            ErrorResponse errorResponse = TryParseJson<ErrorResponse>(responseBody);
+            string backendError = errorResponse != null ? errorResponse.error : null;
+            string errorCode = errorResponse != null ? errorResponse.code : null;
+            errorCode = InferSpeechErrorCodeFromMessage(backendError, errorCode);
+            string statusLabel = request != null && request.responseCode > 0
+                ? $"HTTP {request.responseCode}"
+                : request != null
+                    ? request.error
+                    : "Request failed";
+
+            if (!string.IsNullOrWhiteSpace(backendError))
+            {
+                return new RequestErrorInfo($"{operationName} failed ({statusLabel}): {backendError}", backendError, errorCode);
+            }
+
+            if (!string.IsNullOrWhiteSpace(request?.error) &&
+                request.error.IndexOf("timeout", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                string timeoutCode = string.IsNullOrWhiteSpace(errorCode) ? "backend_timeout" : errorCode;
+                if (operationName.IndexOf("Speech recognition", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return new RequestErrorInfo(
+                        "Speech recognition failed: 语音识别超时。录音已成功上传，但本地 Whisper/云端 STT 未在时限内返回。",
+                        null,
+                        string.IsNullOrWhiteSpace(errorCode) ? "stt_timeout" : errorCode);
+                }
+
+                if (operationName.IndexOf("Chat", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return new RequestErrorInfo(
+                        "Chat failed: 对话请求超时。语音识别可能已经完成，但聊天模型未在时限内返回。",
+                        null,
+                        string.IsNullOrWhiteSpace(errorCode) ? "chat_timeout" : errorCode);
+                }
+
+                return new RequestErrorInfo(
+                    $"{operationName} failed: 后端处理超时。录音已上传，但 STT/聊天阶段未在时限内完成。",
+                    null,
+                    timeoutCode);
+            }
+
+            if (!string.IsNullOrWhiteSpace(request?.error))
+            {
+                return new RequestErrorInfo($"{operationName} failed: {request.error}", null, errorCode);
+            }
+
+            return new RequestErrorInfo($"{operationName} failed", null, errorCode);
+        }
+
+        private T TryParseJson<T>(string json) where T : class
+        {
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                return null;
+            }
+
+            try
+            {
+                return JsonUtility.FromJson<T>(json);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private HttpWebRequest CreateJsonRequest(string route, int timeoutSeconds)
+        {
+            HttpWebRequest request = (HttpWebRequest)WebRequest.Create($"{serverUrl}{route}");
+            request.Method = "POST";
+            request.ContentType = "application/json";
+            request.Accept = "application/json, application/x-ndjson";
+            request.Timeout = Mathf.Max(5, timeoutSeconds) * 1000;
+            request.ReadWriteTimeout = Mathf.Max(5, timeoutSeconds) * 1000;
+            request.Proxy = null;
+            ApplyBackendAuthorizationHeaders(request);
+            return request;
+        }
+
+        private async Task WriteJsonRequestBodyAsync(HttpWebRequest request, string json)
+        {
+            byte[] body = Encoding.UTF8.GetBytes(string.IsNullOrWhiteSpace(json) ? "{}" : json);
+            using Stream requestStream = await request.GetRequestStreamAsync();
+            await requestStream.WriteAsync(body, 0, body.Length);
+        }
+
+        private async Task<string> TryReadWebExceptionAsync(WebException exception)
+        {
+            if (exception?.Response == null)
+            {
+                return null;
+            }
+
+            try
+            {
+                using Stream responseStream = exception.Response.GetResponseStream();
+                if (responseStream == null)
+                {
+                    return null;
+                }
+
+                using StreamReader reader = new StreamReader(responseStream, Encoding.UTF8);
+                return (await reader.ReadToEndAsync())?.Trim();
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private void ApplyBackendAuthorizationHeaders(UnityWebRequest request)
+        {
+            if (request == null || string.IsNullOrWhiteSpace(backendClientToken))
+            {
+                return;
+            }
+
+            request.SetRequestHeader("X-Executor-Client-Token", backendClientToken);
+        }
+
+        private void ApplyBackendAuthorizationHeaders(HttpWebRequest request)
+        {
+            if (request == null || string.IsNullOrWhiteSpace(backendClientToken))
+            {
+                return;
+            }
+
+            request.Headers["X-Executor-Client-Token"] = backendClientToken;
+        }
+
+        public void AcknowledgeAssistantReplyStream(string streamId)
+        {
+            if (string.IsNullOrWhiteSpace(streamId))
+            {
+                return;
+            }
+
+            PruneExpiredBufferedAssistantStreams();
+            if (!bufferedAssistantStreams.TryGetValue(streamId, out BufferedAssistantStream stream))
+            {
+                return;
+            }
+
+            List<AssistantReply> pendingReplies;
+            bool removeAfterFlush;
+            lock (stream.SyncRoot)
+            {
+                stream.Acknowledged = true;
+                stream.LastTouchedUtc = DateTime.UtcNow;
+                pendingReplies = new List<AssistantReply>(stream.PendingReplies);
+                stream.PendingReplies.Clear();
+                removeAfterFlush = stream.Completed;
+            }
+
+            foreach (AssistantReply reply in pendingReplies)
+            {
+                OnAssistantReply?.Invoke(reply);
+            }
+
+            if (removeAfterFlush)
+            {
+                bufferedAssistantStreams.Remove(streamId);
+            }
+        }
+
+        private void RegisterBufferedAssistantStream(string streamId)
+        {
+            if (string.IsNullOrWhiteSpace(streamId))
+            {
+                return;
+            }
+
+            PruneExpiredBufferedAssistantStreams();
+            bufferedAssistantStreams[streamId] = new BufferedAssistantStream
+            {
+                LastTouchedUtc = DateTime.UtcNow,
+            };
+        }
+
+        private void BufferOrDispatchAssistantReply(AssistantReply reply)
+        {
+            if (reply == null || string.IsNullOrWhiteSpace(reply.StreamId))
+            {
+                OnAssistantReply?.Invoke(reply);
+                return;
+            }
+
+            if (!bufferedAssistantStreams.TryGetValue(reply.StreamId, out BufferedAssistantStream stream))
+            {
+                OnAssistantReply?.Invoke(reply);
+                return;
+            }
+
+            bool shouldDispatchImmediately;
+            lock (stream.SyncRoot)
+            {
+                stream.LastTouchedUtc = DateTime.UtcNow;
+                shouldDispatchImmediately = stream.Acknowledged;
+                if (!shouldDispatchImmediately)
+                {
+                    stream.PendingReplies.Add(reply);
+                }
+            }
+
+            if (shouldDispatchImmediately)
+            {
+                OnAssistantReply?.Invoke(reply);
+            }
+        }
+
+        private void CompleteBufferedAssistantStream(string streamId, bool acknowledgedOnly)
+        {
+            if (string.IsNullOrWhiteSpace(streamId) || !bufferedAssistantStreams.TryGetValue(streamId, out BufferedAssistantStream stream))
+            {
+                return;
+            }
+
+            bool removeImmediately;
+            lock (stream.SyncRoot)
+            {
+                stream.Completed = true;
+                stream.LastTouchedUtc = DateTime.UtcNow;
+                removeImmediately = stream.Acknowledged || !acknowledgedOnly;
+            }
+
+            if (removeImmediately)
+            {
+                bufferedAssistantStreams.Remove(streamId);
+            }
+        }
+
+        private void PruneExpiredBufferedAssistantStreams()
+        {
+            if (bufferedAssistantStreams.Count == 0)
+            {
+                return;
+            }
+
+            DateTime cutoffUtc = DateTime.UtcNow.AddMinutes(-2);
+            List<string> expiredIds = null;
+            foreach (KeyValuePair<string, BufferedAssistantStream> entry in bufferedAssistantStreams)
+            {
+                if (entry.Value == null)
+                {
+                    expiredIds ??= new List<string>();
+                    expiredIds.Add(entry.Key);
+                    continue;
+                }
+
+                if (entry.Value.LastTouchedUtc <= cutoffUtc && entry.Value.Completed)
+                {
+                    expiredIds ??= new List<string>();
+                    expiredIds.Add(entry.Key);
+                }
+            }
+
+            if (expiredIds == null)
+            {
+                return;
+            }
+
+            foreach (string expiredId in expiredIds)
+            {
+                bufferedAssistantStreams.Remove(expiredId);
+            }
+        }
+
+        private ConversationHistoryResult CreateHistoryErrorResult(string error)
+        {
+            return new ConversationHistoryResult
+            {
+                success = false,
+                error = string.IsNullOrWhiteSpace(error) ? "History request failed" : error,
+                sessions = Array.Empty<ConversationSessionSummary>(),
+                messages = Array.Empty<ConversationHistoryMessage>(),
+            };
+        }
+
+        private PanelBootstrapResult CreatePanelBootstrapErrorResult(string error)
+        {
+            return new PanelBootstrapResult
+            {
+                success = false,
+                error = string.IsNullOrWhiteSpace(error) ? "Panel request failed" : error,
+                sessions = Array.Empty<ConversationSessionSummary>(),
+                recent_sessions = Array.Empty<ConversationSessionSummary>(),
+                current_messages = Array.Empty<ConversationHistoryMessage>(),
+                models = Array.Empty<ChatModelOptionData>(),
+                avatar_presets = Array.Empty<AvatarPresetOptionData>(),
+            };
+        }
+
+        private AvatarPresetCatalogResult CreateAvatarPresetCatalogErrorResult(string error)
+        {
+            return new AvatarPresetCatalogResult
+            {
+                success = false,
+                error = string.IsNullOrWhiteSpace(error) ? "Avatar preset request failed" : error,
+                presets = Array.Empty<AvatarPresetOptionData>(),
+            };
+        }
+
+        private AvatarPresetApplyResult CreateAvatarPresetApplyErrorResult(string error)
+        {
+            return new AvatarPresetApplyResult
+            {
+                success = false,
+                error = string.IsNullOrWhiteSpace(error) ? "Apply avatar preset failed" : error,
+                state = CreatePanelBootstrapErrorResult(error),
+            };
+        }
+
+        private void ApplyInitResponse(InitResponse response)
+        {
+            if (response == null)
+            {
+                return;
+            }
+
+            if (response.panel_state != null)
+            {
+                ApplyPanelBootstrap(response.panel_state);
+            }
+        }
+
+        private async Task WarmAfterInitializationAsync()
+        {
+            try
+            {
+                if (chatModelCatalog == null || chatModelCatalog.models == null || chatModelCatalog.models.Length == 0)
+                {
+                    await RefreshChatModelsAsync(true);
+                }
+
+                await GetPanelBootstrapAsync(false);
+                await ReportBackendHealthWarningsAsync();
+            }
+            catch (Exception exception)
+            {
+                Debug.LogWarning($"[Backend] Background warm-up failed. {exception.Message}");
+            }
+        }
+
+        private void ApplyPanelBootstrap(PanelBootstrapResult bootstrap)
+        {
+            if (bootstrap == null)
+            {
+                return;
+            }
+
+            cachedPanelBootstrap = bootstrap;
+            currentSessionMode = SessionModes.Normalize(
+                !string.IsNullOrWhiteSpace(bootstrap.current_mode)
+                    ? bootstrap.current_mode
+                    : bootstrap.current_session != null
+                        ? bootstrap.current_session.mode
+                        : currentSessionMode);
+
+            string resolvedThreadId = !string.IsNullOrWhiteSpace(bootstrap.active_thread_id)
+                ? bootstrap.active_thread_id
+                : bootstrap.current_session != null
+                    ? bootstrap.current_session.thread_id
+                    : conversationThreadId;
+            if (!string.IsNullOrWhiteSpace(resolvedThreadId))
+            {
+                conversationThreadId = resolvedThreadId.Trim();
+            }
+
+            string resolvedAvatarPresetId = !string.IsNullOrWhiteSpace(bootstrap.current_avatar_preset_id)
+                ? bootstrap.current_avatar_preset_id
+                : bootstrap.current_session != null
+                    ? bootstrap.current_session.avatar_preset_id
+                    : currentAvatarPresetId;
+            currentAvatarPresetId = string.IsNullOrWhiteSpace(resolvedAvatarPresetId)
+                ? string.Empty
+                : resolvedAvatarPresetId.Trim();
+
+            if (bootstrap.models != null && bootstrap.models.Length > 0)
+            {
+                chatModelCatalog = new ChatModelCatalogResponse
+                {
+                    success = true,
+                    default_model_id = bootstrap.default_model_id,
+                    default_model_name = bootstrap.default_model_name,
+                    default_agent_model_id = bootstrap.default_agent_model_id,
+                    default_agent_model_name = bootstrap.default_agent_model_name,
+                    models = bootstrap.models,
+                };
+            }
+
+            if (string.IsNullOrWhiteSpace(selectedChatModelId) && !string.IsNullOrWhiteSpace(bootstrap.default_model_id))
+            {
+                selectedChatModelId = bootstrap.default_model_id.Trim();
+            }
+
+            if (string.IsNullOrWhiteSpace(selectedAgentModelId) && !string.IsNullOrWhiteSpace(bootstrap.default_agent_model_id))
+            {
+                selectedAgentModelId = bootstrap.default_agent_model_id.Trim();
+            }
+
+            NormalizeSelectedModelsAgainstCatalog();
+        }
+
+        private bool RegisterSingleton()
+        {
+            if (instance == null)
+            {
+                instance = this;
+                return true;
+            }
+
+            if (instance == this)
+            {
+                return true;
+            }
+
+            if (GetPriorityScore() > instance.GetPriorityScore())
+            {
+                Destroy(instance);
+                instance = this;
+                return true;
+            }
+
+            Destroy(this);
+            return false;
+        }
+
+        private int GetPriorityScore()
+        {
+            int score = 0;
+            if (!string.IsNullOrWhiteSpace(serverUrl))
+            {
+                score += 1;
+            }
+
+            if (gameObject.name.IndexOf("Backend", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                score += 3;
+            }
+
+            if (transform.parent == null)
+            {
+                score += 2;
+            }
+
+            return score;
+        }
+
+        private void LoadSettings()
+        {
+            settings = AppSettingsLoader.Load();
+            if (settings?.backend != null && !string.IsNullOrWhiteSpace(settings.backend.url))
+            {
+                serverUrl = settings.backend.url.TrimEnd('/');
+            }
+            else
+            {
+                serverUrl = Config.BACKEND_URL;
+            }
+
+            backendClientToken = settings?.backend != null && !string.IsNullOrWhiteSpace(settings.backend.clientToken)
+                ? settings.backend.clientToken.Trim()
+                : string.Empty;
+
+            selectedChatModelId = settings?.chat != null && !string.IsNullOrWhiteSpace(settings.chat.defaultModelId)
+                ? settings.chat.defaultModelId.Trim()
+                : string.Empty;
+            selectedAgentModelId = settings?.chat != null && !string.IsNullOrWhiteSpace(settings.chat.defaultAgentModelId)
+                ? settings.chat.defaultAgentModelId.Trim()
+                : string.Empty;
+            useExperimentalAgentChat = settings?.chat != null && settings.chat.useExperimentalAgentChat;
+            useStreamingTts = settings?.chat == null || settings.chat.useStreamingTts;
+            preferredMicrophoneDevice = settings != null && !string.IsNullOrWhiteSpace(settings.preferredMicrophoneDevice)
+                ? settings.preferredMicrophoneDevice.Trim()
+                : preferredMicrophoneDevice;
+            currentSessionMode = useExperimentalAgentChat ? SessionModes.Coding : SessionModes.Chat;
+        }
+
+        public bool SetPreferredMicrophoneDevice(string deviceName, bool persist = false)
+        {
+            string normalizedDeviceName = string.IsNullOrWhiteSpace(deviceName) ? string.Empty : deviceName.Trim();
+            if (!string.IsNullOrWhiteSpace(normalizedDeviceName))
+            {
+                normalizedDeviceName = FindAvailableMicrophoneDevice(normalizedDeviceName);
+                if (string.IsNullOrWhiteSpace(normalizedDeviceName))
+                {
+                    Debug.LogWarning($"[Backend] Preferred microphone '{deviceName}' is not currently available.");
+                    return false;
+                }
+            }
+
+            preferredMicrophoneDevice = normalizedDeviceName;
+            if (persist)
+            {
+                settings ??= AppSettingsLoader.Load();
+                settings.preferredMicrophoneDevice = preferredMicrophoneDevice;
+                AppSettingsLoader.Save(settings);
+            }
+
+            string resolvedDeviceName = ResolveMicrophoneDevice();
+            string appliedMessage = string.IsNullOrWhiteSpace(resolvedDeviceName)
+                ? "[Backend] Preferred microphone updated, but no microphone is currently available."
+                : $"[Backend] Preferred microphone set to {FormatDeviceName(resolvedDeviceName)}.";
+            Debug.Log(appliedMessage);
+            return true;
+        }
+
+        public void SetSelectedChatModel(string modelId, bool persist = false)
+        {
+            selectedChatModelId = string.IsNullOrWhiteSpace(modelId) ? string.Empty : modelId.Trim();
+            ResetConversationThread();
+
+            if (!persist)
+            {
+                return;
+            }
+
+            settings ??= AppSettingsLoader.Load();
+            settings.chat ??= new ChatSettingsData();
+            settings.chat.defaultModelId = selectedChatModelId;
+            AppSettingsLoader.Save(settings);
+        }
+
+        public void SetSelectedAgentModel(string modelId, bool persist = false)
+        {
+            selectedAgentModelId = string.IsNullOrWhiteSpace(modelId) ? string.Empty : modelId.Trim();
+            ResetConversationThread();
+
+            if (!persist)
+            {
+                return;
+            }
+
+            settings ??= AppSettingsLoader.Load();
+            settings.chat ??= new ChatSettingsData();
+            settings.chat.defaultAgentModelId = selectedAgentModelId;
+            AppSettingsLoader.Save(settings);
+        }
+
+        public ChatModelOptionData GetSelectedChatModelOption()
+        {
+            return GetSelectedModelOption(ShouldUseAgentRoute());
+        }
+
+        private void NormalizeSelectedModelsAgainstCatalog()
+        {
+            ChatModelOptionData[] models = AvailableChatModels;
+            if (models == null || models.Length == 0)
+            {
+                selectedChatModelId = string.Empty;
+                selectedAgentModelId = string.Empty;
+                return;
+            }
+
+            if (!HasEnabledModel(models, selectedChatModelId))
+            {
+                selectedChatModelId = ResolveDefaultModelId(models, false);
+            }
+
+            if (!HasEnabledModel(models, selectedAgentModelId))
+            {
+                selectedAgentModelId = ResolveDefaultModelId(models, true);
+            }
+        }
+
+        private bool HasEnabledModel(ChatModelOptionData[] models, string modelId)
+        {
+            if (models == null || models.Length == 0 || string.IsNullOrWhiteSpace(modelId))
+            {
+                return false;
+            }
+
+            string normalizedModelId = modelId.Trim();
+            return models.Any(model =>
+                model != null &&
+                model.enabled &&
+                string.Equals(model.id, normalizedModelId, StringComparison.OrdinalIgnoreCase));
+        }
+
+        private string ResolveDefaultModelId(ChatModelOptionData[] models, bool agentMode)
+        {
+            if (models == null || models.Length == 0)
+            {
+                return string.Empty;
+            }
+
+            string responseDefaultId = agentMode
+                ? chatModelCatalog?.default_agent_model_id
+                : chatModelCatalog?.default_model_id;
+            if (HasEnabledModel(models, responseDefaultId))
+            {
+                return responseDefaultId.Trim();
+            }
+
+            ChatModelOptionData preferredModel = models.FirstOrDefault(model =>
+                model != null &&
+                model.enabled &&
+                (agentMode ? model.is_agent_default : model.is_default));
+            if (preferredModel != null && !string.IsNullOrWhiteSpace(preferredModel.id))
+            {
+                return preferredModel.id.Trim();
+            }
+
+            ChatModelOptionData firstEnabledModel = models.FirstOrDefault(model =>
+                model != null &&
+                model.enabled &&
+                !string.IsNullOrWhiteSpace(model.id));
+            return firstEnabledModel != null ? firstEnabledModel.id.Trim() : string.Empty;
+        }
+
+        public void SetExperimentalAgentChatEnabled(bool enabled, bool persist = false)
+        {
+            useExperimentalAgentChat = enabled;
+            currentSessionMode = enabled ? SessionModes.Coding : SessionModes.Chat;
+            ResetConversationThread();
+
+            if (!persist)
+            {
+                return;
+            }
+
+            settings ??= AppSettingsLoader.Load();
+            settings.chat ??= new ChatSettingsData();
+            settings.chat.useExperimentalAgentChat = enabled;
+            AppSettingsLoader.Save(settings);
+        }
+
+        public async Task<string> ConfirmPendingAgentCommandAsync(string requestId)
+        {
+            if (string.IsNullOrWhiteSpace(requestId))
+            {
+                RaiseError("Pending agent requestId is required");
+                return null;
+            }
+
+            if (!await EnsureInitializedAsync())
+            {
+                return null;
+            }
+
+            try
+            {
+                PendingCommandRequest payload = new PendingCommandRequest { requestId = requestId.Trim() };
+                string json = JsonUtility.ToJson(payload);
+                byte[] body = System.Text.Encoding.UTF8.GetBytes(json);
+
+                UnityWebRequest request = new UnityWebRequest($"{serverUrl}/agent/confirm_command", "POST");
+                request.uploadHandler = new UploadHandlerRaw(body);
+                request.downloadHandler = new DownloadHandlerBuffer();
+                request.SetRequestHeader("Content-Type", "application/json");
+                request.timeout = 60;
+
+                await request.SendWebRequest();
+
+                if (request.result == UnityWebRequest.Result.Success)
+                {
+                    PendingCommandResponse response = JsonUtility.FromJson<PendingCommandResponse>(request.downloadHandler.text);
+                    string result = !string.IsNullOrWhiteSpace(response.output) ? response.output : response.error;
+                    OnCommandExecuted?.Invoke($"已确认命令: {response.command} -> {result}");
+                    return result;
+                }
+
+                ReportRequestError(request, "Confirm agent command");
+            }
+            catch (Exception exception)
+            {
+                RaiseError(exception.Message);
+            }
+
+            return null;
+        }
+
+        public async Task<string> RequestPendingAgentCommandAsync(string command)
+        {
+            if (string.IsNullOrWhiteSpace(command))
+            {
+                RaiseError("Agent command is required");
+                return null;
+            }
+
+            if (!await EnsureInitializedAsync())
+            {
+                return null;
+            }
+
+            try
+            {
+                CommandRequest payload = new CommandRequest { command = command.Trim() };
+                string json = JsonUtility.ToJson(payload);
+                byte[] body = System.Text.Encoding.UTF8.GetBytes(json);
+
+                UnityWebRequest request = new UnityWebRequest($"{serverUrl}/agent/request_command", "POST");
+                request.uploadHandler = new UploadHandlerRaw(body);
+                request.downloadHandler = new DownloadHandlerBuffer();
+                request.SetRequestHeader("Content-Type", "application/json");
+                request.timeout = 30;
+
+                await request.SendWebRequest();
+
+                if (request.result == UnityWebRequest.Result.Success)
+                {
+                    PendingCommandResponse response = JsonUtility.FromJson<PendingCommandResponse>(request.downloadHandler.text);
+                    OnCommandExecuted?.Invoke($"已创建待确认命令: {response.command} (requestId={response.request_id})");
+                    return response.request_id;
+                }
+
+                ReportRequestError(request, "Request agent command");
+            }
+            catch (Exception exception)
+            {
+                RaiseError(exception.Message);
+            }
+
+            return null;
+        }
+
+        public async Task<bool> RejectPendingAgentCommandAsync(string requestId)
+        {
+            if (string.IsNullOrWhiteSpace(requestId))
+            {
+                RaiseError("Pending agent requestId is required");
+                return false;
+            }
+
+            if (!await EnsureInitializedAsync())
+            {
+                return false;
+            }
+
+            try
+            {
+                PendingCommandRequest payload = new PendingCommandRequest { requestId = requestId.Trim() };
+                string json = JsonUtility.ToJson(payload);
+                byte[] body = System.Text.Encoding.UTF8.GetBytes(json);
+
+                UnityWebRequest request = new UnityWebRequest($"{serverUrl}/agent/reject_command", "POST");
+                request.uploadHandler = new UploadHandlerRaw(body);
+                request.downloadHandler = new DownloadHandlerBuffer();
+                request.SetRequestHeader("Content-Type", "application/json");
+                request.timeout = 30;
+
+                await request.SendWebRequest();
+
+                if (request.result == UnityWebRequest.Result.Success)
+                {
+                    PendingCommandResponse response = JsonUtility.FromJson<PendingCommandResponse>(request.downloadHandler.text);
+                    OnCommandExecuted?.Invoke($"已拒绝命令: {response.command}");
+                    return response.success;
+                }
+
+                ReportRequestError(request, "Reject agent command");
+            }
+            catch (Exception exception)
+            {
+                RaiseError(exception.Message);
+            }
+
+            return false;
+        }
+
+        private string ResolveSelectedChatModelId()
+        {
+            return string.IsNullOrWhiteSpace(selectedChatModelId) ? null : selectedChatModelId.Trim();
+        }
+
+        private string ResolveSelectedAgentModelId()
+        {
+            return string.IsNullOrWhiteSpace(selectedAgentModelId) ? null : selectedAgentModelId.Trim();
+        }
+
+        private bool ShouldUseAgentRoute()
+        {
+            return SessionModes.UsesAgentRoute(currentSessionMode) || useExperimentalAgentChat;
+        }
+
+        private string ResolveSelectedModelIdForCurrentRoute()
+        {
+            return ShouldUseAgentRoute()
+                ? ResolveSelectedAgentModelId()
+                : ResolveSelectedChatModelId();
+        }
+
+        private string ResolveActiveSelectedModelId()
+        {
+            return ShouldUseAgentRoute()
+                ? (string.IsNullOrWhiteSpace(selectedAgentModelId) ? string.Empty : selectedAgentModelId)
+                : (string.IsNullOrWhiteSpace(selectedChatModelId) ? string.Empty : selectedChatModelId);
+        }
+
+        private ChatModelOptionData GetSelectedModelOption(bool agentMode)
+        {
+            string desiredModelId = agentMode ? ResolveSelectedAgentModelId() : ResolveSelectedChatModelId();
+            ChatModelOptionData[] models = AvailableChatModels;
+            if (models == null || models.Length == 0)
+            {
+                return null;
+            }
+
+            if (!string.IsNullOrWhiteSpace(desiredModelId))
+            {
+                ChatModelOptionData selected = models.FirstOrDefault(model =>
+                    model != null &&
+                    string.Equals(model.id, desiredModelId, StringComparison.OrdinalIgnoreCase));
+                if (selected != null)
+                {
+                    return selected;
+                }
+            }
+
+            ChatModelOptionData defaultModel = models.FirstOrDefault(model =>
+                model != null &&
+                (agentMode ? model.is_agent_default : model.is_default));
+
+            return defaultModel ?? models.FirstOrDefault(model => model != null && model.enabled);
+        }
+
+        private string ResolveSelectedChatModelName()
+        {
+            ChatModelOptionData selected = GetSelectedModelOption(ShouldUseAgentRoute());
+            if (selected != null)
+            {
+                return selected.DisplayName;
+            }
+
+            if (ShouldUseAgentRoute())
+            {
+                if (!string.IsNullOrWhiteSpace(lastHealthResponse?.agent_model_name))
+                {
+                    return lastHealthResponse.agent_model_name;
+                }
+
+                if (!string.IsNullOrWhiteSpace(lastHealthResponse?.agent_model_id))
+                {
+                    return lastHealthResponse.agent_model_id;
+                }
+
+                return string.IsNullOrWhiteSpace(selectedAgentModelId) ? string.Empty : selectedAgentModelId;
+            }
+
+            if (!string.IsNullOrWhiteSpace(lastHealthResponse?.chat_model_name))
+            {
+                return lastHealthResponse.chat_model_name;
+            }
+
+            if (!string.IsNullOrWhiteSpace(lastHealthResponse?.chat_model))
+            {
+                return lastHealthResponse.chat_model;
+            }
+
+            return string.IsNullOrWhiteSpace(selectedChatModelId) ? string.Empty : selectedChatModelId;
+        }
+
+        private int ResolveChatRequestTimeoutSeconds(string modelId)
+        {
+            int configuredTimeoutSeconds = Mathf.Max(StableChatRequestTimeoutSeconds, chatRequestTimeoutSeconds);
+            ChatModelOptionData model = AvailableChatModels.FirstOrDefault(option =>
+                option != null &&
+                string.Equals(option.id, modelId, StringComparison.OrdinalIgnoreCase));
+            if (IsLikelyLocalChatModel(model))
+            {
+                return Mathf.Min(configuredTimeoutSeconds, RecommendedLocalChatRequestTimeoutSeconds);
+            }
+
+            return configuredTimeoutSeconds;
+        }
+
+        private bool IsLikelyLocalChatModel(ChatModelOptionData model)
+        {
+            if (model == null)
+            {
+                return false;
+            }
+
+            string haystack = string.Join(
+                " ",
+                new[]
+                {
+                    model.id,
+                    model.name,
+                    model.model,
+                    model.provider,
+                }.Where(value => !string.IsNullOrWhiteSpace(value)))
+                .ToLowerInvariant();
+
+            return haystack.Contains("local") ||
+                   haystack.Contains("ollama") ||
+                   haystack.Contains("127.0.0.1") ||
+                   haystack.Contains("localhost");
+        }
+
+        private bool ShouldRetryChatWithFallback(RequestErrorInfo errorInfo, string attemptedModelId, out ChatModelOptionData fallbackModel)
+        {
+            fallbackModel = null;
+            if (ShouldUseAgentRoute() || errorInfo == null)
+            {
+                return false;
+            }
+
+            if (!string.Equals(errorInfo.Code, "chat_timeout", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(errorInfo.Code, "backend_timeout", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            fallbackModel = FindFastFallbackChatModel(attemptedModelId);
+            return fallbackModel != null;
+        }
+
+        private ChatModelOptionData FindFastFallbackChatModel(string attemptedModelId)
+        {
+            ChatModelOptionData[] models = AvailableChatModels;
+            if (models == null || models.Length == 0)
+            {
+                return null;
+            }
+
+            string normalizedAttemptedId = string.IsNullOrWhiteSpace(attemptedModelId)
+                ? ResolveSelectedModelIdForCurrentRoute()
+                : attemptedModelId.Trim();
+
+            int attemptedScore = GetChatModelSpeedScore(models.FirstOrDefault(model =>
+                model != null &&
+                string.Equals(model.id, normalizedAttemptedId, StringComparison.OrdinalIgnoreCase)));
+
+            ChatModelOptionData bestCandidate = null;
+            int bestScore = int.MinValue;
+            for (int index = 0; index < models.Length; index++)
+            {
+                ChatModelOptionData model = models[index];
+                if (model == null || !model.enabled)
+                {
+                    continue;
+                }
+
+                if (!string.IsNullOrWhiteSpace(normalizedAttemptedId) &&
+                    string.Equals(model.id, normalizedAttemptedId, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                int score = GetChatModelSpeedScore(model);
+                if (score <= attemptedScore || score < bestScore)
+                {
+                    continue;
+                }
+
+                bestCandidate = model;
+                bestScore = score;
+            }
+
+            return bestCandidate;
+        }
+
+        private int GetChatModelSpeedScore(ChatModelOptionData model)
+        {
+            if (model == null || !model.enabled)
+            {
+                return int.MinValue;
+            }
+
+            string haystack = string.Join(
+                " ",
+                new[]
+                {
+                    model.id,
+                    model.name,
+                    model.model,
+                    model.provider,
+                }.Where(value => !string.IsNullOrWhiteSpace(value)))
+                .ToLowerInvariant();
+
+            int score = 0;
+            if (haystack.Contains("flash")) score += 140;
+            if (haystack.Contains("turbo")) score += 130;
+            if (haystack.Contains("haiku")) score += 120;
+            if (haystack.Contains("mini")) score += 110;
+            if (haystack.Contains("lite")) score += 100;
+            if (haystack.Contains("small")) score += 90;
+            if (haystack.Contains("fast")) score += 80;
+            if (haystack.Contains("speed")) score += 70;
+            if (haystack.Contains("sonnet")) score += 25;
+            if (haystack.Contains("pro")) score -= 10;
+            if (haystack.Contains("max")) score -= 15;
+            if (haystack.Contains("reasoning")) score -= 20;
+            if (model.is_default) score += 5;
+            return score;
+        }
+
+        private string FormatChatModelLabel(string modelId)
+        {
+            if (string.IsNullOrWhiteSpace(modelId))
+            {
+                return "<default>";
+            }
+
+            ChatModelOptionData match = AvailableChatModels.FirstOrDefault(model =>
+                model != null &&
+                string.Equals(model.id, modelId, StringComparison.OrdinalIgnoreCase));
+            return match != null ? $"{match.DisplayName} ({match.id})" : modelId;
+        }
+
+        public void ResetConversationThread()
+        {
+            conversationThreadId = Guid.NewGuid().ToString("N");
+        }
+
+        public bool ResumeConversationThread(string threadId)
+        {
+            string normalizedThreadId = string.IsNullOrWhiteSpace(threadId) ? string.Empty : threadId.Trim();
+            if (string.IsNullOrWhiteSpace(normalizedThreadId))
+            {
+                return false;
+            }
+
+            conversationThreadId = normalizedThreadId;
+            return true;
+        }
+
+        private string EnsureConversationThreadId()
+        {
+            if (string.IsNullOrWhiteSpace(conversationThreadId))
+            {
+                ResetConversationThread();
+            }
+
+            return conversationThreadId;
+        }
+
+        private void ApplySelectedModelForCurrentRoute(WWWForm form)
+        {
+            string modelId = ResolveSelectedModelIdForCurrentRoute();
+            if (form == null || string.IsNullOrWhiteSpace(modelId))
+            {
+                return;
+            }
+
+            form.AddField("modelId", modelId);
+        }
+
+        private void ApplyConversationThreadId(WWWForm form)
+        {
+            if (form == null)
+            {
+                return;
+            }
+
+            form.AddField("threadId", EnsureConversationThreadId());
+        }
+
+        private string ResolveMicrophoneDevice()
+        {
+            if (!string.IsNullOrWhiteSpace(preferredMicrophoneDevice))
+            {
+                foreach (string device in Microphone.devices)
+                {
+                    if (string.Equals(device, preferredMicrophoneDevice, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return device;
+                    }
+                }
+
+                return null;
+            }
+
+            return Microphone.devices.Length > 0 ? Microphone.devices[0] : null;
+        }
+
+        private string ResolveCurrentMicrophoneDevice()
+        {
+            string activeDevice = FindAvailableMicrophoneDevice(activeMicrophoneDevice);
+            if (!string.IsNullOrWhiteSpace(activeDevice))
+            {
+                return activeDevice;
+            }
+
+            return ResolveMicrophoneDevice();
+        }
+
+        private string BuildUnavailableMicrophoneMessage()
+        {
+            return !string.IsNullOrWhiteSpace(preferredMicrophoneDevice)
+                ? $"选中的麦克风不可用：{preferredMicrophoneDevice}"
+                : "未检测到麦克风";
+        }
+
+        private string BuildMicrophoneStartTimeoutMessage(string deviceName)
+        {
+            string displayName = string.IsNullOrWhiteSpace(deviceName) ? CurrentMicrophoneDisplayName : deviceName;
+            return $"麦克风启动超时：{displayName}。请检查设备连接，或切换到其他麦克风后重试。";
+        }
+
+        private string BuildMicrophoneStartFailureMessage(string[] attemptedDevices, string lastFailureReason)
+        {
+            string attemptedSummary = attemptedDevices == null || attemptedDevices.Length == 0
+                ? "未找到可尝试的麦克风设备。"
+                : $"已尝试：{string.Join("、", attemptedDevices.Where(device => !string.IsNullOrWhiteSpace(device)))}。";
+
+            string tail = string.IsNullOrWhiteSpace(lastFailureReason)
+                ? "请切换到其他麦克风后重试。"
+                : $"最后一次失败原因：{lastFailureReason}";
+
+            return $"麦克风启动失败。{attemptedSummary}{tail}";
+        }
+
+        private string[] GetAvailableMicrophoneDevices()
+        {
+            return Microphone.devices == null
+                ? Array.Empty<string>()
+                : Microphone.devices
+                    .Where(device => !string.IsNullOrWhiteSpace(device))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToArray();
+        }
+
+        private string[] GetRecordingStartDeviceCandidates()
+        {
+            string[] availableDevices = GetAvailableMicrophoneDevices();
+            if (availableDevices == null || availableDevices.Length == 0)
+            {
+                return Array.Empty<string>();
+            }
+
+            List<string> candidates = new List<string>();
+
+            void AddCandidate(string deviceName)
+            {
+                if (!string.IsNullOrWhiteSpace(deviceName) &&
+                    !candidates.Any(existing => string.Equals(existing, deviceName, StringComparison.OrdinalIgnoreCase)))
+                {
+                    candidates.Add(deviceName);
+                }
+            }
+
+            string preferredDevice = ResolveMicrophoneDevice();
+            AddCandidate(preferredDevice);
+
+            for (int index = 0; index < availableDevices.Length; index++)
+            {
+                AddCandidate(availableDevices[index]);
+            }
+
+            return candidates.ToArray();
+        }
+
+        private string FindAvailableMicrophoneDevice(string deviceName)
+        {
+            if (string.IsNullOrWhiteSpace(deviceName))
+            {
+                return null;
+            }
+
+            string[] devices = GetAvailableMicrophoneDevices();
+            for (int index = 0; index < devices.Length; index++)
+            {
+                if (string.Equals(devices[index], deviceName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return devices[index];
+                }
+            }
+
+            return null;
+        }
+
+        private int ResolveRecordingSampleRate(string deviceName)
+        {
+            int requestedRate = preferredSampleRate > 0 ? preferredSampleRate : StablePreferredSampleRate;
+            GetMicrophoneFrequencyCaps(deviceName, out int minFreq, out int maxFreq);
+
+            if (minFreq == 0 && maxFreq == 0)
+            {
+                return requestedRate;
+            }
+
+            if (maxFreq > 0 && requestedRate > maxFreq)
+            {
+                return maxFreq;
+            }
+
+            if (minFreq > 0 && requestedRate < minFreq)
+            {
+                return minFreq;
+            }
+
+            return requestedRate;
+        }
+
+        private int ClampSampleRateToDevice(string deviceName, int requestedRate)
+        {
+            int resolvedRate = requestedRate > 0 ? requestedRate : StablePreferredSampleRate;
+            GetMicrophoneFrequencyCaps(deviceName, out int minFreq, out int maxFreq);
+
+            if (minFreq == 0 && maxFreq == 0)
+            {
+                return resolvedRate;
+            }
+
+            if (maxFreq > 0 && resolvedRate > maxFreq)
+            {
+                resolvedRate = maxFreq;
+            }
+
+            if (minFreq > 0 && resolvedRate < minFreq)
+            {
+                resolvedRate = minFreq;
+            }
+
+            return resolvedRate;
+        }
+
+        private void GetMicrophoneFrequencyCaps(string deviceName, out int minFreq, out int maxFreq)
+        {
+            minFreq = 0;
+            maxFreq = 0;
+
+            if (string.IsNullOrWhiteSpace(deviceName))
+            {
+                return;
+            }
+
+            try
+            {
+                Microphone.GetDeviceCaps(deviceName, out minFreq, out maxFreq);
+            }
+            catch (Exception exception)
+            {
+                Debug.LogWarning($"[Backend] Failed to query microphone caps for {FormatDeviceName(deviceName)}. {exception.Message}");
+            }
+        }
+
+        private void NormalizeRuntimeAudioSettings()
+        {
+            if (preferredSampleRate <= 0)
+            {
+                preferredSampleRate = StablePreferredSampleRate;
+            }
+
+            if (microphoneStartTimeoutSeconds < StableMicrophoneStartTimeoutSeconds)
+            {
+                microphoneStartTimeoutSeconds = StableMicrophoneStartTimeoutSeconds;
+            }
+
+            if (preferDeviceNativeHighSampleRate && preferredSampleRate <= StablePreferredSampleRate)
+            {
+                preferDeviceNativeHighSampleRate = false;
+            }
+
+            if (speechRecognitionTimeoutSeconds < StableRequestTimeoutSeconds)
+            {
+                speechRecognitionTimeoutSeconds = StableRequestTimeoutSeconds;
+            }
+
+            if (chatRequestTimeoutSeconds < StableChatRequestTimeoutSeconds)
+            {
+                chatRequestTimeoutSeconds = StableChatRequestTimeoutSeconds;
+            }
+
+            if (oneShotTimeoutSeconds < StableRequestTimeoutSeconds)
+            {
+                oneShotTimeoutSeconds = StableRequestTimeoutSeconds;
+            }
+        }
+
+        private int ResolveRecordingClipLengthSeconds(float requestedDurationSeconds)
+        {
+            float resolvedDurationSeconds = Mathf.Max(1f, recordDuration);
+            if (requestedDurationSeconds > 0f)
+            {
+                resolvedDurationSeconds = Mathf.Max(resolvedDurationSeconds, requestedDurationSeconds);
+            }
+
+            return Mathf.Clamp(Mathf.CeilToInt(resolvedDurationSeconds), 1, 90);
+        }
+
+        private void AddRecordingSampleRateCandidate(List<int> candidates, int sampleRate)
+        {
+            if (sampleRate <= 0 || candidates == null)
+            {
+                return;
+            }
+
+            if (!candidates.Contains(sampleRate))
+            {
+                candidates.Add(sampleRate);
+            }
+        }
+
+        private async Task<bool> TryStartRecordingClipAsync(string deviceName, int clipLengthSeconds)
+        {
+            foreach (int sampleRate in GetRecordingSampleRateCandidates(deviceName))
+            {
+                bool attemptedOutputRecovery = false;
+                for (int attemptIndex = 0; attemptIndex < 2; attemptIndex++)
+                {
+                    AudioClip attemptClip = null;
+
+                    try
+                    {
+                        Debug.Log(
+                            $"[Backend] Trying microphone start. Device={FormatDeviceName(deviceName)}, " +
+                            $"sampleRate={sampleRate}Hz, attempt={attemptIndex + 1}");
+                        attemptClip = Microphone.Start(deviceName, false, Mathf.Max(1, clipLengthSeconds), sampleRate);
+                        if (attemptClip == null)
+                        {
+                            if (!attemptedOutputRecovery &&
+                                RuntimeAudioRecovery.TryRecoverOutputDevice("[Backend]", out string recoveryDetails))
+                            {
+                                attemptedOutputRecovery = true;
+                                Debug.LogWarning(
+                                    $"[Backend] Microphone.Start returned null for {FormatDeviceName(deviceName)} at {sampleRate}Hz. " +
+                                    $"Retrying after Unity audio recovery. {recoveryDetails}");
+                                await Task.Delay(220);
+                                continue;
+                            }
+
+                            break;
+                        }
+
+                        bool microphoneReady = await WaitForMicrophoneReadyAsync(deviceName);
+                        if (microphoneReady)
+                        {
+                            recordedClip = attemptClip;
+                            activeRecordingSampleRate = sampleRate;
+                            return true;
+                        }
+
+                        Debug.LogWarning(
+                            $"[Backend] Microphone start timed out. Device={FormatDeviceName(deviceName)}, sampleRate={sampleRate}Hz, timeout={MicrophoneStartTimeoutSeconds:F1}s");
+                        break;
+                    }
+                    catch (Exception exception)
+                    {
+                        string recoveryDetails = string.Empty;
+                        bool recoveredOutput =
+                            !attemptedOutputRecovery &&
+                            RuntimeAudioRecovery.IsOutputDeviceInitializationFailure(exception) &&
+                            RuntimeAudioRecovery.TryRecoverOutputDevice("[Backend]", out recoveryDetails);
+
+                        Debug.LogWarning(
+                            $"[Backend] Microphone start attempt failed. Device={FormatDeviceName(deviceName)}, sampleRate={sampleRate}Hz. {exception.Message}" +
+                            (recoveredOutput ? $" Retrying after Unity audio recovery. {recoveryDetails}" : string.Empty));
+
+                        if (recoveredOutput)
+                        {
+                            attemptedOutputRecovery = true;
+                            await Task.Delay(220);
+                            continue;
+                        }
+                    }
+                    finally
+                    {
+                        if (recordedClip != attemptClip)
+                        {
+                            TryStopMicrophone(deviceName);
+                        }
+                    }
+
+                    break;
+                }
+
+                await Task.Delay(80);
+            }
+
+            recordedClip = null;
+            return false;
+        }
+
+        private async Task<bool> WaitForMicrophoneReadyAsync(string deviceName)
+        {
+            float deadline = Time.realtimeSinceStartup + MicrophoneStartTimeoutSeconds;
+            while (Time.realtimeSinceStartup < deadline)
+            {
+                int position = Microphone.GetPosition(deviceName);
+                if (position > 0)
+                {
+                    return true;
+                }
+
+                await Task.Delay(10);
+            }
+
+            return false;
+        }
+
+        private void TryStopMicrophone(string deviceName)
+        {
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(deviceName))
+                {
+                    Microphone.End(deviceName);
+                }
+            }
+            catch (Exception exception)
+            {
+                Debug.LogWarning($"[Backend] Failed to stop microphone {FormatDeviceName(deviceName)} cleanly. {exception.Message}");
+            }
+        }
+
+        private int GetRecordedSampleCount(string deviceName, AudioClip clip)
+        {
+            if (clip == null)
+            {
+                return 0;
+            }
+
+            int microphonePosition = Microphone.GetPosition(deviceName);
+            if (microphonePosition > 0)
+            {
+                return Mathf.Min(microphonePosition, clip.samples);
+            }
+
+            return clip.samples;
+        }
+
+        private byte[] AudioClipToWav(AudioClip clip, int sampleFrames)
+        {
+            return AudioClipToWav(clip, 0, sampleFrames);
+        }
+
+        private byte[] AudioClipToWav(AudioClip clip, int startFrame, int sampleFrames)
+        {
+            using (MemoryStream stream = new MemoryStream())
+            {
+                int sourceChannels = Mathf.Max(1, clip.channels);
+                int sampleRate = clip.frequency;
+                int clampedStartFrame = Mathf.Clamp(startFrame, 0, Mathf.Max(0, clip.samples - 1));
+                int frameCount = Mathf.Clamp(sampleFrames, 1, clip.samples - clampedStartFrame);
+                float[] interleavedSamples = new float[frameCount * sourceChannels];
+                clip.GetData(interleavedSamples, clampedStartFrame);
+                float[] monoSamples = ConvertToMono(interleavedSamples, frameCount, sourceChannels);
+                monoSamples = ApplySpeechCaptureGain(monoSamples, out float appliedGain);
+                lastAppliedRecordingGain = appliedGain;
+
+                WriteWavHeader(stream, 1, sampleRate, monoSamples);
+                return stream.ToArray();
+            }
+        }
+
+        private float[] ConvertToMono(float[] interleavedSamples, int frameCount, int channels)
+        {
+            if (channels <= 1)
+            {
+                return interleavedSamples;
+            }
+
+            float[] monoSamples = new float[frameCount];
+            for (int frame = 0; frame < frameCount; frame++)
+            {
+                float sum = 0f;
+                int sampleOffset = frame * channels;
+                for (int channel = 0; channel < channels; channel++)
+                {
+                    sum += interleavedSamples[sampleOffset + channel];
+                }
+
+                monoSamples[frame] = sum / channels;
+            }
+
+            return monoSamples;
+        }
+
+        private void WriteWavHeader(MemoryStream stream, int channels, int sampleRate, float[] samples)
+        {
+            int bitsPerSample = 16;
+            int byteRate = sampleRate * channels * bitsPerSample / 8;
+            int blockAlign = channels * bitsPerSample / 8;
+            int dataSize = samples.Length * bitsPerSample / 8;
+
+            WriteString(stream, "RIFF");
+            WriteInt(stream, 36 + dataSize);
+            WriteString(stream, "WAVE");
+
+            WriteString(stream, "fmt ");
+            WriteInt(stream, 16);
+            WriteShort(stream, 1);
+            WriteShort(stream, (short)channels);
+            WriteInt(stream, sampleRate);
+            WriteInt(stream, byteRate);
+            WriteShort(stream, (short)blockAlign);
+            WriteShort(stream, (short)bitsPerSample);
+
+            WriteString(stream, "data");
+            WriteInt(stream, dataSize);
+
+            foreach (float sample in samples)
+            {
+                short value = (short)(sample * short.MaxValue);
+                WriteShort(stream, value);
+            }
+        }
+
+        private AudioLevelStats AnalyzeWavLevels(byte[] wavData)
+        {
+            if (wavData == null || wavData.Length <= 44)
+            {
+                return default;
+            }
+
+            int sampleCount = (wavData.Length - 44) / 2;
+            if (sampleCount <= 0)
+            {
+                return default;
+            }
+
+            short peakSample = 0;
+            double sumSquares = 0d;
+            for (int index = 44; index + 1 < wavData.Length; index += 2)
+            {
+                short sample = BitConverter.ToInt16(wavData, index);
+                int absoluteSample = Math.Abs((int)sample);
+                if (absoluteSample > peakSample)
+                {
+                    peakSample = (short)Math.Min(absoluteSample, short.MaxValue);
+                }
+
+                sumSquares += sample * (double)sample;
+            }
+
+            return new AudioLevelStats
+            {
+                Peak = peakSample / (float)short.MaxValue,
+                Rms = Mathf.Sqrt((float)(sumSquares / sampleCount)) / short.MaxValue
+            };
+        }
+
+        private bool ShouldRejectTransientCapturedRecording(AudioLevelStats audioStats, float recordedSeconds)
+        {
+            if (recordedSeconds <= 0f)
+            {
+                return true;
+            }
+
+            if (recordedSeconds <= VeryShortTransientRejectDurationSeconds)
+            {
+                return audioStats.Peak <= VeryShortTransientRejectMaxPeak &&
+                       audioStats.Rms <= VeryShortTransientRejectMaxRms;
+            }
+
+            if (recordedSeconds > ShortTransientRejectDurationSeconds)
+            {
+                return false;
+            }
+
+            return audioStats.Peak >= ShortTransientRejectMinPeak &&
+                   audioStats.PeakToRmsRatio >= ShortTransientRejectPeakToRmsRatio;
+        }
+
+        private AudioLevelStats AnalyzeSampleLevels(float[] interleavedSamples, int frameCount, int channels)
+        {
+            if (interleavedSamples == null || interleavedSamples.Length == 0 || frameCount <= 0)
+            {
+                return default;
+            }
+
+            float[] monoSamples = ConvertToMono(interleavedSamples, frameCount, Mathf.Max(1, channels));
+            int sampleCount = Mathf.Min(frameCount, monoSamples.Length);
+            if (sampleCount <= 0)
+            {
+                return default;
+            }
+
+            float peak = 0f;
+            double sumSquares = 0d;
+            for (int index = 0; index < sampleCount; index++)
+            {
+                float sample = monoSamples[index];
+                float absoluteSample = Mathf.Abs(sample);
+                if (absoluteSample > peak)
+                {
+                    peak = absoluteSample;
+                }
+
+                sumSquares += sample * sample;
+            }
+
+            return new AudioLevelStats
+            {
+                Peak = peak,
+                Rms = Mathf.Sqrt((float)(sumSquares / sampleCount))
+            };
+        }
+
+        private float[] ApplySpeechCaptureGain(float[] monoSamples, out float appliedGain)
+        {
+            appliedGain = 1f;
+            if (monoSamples == null || monoSamples.Length == 0)
+            {
+                return monoSamples;
+            }
+
+            AudioLevelStats stats = AnalyzeMonoSampleLevels(monoSamples);
+            if (stats.Peak <= 0.0005f)
+            {
+                return monoSamples;
+            }
+
+            float targetPeak = stats.Peak < StableSpeechAutoGainVeryQuietPeak
+                ? 0.92f
+                : StableSpeechAutoGainTargetPeak;
+            float desiredGain = Mathf.Clamp(targetPeak / Mathf.Max(stats.Peak, 0.0001f), 1f, StableSpeechAutoGainMax);
+            if (desiredGain < StableSpeechAutoGainMinChange)
+            {
+                return monoSamples;
+            }
+
+            float[] boostedSamples = new float[monoSamples.Length];
+            for (int index = 0; index < monoSamples.Length; index++)
+            {
+                boostedSamples[index] = Mathf.Clamp(monoSamples[index] * desiredGain, -1f, 1f);
+            }
+
+            appliedGain = desiredGain;
+            return boostedSamples;
+        }
+
+        private AudioLevelStats AnalyzeMonoSampleLevels(float[] monoSamples)
+        {
+            if (monoSamples == null || monoSamples.Length == 0)
+            {
+                return default;
+            }
+
+            float peak = 0f;
+            double sumSquares = 0d;
+            for (int index = 0; index < monoSamples.Length; index++)
+            {
+                float sample = monoSamples[index];
+                float absoluteSample = Mathf.Abs(sample);
+                if (absoluteSample > peak)
+                {
+                    peak = absoluteSample;
+                }
+
+                sumSquares += sample * sample;
+            }
+
+            return new AudioLevelStats
+            {
+                Peak = peak,
+                Rms = Mathf.Sqrt((float)(sumSquares / monoSamples.Length))
+            };
+        }
+
+        private void TryDumpRecentRecording(byte[] wavData)
+        {
+            if (!dumpRecentRecordingInDebugBuilds || wavData == null || wavData.Length == 0)
+            {
+                return;
+            }
+
+            if (!Application.isEditor && !Debug.isDebugBuild)
+            {
+                return;
+            }
+
+            try
+            {
+                string dumpDirectory = Application.isEditor
+                    ? Path.GetFullPath(Path.Combine(Application.dataPath, "..", "Logs"))
+                    : Path.Combine(Application.persistentDataPath, "Logs");
+
+                Directory.CreateDirectory(dumpDirectory);
+                string dumpPath = Path.Combine(dumpDirectory, "last_microphone.wav");
+                File.WriteAllBytes(dumpPath, wavData);
+                Debug.Log($"[Backend] Saved recent recording to {dumpPath}");
+            }
+            catch (Exception exception)
+            {
+                Debug.LogWarning($"[Backend] Failed to dump recent recording. {exception.Message}");
+            }
+        }
+
+        private string FormatDeviceName(string deviceName)
+        {
+            return string.IsNullOrWhiteSpace(deviceName) ? "<default>" : deviceName;
+        }
+
+        private void WriteString(Stream stream, string value)
+        {
+            byte[] bytes = System.Text.Encoding.ASCII.GetBytes(value);
+            stream.Write(bytes, 0, bytes.Length);
+        }
+
+        private void WriteInt(Stream stream, int value)
+        {
+            stream.Write(BitConverter.GetBytes(value), 0, 4);
+        }
+
+        private void WriteShort(Stream stream, short value)
+        {
+            stream.Write(BitConverter.GetBytes(value), 0, 2);
+        }
+
+        private void OnDestroy()
+        {
+            if (instance == this && settings != null && settings.UseEmbeddedBackend)
+            {
+                BackendProcessHost.Shared.Stop();
+            }
+
+            if (instance == this)
+            {
+                instance = null;
+            }
+        }
+
+        private void OnApplicationQuit()
+        {
+            if (settings != null && settings.UseEmbeddedBackend)
+            {
+                BackendProcessHost.Shared.Stop();
+            }
+        }
+
+        [Serializable]
+        private class STTResponse
+        {
+            public bool success;
+            public string text;
+            public string error;
+            public string code;
+            public string stt_provider;
+            public string stt_fallback_provider;
+            public SttDiagnostics diagnostics;
+        }
+
+        [Serializable]
+        private class OneShotResponse
+        {
+            public bool success;
+            public string text;
+            public string response;
+            public CommandInfo[] commands;
+            public string error;
+            public string code;
+            public string model_id;
+            public string model_name;
+            public string thread_id;
+            public string stt_provider;
+            public string stt_fallback_provider;
+            public SttDiagnostics diagnostics;
+            public TtsPayload tts;
+        }
+
+        [Serializable]
+        private class TtsResponse
+        {
+            public bool success;
+            public string error;
+            public string code;
+            public string audio_base64;
+            public string audio_format;
+            public float duration_seconds;
+            public string lip_sync;
+            public string lip_sync_format;
+            public string thread_id;
+            public string voice;
+        }
+
+        [Serializable]
+        private class TtsPayload
+        {
+            public string audio_base64;
+            public string audio_format;
+            public float duration_seconds;
+            public string lip_sync;
+            public string lip_sync_format;
+        }
+
+        [Serializable]
+        private class ErrorResponse
+        {
+            public bool success;
+            public string error;
+            public string code;
+        }
+
+        private sealed class RequestErrorInfo
+        {
+            public RequestErrorInfo(string message, string backendError, string code)
+            {
+                Message = message;
+                BackendError = backendError;
+                Code = code;
+            }
+
+            public string Message { get; }
+            public string BackendError { get; }
+            public string Code { get; }
+        }
+
+        private sealed class ChatAttemptResult
+        {
+            public UnityWebRequest Request { get; private set; }
+            public RequestErrorInfo ErrorInfo { get; private set; }
+            public string Response { get; private set; }
+            public AssistantReply Reply { get; private set; }
+            public long ElapsedMilliseconds { get; private set; }
+            public bool Success { get; private set; }
+
+            public static ChatAttemptResult SuccessResult(UnityWebRequest request, string response, AssistantReply reply, long elapsedMilliseconds)
+            {
+                return new ChatAttemptResult
+                {
+                    Request = request,
+                    Response = response,
+                    Reply = reply,
+                    ElapsedMilliseconds = elapsedMilliseconds,
+                    Success = true,
+                };
+            }
+
+            public static ChatAttemptResult FailureResult(UnityWebRequest request, RequestErrorInfo errorInfo, long elapsedMilliseconds)
+            {
+                return new ChatAttemptResult
+                {
+                    Request = request,
+                    ErrorInfo = errorInfo,
+                    ElapsedMilliseconds = elapsedMilliseconds,
+                    Success = false,
+                };
+            }
+        }
+
+        private struct AudioLevelStats
+        {
+            public float Peak;
+            public float Rms;
+            public float PeakToRmsRatio => Peak / Mathf.Max(Rms, 0.0001f);
+        }
+
+        [Serializable]
+        private class ChatRequest
+        {
+            public string message;
+            public string modelId;
+            public string threadId;
+            public string includeTts;
+        }
+
+        [Serializable]
+        private class TtsRequest
+        {
+            public string text;
+            public string threadId;
+            public string responseMode;
+        }
+
+        [Serializable]
+        private class ChatResponse
+        {
+            public bool success;
+            public string response;
+            public CommandInfo[] commands;
+            public string error;
+            public string code;
+            public string model_id;
+            public string model_name;
+            public string thread_id;
+            public TtsPayload tts;
+        }
+
+        [Serializable]
+        private class TtsStreamEvent
+        {
+            public string type;
+            public string text;
+            public string error;
+            public int chunk_index;
+            public int chunk_total;
+            public bool is_final;
+            public TtsPayload tts;
+        }
+
+        [Serializable]
+        private class CommandInfo
+        {
+            public string type;
+            public string value;
+            public bool success;
+            public string output;
+            public bool blocked;
+            public bool requires_confirmation;
+            public bool approved;
+            public bool executed;
+            public bool queued;
+            public string request_id;
+            public int expires_at_unix;
+        }
+
+        [Serializable]
+        private class CommandRequest
+        {
+            public string command;
+        }
+
+        [Serializable]
+        private class CommandResponse
+        {
+            public bool success;
+            public string output;
+            public string error;
+        }
+
+        [Serializable]
+        private class PendingCommandRequest
+        {
+            public string requestId;
+        }
+
+        [Serializable]
+        private class PendingCommandResponse
+        {
+            public bool success;
+            public string request_id;
+            public string command;
+            public bool approved;
+            public bool executed;
+            public string output;
+            public string error;
+            public string message;
+        }
+
+        private sealed class BufferedAssistantStream
+        {
+            public readonly object SyncRoot = new object();
+            public readonly List<AssistantReply> PendingReplies = new List<AssistantReply>();
+            public bool Acknowledged;
+            public bool Completed;
+            public DateTime LastTouchedUtc;
+        }
+
+        [Serializable]
+        private class InitResponse
+        {
+            public bool success;
+            public string error;
+            public PanelBootstrapResult panel_state;
+        }
+
+        [Serializable]
+        private class PanelCommandRequest
+        {
+            public string command;
+            public string panel;
+            public string section;
+            public string mode;
+            public string thread_id;
+            public string preset_id;
+            public string task_id;
+        }
+
+        [Serializable]
+        private class ControlIntentRequest
+        {
+            public string text;
+        }
+
+        [Serializable]
+        private class AvatarPresetCatalogResult
+        {
+            public bool success;
+            public string error;
+            public string current_avatar_preset_id;
+            public AvatarPresetOptionData[] presets;
+        }
+
+        [Serializable]
+        private class AvatarPresetApplyResult
+        {
+            public bool success;
+            public string error;
+            public AvatarPresetOptionData preset;
+            public PanelBootstrapResult state;
+        }
+
+        [Serializable]
+        private class HealthResponse
+        {
+            public string status;
+            public bool ready;
+            public bool chat_configured;
+            public bool config_exists;
+            public string configuration_error;
+            public string config_path;
+            public string chat_model;
+            public string chat_model_id;
+            public string chat_model_name;
+            public string agent_model_id;
+            public string agent_model_name;
+            public int available_chat_models;
+            public string whisper_model;
+            public string stt_provider;
+            public string stt_fallback_provider;
+            public bool agent_enabled;
+            public bool agent_available;
+            public bool agent_dependencies_installed;
+            public string agent_reason;
+            public int pending_agent_confirmations;
+            public SttDiagnostics last_stt_diagnostics;
+        }
+
+        [Serializable]
+        private class SttDiagnostics
+        {
+            public string provider;
+            public string fallback_provider;
+            public bool fallback_used;
+            public int input_sample_rate;
+            public int output_sample_rate;
+            public int channels;
+            public int sample_width;
+            public int sample_count;
+            public float duration_seconds;
+            public float peak;
+            public float rms;
+            public float applied_gain;
+        }
+    }
+}

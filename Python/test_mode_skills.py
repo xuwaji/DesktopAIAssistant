@@ -2,6 +2,7 @@ import unittest
 
 from mode_skills import (
     classify_tool_action,
+    infer_chat_light_actions,
     normalize_mode,
     resolve_route_strategy,
     select_active_skill_ids,
@@ -22,6 +23,7 @@ class ModeSkillsTests(unittest.TestCase):
         skills = select_active_skill_ids("帮我打开这个文件夹并搜索日志", "chat")
         self.assertIn("general-assistant", skills)
         self.assertIn("desktop-execute-safe", skills)
+        self.assertNotIn("code-explain", skills)
 
     def test_coding_mode_avoids_review_and_planning_overlap(self) -> None:
         skills = select_active_skill_ids("请帮我 review 这个重构方案并做代码审查", "coding")
@@ -42,6 +44,24 @@ class ModeSkillsTests(unittest.TestCase):
         url = classify_tool_action("url", "https://example.com", "chat")
         self.assertEqual(url["strategy"], "direct")
         self.assertTrue(url["allow_direct"])
+
+        search = classify_tool_action("search", "日志", "chat")
+        self.assertEqual(search["strategy"], "direct")
+        self.assertTrue(search["allow_direct"])
+
+    def test_infer_chat_light_actions_extracts_open_and_search(self) -> None:
+        actions = infer_chat_light_actions("帮我打开 VS Code 并搜索 error 日志")
+        self.assertEqual(
+            actions,
+            [
+                {"type": "open", "value": "VS Code"},
+                {"type": "search", "value": "error 日志"},
+            ],
+        )
+
+    def test_infer_chat_light_actions_extracts_url(self) -> None:
+        actions = infer_chat_light_actions("打开这个链接 https://example.com/docs")
+        self.assertEqual(actions, [{"type": "url", "value": "https://example.com/docs"}])
 
 
 if __name__ == "__main__":

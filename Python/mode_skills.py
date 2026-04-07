@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
@@ -357,6 +358,54 @@ DANGEROUS_OPEN_KEYWORDS = (
     "命令行",
 )
 
+DESKTOP_ACTION_HINT_KEYWORDS = (
+    "打开",
+    "启动",
+    "运行",
+    "open",
+    "launch",
+    "run",
+    "搜索",
+    "查找",
+    "search",
+    "find",
+    "网址",
+    "链接",
+    "url",
+    "link",
+    "网站",
+    "网页",
+    "文件夹",
+    "目录",
+    "folder",
+)
+
+CHAT_LIGHT_WORKFLOW_MAX_ACTIONS = 2
+URL_PATTERN = re.compile(r"https?://[^\s\]\)）>}]+", re.IGNORECASE)
+WINDOWS_PATH_PATTERN = re.compile(r"[A-Za-z]:\\(?:[^\\/:*?\"<>|\r\n]+\\)*[^\\/:*?\"<>|\r\n]*")
+SEARCH_CLAUSE_PATTERNS = (
+    re.compile(r"(?:搜索|查找|找)\s*(?:一下|下)?\s*(.+)", re.IGNORECASE),
+    re.compile(r"(?:search|find)\s+(.+)", re.IGNORECASE),
+)
+OPEN_CLAUSE_PATTERNS = (
+    re.compile(r"(?:打开|启动|运行)\s*(.+)", re.IGNORECASE),
+    re.compile(r"(?:open|launch|run)\s+(.+)", re.IGNORECASE),
+)
+ACTION_SPLIT_PATTERN = re.compile(r"\s*(?:并且|并|然后|再|and then|then|and)\s*|[，,。；;!?！？]")
+GENERIC_OPEN_TARGETS = {
+    "文件",
+    "文件夹",
+    "目录",
+    "folder",
+    "file",
+    "app",
+    "application",
+    "程序",
+    "软件",
+    "这个",
+    "那个",
+}
+
 
 def normalize_mode(value: Optional[str], default: str = "chat") -> str:
     normalized = str(value or "").strip().lower()
@@ -378,6 +427,88 @@ def _count_keyword_hits(text: str, keywords: Sequence[str]) -> int:
         if normalized_keyword and normalized_keyword in text:
             total += 1
     return total
+
+
+def _trim_action_clause(value: str) -> str:
+    cleaned = ACTION_SPLIT_PATTERN.split(str(value or "").strip(), maxsplit=1)[0]
+    return cleaned.strip()
+
+
+def _clean_action_target(value: str) -> str:
+    cleaned = _trim_action_clause(value)
+    cleaned = re.sub(r"^(?:请|帮我|帮忙|给我|把|先|再|一下|下)\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*(?:好吗|谢谢|吧|呢)$", "", cleaned, flags=re.IGNORECASE)
+    return cleaned.strip(" \t\r\n\"'“”‘’()[]")
+
+
+def _extract_search_query(text: str) -> str:
+    for pattern in SEARCH_CLAUSE_PATTERNS:
+        match = pattern.search(text)
+        if not match:
+            continue
+
+        candidate = _clean_action_target(match.group(1))
+        if candidate:
+            return candidate
+
+    return ""
+
+
+def _extract_open_target(text: str) -> str:
+    for pattern in OPEN_CLAUSE_PATTERNS:
+        match = pattern.search(text)
+        if not match:
+            continue
+
+        candidate = _clean_action_target(match.group(1))
+        if candidate and candidate.lower() not in GENERIC_OPEN_TARGETS:
+            return candidate
+
+    return ""
+
+
+def infer_chat_light_actions(user_message: str) -> List[Dict[str, str]]:
+    text = str(user_message or "").strip()
+    if not text:
+        return []
+
+    lowered_text = text.lower()
+    actions: List[Dict[str, str]] = []
+    seen = set()
+
+    def add_action(action_type: str, value: str) -> None:
+        normalized_value = _clean_action_target(value)
+        if not normalized_value:
+            return
+
+        dedupe_key = (action_type, normalized_value.lower())
+        if dedupe_key in seen:
+            return
+
+        seen.add(dedupe_key)
+        actions.append({"type": action_type, "value": normalized_value})
+
+    if URL_PATTERN.search(text):
+        for match in URL_PATTERN.finditer(text):
+            add_action("url", match.group(0).rstrip("，。,.!?！？"))
+
+    has_folder_intent = any(keyword in lowered_text for keyword in ("文件夹", "目录", "folder"))
+    has_open_intent = any(keyword in lowered_text for keyword in ("打开", "启动", "运行", "open", "launch", "run"))
+    if has_open_intent:
+        for match in WINDOWS_PATH_PATTERN.finditer(text):
+            add_action("folder" if has_folder_intent else "open", match.group(0))
+
+    if has_open_intent:
+        open_target = _extract_open_target(text)
+        if open_target and not URL_PATTERN.search(open_target) and not WINDOWS_PATH_PATTERN.search(open_target):
+            add_action("open", open_target)
+
+    if any(keyword in lowered_text for keyword in ("搜索", "查找", "search", "find")):
+        search_query = _extract_search_query(text)
+        if search_query:
+            add_action("search", search_query)
+
+    return actions[:CHAT_LIGHT_WORKFLOW_MAX_ACTIONS]
 
 
 def looks_like_code_request(user_message: str) -> bool:
@@ -411,6 +542,8 @@ def select_active_skill_ids(user_message: str, mode: Optional[str]) -> List[str]
         skill_config = SKILL_LIBRARY.get(skill_id, {})
         keywords = tuple(skill_config.get("keywords", ()) or ())
         score = _count_keyword_hits(text, keywords)
+        if normalized_mode == "chat" and skill_id == "desktop-execute-safe" and score > 0:
+            score += _count_keyword_hits(text, DESKTOP_ACTION_HINT_KEYWORDS)
         if score <= 0:
             continue
         scored_candidates.append((score, skill_id))
@@ -561,6 +694,16 @@ def classify_tool_action(command_type: str, value: str, mode: Optional[str]) -> 
             "allow_direct": True,
             "requires_confirmation": False,
             "reason": "opening folders is treated as a low-risk one-step action",
+        }
+
+    if normalized_type == "search":
+        return {
+            "mode": normalized_mode,
+            "risk": "low",
+            "strategy": "direct",
+            "allow_direct": True,
+            "requires_confirmation": False,
+            "reason": "searching files is treated as a low-risk read-only action",
         }
 
     return {
