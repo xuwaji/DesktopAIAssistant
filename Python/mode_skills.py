@@ -13,13 +13,13 @@ LEGACY_MODE_ALIASES = {
 MODE_SKILL_ALLOWLISTS: Dict[str, Tuple[str, ...]] = {
     "chat": (
         "general-assistant",
-        "desktop-execute-safe",
         "code-explain",
         "error-analysis",
         "learning-style",
         "memory-manager",
     ),
     "coding": (
+        "desktop-execute-safe",
         "code-explain",
         "error-analysis",
         "code-review",
@@ -56,7 +56,7 @@ SKILL_LIBRARY: Dict[str, Dict[str, Any]] = {
     },
     "desktop-execute-safe": {
         "kind": "special",
-        "modes": {"chat"},
+        "modes": {"coding"},
         "keywords": (
             "打开",
             "启动",
@@ -250,12 +250,14 @@ MODE_SYSTEM_PROMPTS = {
     ),
     "chat": (
         "You are in chat mode for a desktop pet assistant. Balance warmth with usefulness. "
-        "You may use lightweight skill guidance and low-risk or read-only help when needed, "
-        "but avoid turning casual requests into heavy engineering workflows."
+        "You may use lightweight skill guidance and read-only help when needed, "
+        "but do not execute desktop/system actions or imply that they already happened. "
+        "If the user wants to open apps, links, folders, or run desktop actions, tell them that capability is only available in coding mode."
     ),
     "coding": (
         "You are in coding mode for a desktop pet assistant. Be structured, precise, and engineering-oriented. "
-        "Prefer workflow-style reasoning, make assumptions explicit, and keep the speech-bubble summary short while the detailed answer can stay comprehensive."
+        "Prefer workflow-style reasoning, make assumptions explicit, and keep the speech-bubble summary short while the detailed answer can stay comprehensive. "
+        "Desktop/system actions may be used here only under the surrounding risk policy."
     ),
 }
 
@@ -542,7 +544,7 @@ def select_active_skill_ids(user_message: str, mode: Optional[str]) -> List[str]
         skill_config = SKILL_LIBRARY.get(skill_id, {})
         keywords = tuple(skill_config.get("keywords", ()) or ())
         score = _count_keyword_hits(text, keywords)
-        if normalized_mode == "chat" and skill_id == "desktop-execute-safe" and score > 0:
+        if normalized_mode == "coding" and skill_id == "desktop-execute-safe" and score > 0:
             score += _count_keyword_hits(text, DESKTOP_ACTION_HINT_KEYWORDS)
         if score <= 0:
             continue
@@ -582,6 +584,11 @@ def build_mode_system_messages(user_message: str, mode: Optional[str], active_sk
             "In chat mode, lightweight code explanation is allowed, but avoid turning this into a large refactor or long implementation plan unless the user asks for deeper engineering help."
         )
 
+    if normalized_mode == "chat" and _count_keyword_hits(str(user_message or "").strip().lower(), DESKTOP_ACTION_HINT_KEYWORDS) > 0:
+        messages.append(
+            "In chat mode, do not emit tool tags such as [OPEN], [URL], [FOLDER], [SEARCH], or [CMD], and do not claim that a desktop/system action already ran. Politely explain that desktop actions are only available in coding mode."
+        )
+
     if normalized_mode == "coding":
         messages.append(
             "In coding mode, summarize key conclusions briefly for the pet bubble, but keep enough structure in the main answer for planning, review, or implementation work."
@@ -616,8 +623,6 @@ def resolve_route_strategy(user_message: str, mode: Optional[str], active_skill_
         return "companion_direct"
     if normalized_mode == "coding":
         return "coding_runtime" if should_use_coding_agent_runtime(user_message, normalized_mode, active_skill_ids) else "coding_augmented_chat"
-    if "desktop-execute-safe" in active_skill_ids:
-        return "chat_light_workflow"
     return "chat_augmented"
 
 
@@ -662,6 +667,16 @@ def classify_tool_action(command_type: str, value: str, mode: Optional[str]) -> 
             "allow_direct": False,
             "requires_confirmation": True,
             "reason": "shell commands always require confirmation in chat/coding modes",
+        }
+
+    if normalized_mode == "chat" and normalized_type in {"open", "url", "folder", "search"}:
+        return {
+            "mode": normalized_mode,
+            "risk": "blocked",
+            "strategy": "blocked",
+            "allow_direct": False,
+            "requires_confirmation": False,
+            "reason": "desktop/system actions are only available in coding mode",
         }
 
     if normalized_type == "url":
