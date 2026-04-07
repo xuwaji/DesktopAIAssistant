@@ -2233,6 +2233,17 @@ namespace DesktopAI
                    command.output.StartsWith("Queued ", StringComparison.OrdinalIgnoreCase);
         }
 
+        private static bool IsRemoteQueueFailure(CommandInfo command)
+        {
+            if (command == null || command.success)
+            {
+                return false;
+            }
+
+            return !string.IsNullOrWhiteSpace(command.output) &&
+                   command.output.IndexOf("Failed to queue", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
         private static bool IsLocallyRunnableSafeCommand(CommandInfo command)
         {
             if (command == null || string.IsNullOrWhiteSpace(command.value))
@@ -2249,21 +2260,30 @@ namespace DesktopAI
                    normalizedType == "search";
         }
 
+        private static bool ShouldTryLocalSafeCommandFallback(CommandInfo command)
+        {
+            return IsLocallyRunnableSafeCommand(command) &&
+                   (IsQueuedCommand(command) || IsRemoteQueueFailure(command));
+        }
+
         private async Task<bool> TryExecuteQueuedSafeCommandLocallyAsync(CommandInfo command)
         {
-            if (!IsRemoteBackendMode() || !IsQueuedCommand(command) || !IsLocallyRunnableSafeCommand(command))
+            if (!IsRemoteBackendMode() || !ShouldTryLocalSafeCommandFallback(command))
             {
                 return false;
             }
 
             (bool success, string output) = await ExecuteSafeCommandLocallyAsync(command);
+            string remoteOutput = string.IsNullOrWhiteSpace(command.output)
+                ? (IsQueuedCommand(command) ? "远端仅返回了排队结果。" : "远端执行链路未能完成。")
+                : command.output;
+
             if (success)
             {
-                OnCommandExecuted?.Invoke($"本机已执行 {command.type}: {command.value} -> {output}");
+                OnCommandExecuted?.Invoke($"本机兜底已执行 {command.type}: {command.value} -> {output} | 远端: {remoteOutput}");
             }
             else
             {
-                string remoteOutput = string.IsNullOrWhiteSpace(command.output) ? "远端仅返回了排队结果。" : command.output;
                 OnCommandExecuted?.Invoke($"{command.type}: {command.value} -> {remoteOutput} | 本机补执行失败: {output}");
             }
 
@@ -2293,34 +2313,242 @@ namespace DesktopAI
 
         private static Task<(bool success, string output)> OpenApplicationLocallyAsync(string appName)
         {
+            string normalizedAppName = string.IsNullOrWhiteSpace(appName) ? string.Empty : appName.Trim();
+            if (string.IsNullOrWhiteSpace(normalizedAppName))
+            {
+                return Task.FromResult((false, "应用名称不能为空"));
+            }
+
+            if (TryStartShellTarget(normalizedAppName, out string directOutput))
+            {
+                return Task.FromResult((true, directOutput));
+            }
+
+            string resolvedTarget = TryResolveLocalApplicationTarget(normalizedAppName);
+            if (!string.IsNullOrWhiteSpace(resolvedTarget) && TryStartShellTarget(resolvedTarget, out string resolvedOutput))
+            {
+                return Task.FromResult((true, $"{resolvedOutput} (匹配: {Path.GetFileName(resolvedTarget)})"));
+            }
+
+            if (TryStartCommandShell(normalizedAppName, out string shellOutput))
+            {
+                return Task.FromResult((true, shellOutput));
+            }
+
+            return Task.FromResult((false, $"无法打开: {normalizedAppName}"));
+        }
+
+        private static bool TryStartShellTarget(string target, out string output)
+        {
             try
             {
                 Process.Start(new ProcessStartInfo
                 {
-                    FileName = appName,
+                    FileName = target,
                     UseShellExecute = true
                 });
+                output = $"已打开: {target}";
+                return true;
+            }
+            catch (Exception exception)
+            {
+                output = exception.Message;
+                return false;
+            }
+        }
 
-                return Task.FromResult((true, $"已打开: {appName}"));
+        private static bool TryStartCommandShell(string target, out string output)
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = "cmd.exe",
+                    Arguments = $"/c start \"\" \"{target}\"",
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                });
+                output = $"已尝试打开: {target}";
+                return true;
+            }
+            catch (Exception exception)
+            {
+                output = exception.Message;
+                return false;
+            }
+        }
+
+        private static string TryResolveLocalApplicationTarget(string appName)
+        {
+            HashSet<string> tokens = BuildApplicationSearchTokens(appName);
+            if (tokens.Count == 0)
+            {
+                return string.Empty;
+            }
+
+            string[] roots =
+            {
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.StartMenu), "Programs"),
+                Environment.GetFolderPath(Environment.SpecialFolder.Programs),
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms),
+                Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory),
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            };
+
+            foreach (string root in roots)
+            {
+                if (TryFindApplicationTargetInDirectory(root, tokens, depthRemaining: 4, out string matchPath))
+                {
+                    return matchPath;
+                }
+            }
+
+            return string.Empty;
+        }
+
+        private static HashSet<string> BuildApplicationSearchTokens(string appName)
+        {
+            var tokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            void AddToken(string candidate)
+            {
+                string compact = CompactApplicationToken(candidate);
+                if (!string.IsNullOrWhiteSpace(compact))
+                {
+                    tokens.Add(compact);
+                }
+            }
+
+            string normalized = string.IsNullOrWhiteSpace(appName) ? string.Empty : appName.Trim();
+            AddToken(normalized);
+            AddToken(Path.GetFileNameWithoutExtension(normalized));
+
+            string lowered = normalized.ToLowerInvariant();
+            if (lowered.Contains("qq音乐") || lowered.Contains("qqmusic") || lowered.Contains("qq music"))
+            {
+                AddToken("QQMusic");
+                AddToken("QQMusic.exe");
+            }
+
+            if (lowered.Contains("微信") || lowered.Contains("wechat"))
+            {
+                AddToken("WeChat");
+                AddToken("Weixin");
+            }
+
+            if (lowered.Contains("网易云音乐") || lowered.Contains("cloudmusic"))
+            {
+                AddToken("CloudMusic");
+            }
+
+            if (lowered.Contains("vscode") || lowered.Contains("vs code") || lowered.Contains("visual studio code"))
+            {
+                AddToken("Code");
+                AddToken("Code.exe");
+            }
+
+            return tokens;
+        }
+
+        private static string CompactApplicationToken(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                return string.Empty;
+            }
+
+            var builder = new StringBuilder(value.Length);
+            foreach (char character in value)
+            {
+                if (!char.IsWhiteSpace(character) && character != '-' && character != '_' && character != '.')
+                {
+                    builder.Append(char.ToLowerInvariant(character));
+                }
+            }
+
+            return builder.ToString();
+        }
+
+        private static bool TryFindApplicationTargetInDirectory(
+            string rootPath,
+            HashSet<string> tokens,
+            int depthRemaining,
+            out string matchPath)
+        {
+            matchPath = string.Empty;
+            if (string.IsNullOrWhiteSpace(rootPath) || !Directory.Exists(rootPath) || depthRemaining < 0)
+            {
+                return false;
+            }
+
+            try
+            {
+                foreach (string filePath in Directory.EnumerateFiles(rootPath))
+                {
+                    if (IsApplicationCandidateMatch(filePath, tokens))
+                    {
+                        matchPath = filePath;
+                        return true;
+                    }
+                }
             }
             catch
             {
-                try
+                // Ignore inaccessible directories while scanning common application roots.
+            }
+
+            if (depthRemaining == 0)
+            {
+                return false;
+            }
+
+            try
+            {
+                foreach (string directoryPath in Directory.EnumerateDirectories(rootPath))
                 {
-                    Process.Start(new ProcessStartInfo
+                    if (TryFindApplicationTargetInDirectory(directoryPath, tokens, depthRemaining - 1, out matchPath))
                     {
-                        FileName = "cmd.exe",
-                        Arguments = $"/c start \"\" \"{appName}\"",
-                        UseShellExecute = false,
-                        CreateNoWindow = true
-                    });
-                    return Task.FromResult((true, $"已尝试打开: {appName}"));
-                }
-                catch (Exception exception)
-                {
-                    return Task.FromResult((false, $"无法打开: {appName} - {exception.Message}"));
+                        return true;
+                    }
                 }
             }
+            catch
+            {
+                // Ignore inaccessible directories while scanning common application roots.
+            }
+
+            return false;
+        }
+
+        private static bool IsApplicationCandidateMatch(string filePath, HashSet<string> tokens)
+        {
+            string extension = Path.GetExtension(filePath);
+            if (!string.Equals(extension, ".lnk", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(extension, ".exe", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(extension, ".appref-ms", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(extension, ".url", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            string compactFileName = CompactApplicationToken(Path.GetFileNameWithoutExtension(filePath));
+            if (string.IsNullOrWhiteSpace(compactFileName))
+            {
+                return false;
+            }
+
+            foreach (string token in tokens)
+            {
+                if (compactFileName.Contains(token) || token.Contains(compactFileName))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         private static (bool success, string output) OpenUrlLocally(string url)
