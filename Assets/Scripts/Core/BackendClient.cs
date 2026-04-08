@@ -2438,12 +2438,9 @@ namespace DesktopAI
                 return Task.FromResult((true, $"{resolvedOutput} (匹配: {Path.GetFileName(resolvedTarget)})"));
             }
 
-            if (TryStartCommandShell(normalizedAppName, out string shellOutput))
-            {
-                return Task.FromResult((true, shellOutput));
-            }
-
-            return Task.FromResult((false, $"无法打开: {normalizedAppName}"));
+            Debug.LogWarning(
+                $"[Backend] Refused low-confidence app launch request. requested={normalizedAppName}");
+            return Task.FromResult((false, $"未找到高置信应用匹配，为避免误打开其他程序，已取消这次启动：{normalizedAppName}"));
         }
 
         private static bool TryStartShellTarget(string target, out string output)
@@ -2456,27 +2453,6 @@ namespace DesktopAI
                     UseShellExecute = true
                 });
                 output = $"已打开: {target}";
-                return true;
-            }
-            catch (Exception exception)
-            {
-                output = exception.Message;
-                return false;
-            }
-        }
-
-        private static bool TryStartCommandShell(string target, out string output)
-        {
-            try
-            {
-                Process.Start(new ProcessStartInfo
-                {
-                    FileName = "cmd.exe",
-                    Arguments = $"/c start \"\" \"{target}\"",
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                });
-                output = $"已尝试打开: {target}";
                 return true;
             }
             catch (Exception exception)
@@ -2521,7 +2497,14 @@ namespace DesktopAI
 
             if (!string.IsNullOrWhiteSpace(bestMatchPath))
             {
-                return bestMatchPath;
+                int minimumAcceptedScore = GetMinimumAcceptedApplicationMatchScore(appName);
+                if (bestScore >= minimumAcceptedScore)
+                {
+                    return bestMatchPath;
+                }
+
+                Debug.LogWarning(
+                    $"[Backend] Rejected low-confidence application match. requested={appName}, score={bestScore}, threshold={minimumAcceptedScore}, candidate={bestMatchPath}");
             }
 
             return string.Empty;
@@ -2602,6 +2585,13 @@ namespace DesktopAI
                 AddToken("steam");
             }
 
+            if (lowered.Contains("trae"))
+            {
+                AddToken("TraeCN");
+                AddToken("Trae CN");
+                AddToken("Trae");
+            }
+
             return tokens;
         }
 
@@ -2668,6 +2658,11 @@ namespace DesktopAI
             if (IsKnownCloudMusicAlias(compact))
             {
                 return "网易云音乐";
+            }
+
+            if (IsKnownTraeCnAlias(compact))
+            {
+                return "Trae CN";
             }
 
             return normalized;
@@ -2792,6 +2787,34 @@ namespace DesktopAI
             }
 
             return false;
+        }
+
+        private static bool IsKnownTraeCnAlias(string compact)
+        {
+            if (string.IsNullOrWhiteSpace(compact))
+            {
+                return false;
+            }
+
+            string[] exactAliases =
+            {
+                "traecn",
+                "trae",
+                "trae中国",
+                "traecn中国",
+            };
+
+            for (int index = 0; index < exactAliases.Length; index++)
+            {
+                if (string.Equals(compact, exactAliases[index], StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return compact.IndexOf("traecn", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   (compact.IndexOf("trae", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    compact.IndexOf("cn", StringComparison.OrdinalIgnoreCase) >= 0);
         }
 
         private static string ReplaceIgnoreCase(string source, string oldValue, string newValue)
@@ -2971,6 +2994,22 @@ namespace DesktopAI
             }
 
             return 4;
+        }
+
+        private static int GetMinimumAcceptedApplicationMatchScore(string requestedAppName)
+        {
+            string normalizedRequest = CompactApplicationToken(NormalizeApplicationLookupText(requestedAppName));
+            if (string.IsNullOrWhiteSpace(normalizedRequest))
+            {
+                return 520;
+            }
+
+            if (normalizedRequest.Length <= 3)
+            {
+                return 700;
+            }
+
+            return 520;
         }
 
         private static bool IsApplicationCandidateCompatible(string requestedAppName, string compactFileName, string compactFullPath)

@@ -2696,6 +2696,14 @@ namespace DesktopAI
                 return true;
             }
 
+            if (string.Equals(normalizedTarget, "Trae CN", StringComparison.OrdinalIgnoreCase) ||
+                compactTarget == "traecn" ||
+                compactTarget.IndexOf("traecn", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                appName = "Trae CN";
+                return true;
+            }
+
             return false;
         }
 
