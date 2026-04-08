@@ -43,6 +43,10 @@ Assets/Scripts/Speech/*
 !Assets/Editor/DesktopAiSceneSanitizer.cs
 !Assets/Editor/DesktopAiSceneSanitizer.cs.meta
 !Assets/Scripts/Core/BackendClient.cs
+!Assets/Scripts/Core/ConversationInputFieldFocusProxy.cs
+!Assets/Scripts/Core/ConversationInputFieldFocusProxy.cs.meta
+!Assets/Scripts/Core/ConversationModeMarker.cs
+!Assets/Scripts/Core/ConversationModeMarker.cs.meta
 !Assets/Scripts/Core/MainSceneController.cs
 !Assets/Scripts/Core/RuntimeAudioRecovery.cs
 !Assets/Scripts/Core/RuntimeAudioRecovery.cs.meta

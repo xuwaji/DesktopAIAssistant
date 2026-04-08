@@ -2407,7 +2407,8 @@ namespace DesktopAI
                 return Task.FromResult((false, "应用名称不能为空"));
             }
 
-            if (TryStartShellTarget(normalizedAppName, out string directOutput))
+            bool explicitShellTarget = LooksLikeExplicitShellTarget(normalizedAppName);
+            if (explicitShellTarget && TryStartShellTarget(normalizedAppName, out string directOutput))
             {
                 return Task.FromResult((true, directOutput));
             }
@@ -2490,7 +2491,13 @@ namespace DesktopAI
             string bestMatchPath = string.Empty;
             foreach (string root in roots)
             {
-                TryFindApplicationTargetInDirectory(root, tokens, depthRemaining: 4, ref bestScore, ref bestMatchPath);
+                TryFindApplicationTargetInDirectory(
+                    root,
+                    tokens,
+                    appName,
+                    depthRemaining: GetApplicationSearchDepth(root),
+                    ref bestScore,
+                    ref bestMatchPath);
             }
 
             if (!string.IsNullOrWhiteSpace(bestMatchPath))
@@ -2660,6 +2667,7 @@ namespace DesktopAI
         private static void TryFindApplicationTargetInDirectory(
             string rootPath,
             HashSet<string> tokens,
+            string requestedAppName,
             int depthRemaining,
             ref int bestScore,
             ref string bestMatchPath)
@@ -2673,7 +2681,7 @@ namespace DesktopAI
             {
                 foreach (string filePath in Directory.EnumerateFiles(rootPath))
                 {
-                    int score = GetApplicationCandidateMatchScore(filePath, tokens);
+                    int score = GetApplicationCandidateMatchScore(filePath, tokens, requestedAppName);
                     if (score > bestScore)
                     {
                         bestScore = score;
@@ -2695,7 +2703,13 @@ namespace DesktopAI
             {
                 foreach (string directoryPath in Directory.EnumerateDirectories(rootPath))
                 {
-                    TryFindApplicationTargetInDirectory(directoryPath, tokens, depthRemaining - 1, ref bestScore, ref bestMatchPath);
+                    TryFindApplicationTargetInDirectory(
+                        directoryPath,
+                        tokens,
+                        requestedAppName,
+                        depthRemaining - 1,
+                        ref bestScore,
+                        ref bestMatchPath);
                 }
             }
             catch
@@ -2704,7 +2718,7 @@ namespace DesktopAI
             }
         }
 
-        private static int GetApplicationCandidateMatchScore(string filePath, HashSet<string> tokens)
+        private static int GetApplicationCandidateMatchScore(string filePath, HashSet<string> tokens, string requestedAppName)
         {
             string extension = Path.GetExtension(filePath);
             if (!string.Equals(extension, ".lnk", StringComparison.OrdinalIgnoreCase) &&
@@ -2718,6 +2732,11 @@ namespace DesktopAI
             string compactFileName = CompactApplicationToken(Path.GetFileNameWithoutExtension(filePath));
             string compactFullPath = CompactApplicationToken(filePath);
             if (string.IsNullOrWhiteSpace(compactFileName))
+            {
+                return 0;
+            }
+
+            if (!IsApplicationCandidateCompatible(requestedAppName, compactFileName, compactFullPath))
             {
                 return 0;
             }
@@ -2754,6 +2773,80 @@ namespace DesktopAI
             }
 
             return bestScore;
+        }
+
+        private static int GetApplicationSearchDepth(string rootPath)
+        {
+            if (string.IsNullOrWhiteSpace(rootPath))
+            {
+                return 4;
+            }
+
+            string normalized = rootPath.Replace('\\', '/');
+            if (normalized.IndexOf("/AppData/Local", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return 6;
+            }
+
+            if (normalized.IndexOf("/Program Files", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return 5;
+            }
+
+            return 4;
+        }
+
+        private static bool IsApplicationCandidateCompatible(string requestedAppName, string compactFileName, string compactFullPath)
+        {
+            string normalizedRequest = CompactApplicationToken(NormalizeApplicationLookupText(requestedAppName));
+            if (string.IsNullOrWhiteSpace(normalizedRequest))
+            {
+                return true;
+            }
+
+            string candidate = $"{compactFileName} {compactFullPath}";
+            bool requestedQqMusic = normalizedRequest.Contains("qq音乐") || normalizedRequest.Contains("qqmusic");
+            if (requestedQqMusic)
+            {
+                return candidate.Contains("qqmusic");
+            }
+
+            bool requestedQq = string.Equals(normalizedRequest, "qq", StringComparison.OrdinalIgnoreCase) ||
+                               normalizedRequest.Contains("腾讯qq");
+            if (requestedQq && candidate.Contains("qqmusic"))
+            {
+                return false;
+            }
+
+            bool requestedCloudMusic = normalizedRequest.Contains("网易云音乐") ||
+                                       normalizedRequest.Contains("cloudmusic") ||
+                                       normalizedRequest.Contains("neteasecloudmusic");
+            if (requestedCloudMusic)
+            {
+                return candidate.Contains("cloudmusic") || candidate.Contains("netease");
+            }
+
+            return true;
+        }
+
+        private static bool LooksLikeExplicitShellTarget(string target)
+        {
+            if (string.IsNullOrWhiteSpace(target))
+            {
+                return false;
+            }
+
+            string normalized = target.Trim();
+            return Path.IsPathRooted(normalized) ||
+                   normalized.IndexOf('\\') >= 0 ||
+                   normalized.IndexOf('/') >= 0 ||
+                   normalized.IndexOf("://", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   normalized.StartsWith("shell:", StringComparison.OrdinalIgnoreCase) ||
+                   normalized.StartsWith("ms-", StringComparison.OrdinalIgnoreCase) ||
+                   normalized.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
+                   normalized.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) ||
+                   normalized.EndsWith(".appref-ms", StringComparison.OrdinalIgnoreCase) ||
+                   normalized.EndsWith(".url", StringComparison.OrdinalIgnoreCase);
         }
 
         private static int GetApplicationContainerScore(string extension, string compactFullPath)

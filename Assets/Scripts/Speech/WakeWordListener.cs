@@ -1006,6 +1006,7 @@ namespace DesktopAI
             for (int deviceIndex = 0; deviceIndex < deviceCandidates.Length; deviceIndex++)
             {
                 string candidateDeviceName = deviceCandidates[deviceIndex];
+                bool hasAdditionalDeviceCandidates = deviceIndex < deviceCandidates.Length - 1;
                 int[] sampleRateCandidates = backendClient != null
                     ? backendClient.GetWakeWordMonitoringSampleRateCandidates(candidateDeviceName)
                     : new[] { 16000 };
@@ -1028,12 +1029,23 @@ namespace DesktopAI
                                 if (recoveredOutput || RuntimeAudioRecovery.IsOutputDeviceInitializationFailure(recoveryDetails))
                                 {
                                     ArmMonitoringOutputRecoveryCooldown(recoveredOutput, recoveryDetails);
+                                    BlockMonitoringDevice(candidateDeviceName, $"output recovery on start at {sampleRate}Hz");
                                     Debug.LogWarning(
                                         $"[WakeWord] Monitoring microphone returned null on start. Device={candidateDeviceName}, " +
-                                        $"sampleRate={sampleRate}Hz. Waiting for Unity audio recovery before the next monitoring attempt. {recoveryDetails}");
+                                        $"sampleRate={sampleRate}Hz. " +
+                                        (hasAdditionalDeviceCandidates
+                                            ? "Trying the next available microphone after Unity audio recovery. "
+                                            : "Waiting for Unity audio recovery before the next monitoring attempt. ") +
+                                        recoveryDetails);
                                     monitoringRestartNotBefore = Mathf.Max(
                                         monitoringRestartNotBefore,
                                         Time.unscaledTime + MonitoringRestartSettleSeconds);
+                                    if (hasAdditionalDeviceCandidates)
+                                    {
+                                        encounteredImmediateStartFailure = true;
+                                        break;
+                                    }
+
                                     return false;
                                 }
 
@@ -1092,12 +1104,20 @@ namespace DesktopAI
                             if (RuntimeAudioRecovery.IsOutputDeviceInitializationFailure(exception))
                             {
                                 ArmMonitoringOutputRecoveryCooldown(recoveredOutput, recoveredOutput ? recoveryDetails : exception.Message);
+                                BlockMonitoringDevice(candidateDeviceName, $"output recovery exception at {sampleRate}Hz: {exception.Message}");
                             }
 
-                            BlockMonitoringDevice(candidateDeviceName, exception.Message);
+                            if (!RuntimeAudioRecovery.IsOutputDeviceInitializationFailure(exception))
+                            {
+                                BlockMonitoringDevice(candidateDeviceName, exception.Message);
+                            }
                             Debug.LogWarning(
                                 $"[WakeWord] Continuous microphone start failed. Device={candidateDeviceName}, sampleRate={sampleRate}Hz. {exception.Message}" +
-                                (recoveredOutput ? $" Waiting for Unity audio recovery before the next monitoring attempt. {recoveryDetails}" : string.Empty));
+                                (recoveredOutput
+                                    ? (hasAdditionalDeviceCandidates
+                                        ? $" Trying the next available microphone after Unity audio recovery. {recoveryDetails}"
+                                        : $" Waiting for Unity audio recovery before the next monitoring attempt. {recoveryDetails}")
+                                    : string.Empty));
                             if (attemptClip != null)
                             {
                                 TryStopMicrophone(candidateDeviceName);
@@ -1110,6 +1130,12 @@ namespace DesktopAI
 
                             if (recoveredOutput)
                             {
+                                if (hasAdditionalDeviceCandidates)
+                                {
+                                    encounteredImmediateStartFailure = true;
+                                    break;
+                                }
+
                                 return false;
                             }
 

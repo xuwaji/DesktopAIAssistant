@@ -1,6 +1,7 @@
 #if UNITY_EDITOR
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Reflection;
 using UnityEditor;
@@ -16,6 +17,11 @@ namespace DesktopAI.Editor
     {
         private const string LegacyScenePath = "Assets/爱丽.unity";
         private const string BackupSceneMarker = "Temp/__Backupscenes/";
+        private static readonly string[] StaleBackupMarkers =
+        {
+            "ConversationShellPanel/InputFieldFocusProxy",
+            "ConversationShellPanel/ModeMarker",
+        };
 
         private static bool legacySceneAssetSanitizedThisSession;
         private static bool repairQueued;
@@ -52,6 +58,7 @@ namespace DesktopAI.Editor
                 return;
             }
 
+            PruneStaleBackupScenes();
             EnsureLegacySceneAssetSanitized();
             TrySanitizeActiveScene();
         }
@@ -203,6 +210,7 @@ namespace DesktopAI.Editor
 
             if (modelRoot != null)
             {
+                dirty |= TryStabilizeLegacyModelInstance(modelRoot.gameObject);
                 dirty |= EnsureComponent<LookAtTargetController>(modelRoot.gameObject) != null;
                 dirty |= EnsureComponent<PetBehaviorController>(modelRoot.gameObject) != null;
                 dirty |= EnsureComponent<PetInteractionController>(modelRoot.gameObject) != null;
@@ -273,6 +281,52 @@ namespace DesktopAI.Editor
             Debug.Log($"[DesktopAI] Sanitized scene '{scene.path}'.");
         }
 
+        private static void PruneStaleBackupScenes()
+        {
+            string projectRoot = GetProjectRootPath();
+            if (string.IsNullOrWhiteSpace(projectRoot))
+            {
+                return;
+            }
+
+            string backupDirectory = Path.Combine(projectRoot, "Temp", "__Backupscenes");
+            if (!Directory.Exists(backupDirectory))
+            {
+                return;
+            }
+
+            string[] backupPaths;
+            try
+            {
+                backupPaths = Directory.GetFiles(backupDirectory, "*.backup", SearchOption.TopDirectoryOnly);
+            }
+            catch
+            {
+                return;
+            }
+
+            for (int index = 0; index < backupPaths.Length; index++)
+            {
+                string backupPath = backupPaths[index];
+                if (string.IsNullOrWhiteSpace(backupPath) ||
+                    IsLoadedBackupScene(backupPath) ||
+                    !BackupSceneContainsStaleMarkers(backupPath))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    File.Delete(backupPath);
+                    Debug.Log($"[DesktopAI] Removed stale backup scene '{backupPath}'.");
+                }
+                catch (Exception exception)
+                {
+                    Debug.LogWarning($"[DesktopAI] Failed to remove stale backup scene '{backupPath}'. {exception.Message}");
+                }
+            }
+        }
+
         private static int GetMainControllerScore(MainSceneController controller)
         {
             if (controller == null)
@@ -318,6 +372,31 @@ namespace DesktopAI.Editor
             return results
                 .Where(component => component != null)
                 .ToArray();
+        }
+
+        private static bool TryStabilizeLegacyModelInstance(GameObject modelRoot)
+        {
+            if (modelRoot == null)
+            {
+                return false;
+            }
+
+            GameObject prefabRoot = PrefabUtility.GetNearestPrefabInstanceRoot(modelRoot);
+            if (prefabRoot == null || !PrefabUtility.IsPartOfPrefabInstance(prefabRoot))
+            {
+                return false;
+            }
+
+            string prefabAssetPath = PrefabUtility.GetPrefabAssetPathOfNearestInstanceRoot(prefabRoot) ?? string.Empty;
+            if (!prefabAssetPath.EndsWith(".fbx", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            PrefabUtility.UnpackPrefabInstance(prefabRoot, PrefabUnpackMode.Completely, InteractionMode.AutomatedAction);
+            EditorUtility.SetDirty(prefabRoot);
+            Debug.Log($"[DesktopAI] Unpacked legacy model prefab instance '{prefabAssetPath}' in scene '{prefabRoot.scene.path}'.");
+            return true;
         }
 
         private static bool SanitizeCanvases(Scene scene, Canvas primaryCanvas)
@@ -621,6 +700,98 @@ namespace DesktopAI.Editor
             catch
             {
                 return null;
+            }
+        }
+
+        private static string GetProjectRootPath()
+        {
+            try
+            {
+                return Directory.GetParent(Application.dataPath)?.FullName;
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+
+        private static bool IsLoadedBackupScene(string backupPath)
+        {
+            if (string.IsNullOrWhiteSpace(backupPath))
+            {
+                return false;
+            }
+
+            string normalizedBackupPath = NormalizeAbsolutePath(backupPath);
+            for (int sceneIndex = 0; sceneIndex < SceneManager.sceneCount; sceneIndex++)
+            {
+                Scene scene = SceneManager.GetSceneAt(sceneIndex);
+                if (!scene.IsValid() || !scene.isLoaded)
+                {
+                    continue;
+                }
+
+                if (string.Equals(NormalizeAbsolutePath(scene.path), normalizedBackupPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool BackupSceneContainsStaleMarkers(string backupPath)
+        {
+            if (string.IsNullOrWhiteSpace(backupPath) || !File.Exists(backupPath))
+            {
+                return false;
+            }
+
+            try
+            {
+                string content = File.ReadAllText(backupPath);
+                for (int index = 0; index < StaleBackupMarkers.Length; index++)
+                {
+                    string marker = StaleBackupMarkers[index];
+                    if (!string.IsNullOrWhiteSpace(marker) &&
+                        content.IndexOf(marker, StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        return true;
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore unreadable recovery files.
+            }
+
+            return false;
+        }
+
+        private static string NormalizeAbsolutePath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return string.Empty;
+            }
+
+            string candidate = path;
+            if (!Path.IsPathRooted(candidate))
+            {
+                string projectRoot = GetProjectRootPath();
+                if (!string.IsNullOrWhiteSpace(projectRoot))
+                {
+                    candidate = Path.Combine(projectRoot, candidate.Replace('/', Path.DirectorySeparatorChar));
+                }
+            }
+
+            try
+            {
+                return Path.GetFullPath(candidate);
+            }
+            catch
+            {
+                return candidate;
             }
         }
 
