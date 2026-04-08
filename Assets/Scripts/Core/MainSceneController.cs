@@ -2486,20 +2486,28 @@ namespace DesktopAI
                         return;
                     }
 
-                    Task<AssistantReply> chatReplyTask = backendClient.SendChatReplyAsync(turn.Command, turn.ThreadId, false, false);
-                    Task completedTask = await Task.WhenAny(
-                        chatReplyTask,
-                        Task.Delay(ConversationTurnExecutionTimeoutMilliseconds));
-                    if (completedTask != chatReplyTask)
+                    (bool handledDirectly, AssistantReply directReply) = await TryExecuteDirectLocalApplicationLaunchTurnAsync(turn);
+                    if (handledDirectly)
                     {
-                        ObserveLateConversationTurnTask(chatReplyTask, turn);
-                        Debug.LogWarning(
-                            $"[Conversation] Turn {turn.DisplayId:00} timed out after {ConversationTurnExecutionTimeoutMilliseconds} ms.");
-                        CompleteConversationTurn(turn, null, "这条处理超时了，请重试或切换更快模型。");
-                        return;
+                        reply = directReply;
                     }
+                    else
+                    {
+                        Task<AssistantReply> chatReplyTask = backendClient.SendChatReplyAsync(turn.Command, turn.ThreadId, false, false);
+                        Task completedTask = await Task.WhenAny(
+                            chatReplyTask,
+                            Task.Delay(ConversationTurnExecutionTimeoutMilliseconds));
+                        if (completedTask != chatReplyTask)
+                        {
+                            ObserveLateConversationTurnTask(chatReplyTask, turn);
+                            Debug.LogWarning(
+                                $"[Conversation] Turn {turn.DisplayId:00} timed out after {ConversationTurnExecutionTimeoutMilliseconds} ms.");
+                            CompleteConversationTurn(turn, null, "这条处理超时了，请重试或切换更快模型。");
+                            return;
+                        }
 
-                    reply = await chatReplyTask;
+                        reply = await chatReplyTask;
+                    }
                 }
 
                 if (reply == null)
@@ -2526,6 +2534,290 @@ namespace DesktopAI
                 activeConversationTurnCount = 0;
                 FinalizeConversationPipelineIfIdle();
             }
+        }
+
+        private async Task<(bool handled, AssistantReply reply)> TryExecuteDirectLocalApplicationLaunchTurnAsync(ConversationTurnRequest turn)
+        {
+            if (turn == null || backendClient == null)
+            {
+                return (false, null);
+            }
+
+            if (!TryResolveDirectLocalApplicationLaunchTarget(turn.Command, out string appName))
+            {
+                return (false, null);
+            }
+
+            Debug.Log(
+                $"[Conversation] Matched direct local app launch. turn={turn.DisplayId:00}, app={appName}, raw={turn.Command}");
+            UpdateStatus($"正在直接打开{appName}...");
+
+            (bool success, string normalizedTarget, string output) = await backendClient.OpenApplicationLocallyDirectAsync(appName);
+            string displayTarget = string.IsNullOrWhiteSpace(normalizedTarget) ? appName : normalizedTarget;
+            string replyText = BuildDirectLocalApplicationLaunchReply(displayTarget, success, output);
+            AssistantReply reply = await backendClient.BuildAssistantReplyFromTextAsync(replyText, turn.ThreadId);
+            return (true, reply ?? AssistantReply.CreateTextOnly(replyText, threadId: turn.ThreadId));
+        }
+
+        private bool TryResolveDirectLocalApplicationLaunchTarget(string commandText, out string appName)
+        {
+            appName = null;
+
+            string normalizedText = NormalizeWakeWordCommand(commandText);
+            if (string.IsNullOrWhiteSpace(normalizedText) ||
+                DesktopActionUrlPattern.IsMatch(normalizedText) ||
+                DesktopActionWindowsPathPattern.IsMatch(normalizedText))
+            {
+                return false;
+            }
+
+            string candidate = TrimConversationIntentPhrase(
+                normalizedText,
+                "请你帮我把",
+                "请帮我把",
+                "麻烦你帮我把",
+                "麻烦帮我把",
+                "你帮我把",
+                "帮我把",
+                "请你帮我",
+                "请帮我",
+                "麻烦你帮我",
+                "麻烦帮我",
+                "你帮我",
+                "帮我",
+                "给我把",
+                "给我",
+                "请你",
+                "麻烦你",
+                "麻烦",
+                "把");
+            if (string.IsNullOrWhiteSpace(candidate))
+            {
+                return false;
+            }
+
+            string[] openVerbs = { "打开", "启动", "运行", "开启", "open", "launch", "run" };
+            bool matchedVerb = false;
+            for (int index = 0; index < openVerbs.Length; index++)
+            {
+                string verb = openVerbs[index];
+                if (!candidate.StartsWith(verb, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                candidate = NormalizeWakeWordCommand(candidate.Substring(verb.Length));
+                matchedVerb = true;
+                break;
+            }
+
+            if (!matchedVerb)
+            {
+                return false;
+            }
+
+            candidate = TrimConversationIntentPhrase(candidate, "一下子", "一下", "一下儿", "一哈", "下", "这个", "那个");
+            candidate = TrimDirectActionNoise(candidate);
+            if (string.IsNullOrWhiteSpace(candidate) || CountVisibleCharacters(candidate) > 18)
+            {
+                return false;
+            }
+
+            string normalizedTarget = BackendClient.NormalizeApplicationNameForLocalLaunch(candidate);
+            string compactTarget = CompactConversationActionToken(normalizedTarget);
+            if (string.IsNullOrWhiteSpace(compactTarget))
+            {
+                return false;
+            }
+
+            if (string.Equals(normalizedTarget, "QQ音乐", StringComparison.OrdinalIgnoreCase) ||
+                compactTarget.IndexOf("qq音乐", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                compactTarget.IndexOf("qqmusic", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                appName = "QQ音乐";
+                return true;
+            }
+
+            if (string.Equals(normalizedTarget, "QQ", StringComparison.OrdinalIgnoreCase))
+            {
+                appName = "QQ";
+                return true;
+            }
+
+            if (string.Equals(normalizedTarget, "微信", StringComparison.OrdinalIgnoreCase) ||
+                compactTarget.IndexOf("wechat", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                compactTarget.IndexOf("weixin", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                appName = "微信";
+                return true;
+            }
+
+            if (string.Equals(normalizedTarget, "网易云音乐", StringComparison.OrdinalIgnoreCase) ||
+                compactTarget.IndexOf("cloudmusic", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                compactTarget.IndexOf("网易云", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                appName = "网易云音乐";
+                return true;
+            }
+
+            if (compactTarget == "chrome" ||
+                compactTarget.IndexOf("googlechrome", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                compactTarget.IndexOf("谷歌", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                appName = "Chrome";
+                return true;
+            }
+
+            if (compactTarget == "edge" ||
+                compactTarget == "msedge" ||
+                compactTarget.IndexOf("microsoftedge", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                appName = "Edge";
+                return true;
+            }
+
+            if (compactTarget == "vscode" ||
+                compactTarget == "visualstudiocode" ||
+                compactTarget == "code")
+            {
+                appName = "VSCode";
+                return true;
+            }
+
+            if (compactTarget == "visualstudio" || compactTarget == "devenv")
+            {
+                appName = "Visual Studio";
+                return true;
+            }
+
+            if (compactTarget == "steam")
+            {
+                appName = "Steam";
+                return true;
+            }
+
+            return false;
+        }
+
+        private string TrimConversationIntentPhrase(string text, params string[] phrases)
+        {
+            string normalizedText = NormalizeWakeWordCommand(text);
+            if (string.IsNullOrWhiteSpace(normalizedText) || phrases == null || phrases.Length == 0)
+            {
+                return normalizedText;
+            }
+
+            bool trimmed;
+            do
+            {
+                trimmed = false;
+                for (int index = 0; index < phrases.Length; index++)
+                {
+                    string phrase = NormalizeWakeWordCommand(phrases[index]);
+                    if (string.IsNullOrWhiteSpace(phrase) ||
+                        !normalizedText.StartsWith(phrase, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    normalizedText = NormalizeWakeWordCommand(normalizedText.Substring(phrase.Length));
+                    trimmed = true;
+                    break;
+                }
+            }
+            while (trimmed && !string.IsNullOrWhiteSpace(normalizedText));
+
+            return normalizedText;
+        }
+
+        private string TrimDirectActionNoise(string text)
+        {
+            string normalizedText = NormalizeWakeWordCommand(text);
+            if (string.IsNullOrWhiteSpace(normalizedText))
+            {
+                return normalizedText;
+            }
+
+            string[] trailingPhrases =
+            {
+                "一下子",
+                "一下儿",
+                "一下",
+                "一哈",
+                "吧",
+                "呀",
+                "啊",
+                "呢",
+                "吗",
+                "嘛",
+                "可以吗",
+                "行吗",
+                "谢谢你",
+                "谢谢",
+                "先",
+                "现在",
+            };
+
+            bool trimmed;
+            do
+            {
+                trimmed = false;
+                for (int index = 0; index < trailingPhrases.Length; index++)
+                {
+                    string phrase = trailingPhrases[index];
+                    if (!normalizedText.EndsWith(phrase, StringComparison.OrdinalIgnoreCase) ||
+                        normalizedText.Length <= phrase.Length)
+                    {
+                        continue;
+                    }
+
+                    normalizedText = NormalizeWakeWordCommand(normalizedText.Substring(0, normalizedText.Length - phrase.Length));
+                    trimmed = true;
+                    break;
+                }
+            }
+            while (trimmed && !string.IsNullOrWhiteSpace(normalizedText));
+
+            return normalizedText;
+        }
+
+        private static string CompactConversationActionToken(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                return string.Empty;
+            }
+
+            StringBuilder builder = new StringBuilder(value.Length);
+            string lowered = value.Trim().ToLowerInvariant();
+            for (int index = 0; index < lowered.Length; index++)
+            {
+                char character = lowered[index];
+                if (char.IsWhiteSpace(character) || char.IsPunctuation(character) || char.IsSymbol(character))
+                {
+                    continue;
+                }
+
+                builder.Append(character);
+            }
+
+            return builder.ToString();
+        }
+
+        private static string BuildDirectLocalApplicationLaunchReply(string appName, bool success, string output)
+        {
+            if (success)
+            {
+                return $"已经帮你打开{appName}。";
+            }
+
+            string reason = string.IsNullOrWhiteSpace(output) ? "本地没有找到可用启动入口。" : output.Trim();
+            if (reason.Length > 96)
+            {
+                reason = reason.Substring(0, 96).TrimEnd();
+            }
+
+            return $"我尝试打开{appName}了，但这次没有成功。{reason}";
         }
 
         private async Task<bool> EnsureCodingModeForDesktopActionTurnAsync(ConversationTurnRequest turn)

@@ -60,6 +60,7 @@ namespace DesktopAI.Editor
 
             PruneStaleBackupScenes();
             EnsureLegacySceneAssetSanitized();
+            RestoreCanonicalSceneIfBackupLoaded();
             TrySanitizeActiveScene();
         }
 
@@ -315,15 +316,66 @@ namespace DesktopAI.Editor
                     continue;
                 }
 
-                try
+                TryDeleteBackupSceneFile(backupPath);
+            }
+        }
+
+        private static void RestoreCanonicalSceneIfBackupLoaded()
+        {
+            List<Scene> loadedBackupScenes = new List<Scene>();
+            for (int sceneIndex = 0; sceneIndex < SceneManager.sceneCount; sceneIndex++)
+            {
+                Scene scene = SceneManager.GetSceneAt(sceneIndex);
+                if (!scene.IsValid() || !scene.isLoaded || !IsBackupScenePath(scene.path))
                 {
-                    File.Delete(backupPath);
-                    Debug.Log($"[DesktopAI] Removed stale backup scene '{backupPath}'.");
+                    continue;
                 }
-                catch (Exception exception)
+
+                loadedBackupScenes.Add(scene);
+            }
+
+            if (loadedBackupScenes.Count == 0)
+            {
+                return;
+            }
+
+            SceneAsset legacySceneAsset = AssetDatabase.LoadAssetAtPath<SceneAsset>(LegacyScenePath);
+            if (legacySceneAsset == null)
+            {
+                return;
+            }
+
+            Scene legacyScene = FindLoadedScene(LegacyScenePath);
+            if (!legacyScene.IsValid() || !legacyScene.isLoaded)
+            {
+                legacyScene = EditorSceneManager.OpenScene(LegacyScenePath, OpenSceneMode.Additive);
+            }
+
+            if (!legacyScene.IsValid() || !legacyScene.isLoaded)
+            {
+                return;
+            }
+
+            foreach (Scene backupScene in loadedBackupScenes)
+            {
+                if (!backupScene.IsValid() || !backupScene.isLoaded)
                 {
-                    Debug.LogWarning($"[DesktopAI] Failed to remove stale backup scene '{backupPath}'. {exception.Message}");
+                    continue;
                 }
+
+                if (string.Equals(
+                        NormalizeAbsolutePath(SceneManager.GetActiveScene().path),
+                        NormalizeAbsolutePath(backupScene.path),
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    SceneManager.SetActiveScene(legacyScene);
+                }
+
+                string backupPath = backupScene.path;
+                EditorSceneManager.CloseScene(backupScene, true);
+                Debug.Log(
+                    $"[DesktopAI] Closed recovered backup scene '{backupPath}' and restored '{LegacyScenePath}'.");
+                TryDeleteBackupSceneFile(backupPath);
             }
         }
 
@@ -712,6 +764,30 @@ namespace DesktopAI.Editor
             catch
             {
                 return string.Empty;
+            }
+        }
+
+        private static void TryDeleteBackupSceneFile(string backupPath)
+        {
+            if (string.IsNullOrWhiteSpace(backupPath))
+            {
+                return;
+            }
+
+            string normalizedPath = NormalizeAbsolutePath(backupPath);
+            if (string.IsNullOrWhiteSpace(normalizedPath) || !File.Exists(normalizedPath))
+            {
+                return;
+            }
+
+            try
+            {
+                File.Delete(normalizedPath);
+                Debug.Log($"[DesktopAI] Removed stale backup scene '{normalizedPath}'.");
+            }
+            catch (Exception exception)
+            {
+                Debug.LogWarning($"[DesktopAI] Failed to remove stale backup scene '{normalizedPath}'. {exception.Message}");
             }
         }
 

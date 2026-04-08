@@ -2399,6 +2399,25 @@ namespace DesktopAI
             }
         }
 
+        public static string NormalizeApplicationNameForLocalLaunch(string value)
+        {
+            return NormalizeApplicationLookupText(value);
+        }
+
+        public async Task<(bool success, string normalizedTarget, string output)> OpenApplicationLocallyDirectAsync(string appName)
+        {
+            string normalizedTarget = NormalizeApplicationNameForLocalLaunch(appName);
+            (bool success, string output) result = await OpenApplicationLocallyAsync(normalizedTarget);
+            string displayTarget = string.IsNullOrWhiteSpace(normalizedTarget) ? appName : normalizedTarget;
+
+            OnCommandExecuted?.Invoke(
+                result.success
+                    ? $"本机直开应用: {displayTarget} -> {result.output}"
+                    : $"本机直开应用失败: {displayTarget} -> {result.output}");
+
+            return (result.success, displayTarget, result.output);
+        }
+
         private static Task<(bool success, string output)> OpenApplicationLocallyAsync(string appName)
         {
             string normalizedAppName = NormalizeKnownApplicationAlias(appName);
