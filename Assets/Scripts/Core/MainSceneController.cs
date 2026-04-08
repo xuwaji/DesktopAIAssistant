@@ -2573,6 +2573,12 @@ namespace DesktopAI
 
             string candidate = TrimConversationIntentPhrase(
                 normalizedText,
+                "我想要",
+                "我要",
+                "我想",
+                "想要",
+                "想",
+                "要",
                 "请你帮我把",
                 "请帮我把",
                 "麻烦你帮我把",

@@ -2802,6 +2802,11 @@ namespace DesktopAI
                 "trae",
                 "trae中国",
                 "traecn中国",
+                "翠西快",
+                "崔西快",
+                "脆西快",
+                "翠西开",
+                "崔西开",
             };
 
             for (int index = 0; index < exactAliases.Length; index++)
@@ -3021,6 +3026,22 @@ namespace DesktopAI
             }
 
             string candidate = $"{compactFileName} {compactFullPath}";
+            bool requestedRemoteDesktop =
+                normalizedRequest.Contains("远程桌面", StringComparison.OrdinalIgnoreCase) ||
+                normalizedRequest.Contains("remotedesktop", StringComparison.OrdinalIgnoreCase) ||
+                normalizedRequest.Contains("mstsc", StringComparison.OrdinalIgnoreCase) ||
+                normalizedRequest.Contains("远程", StringComparison.OrdinalIgnoreCase);
+            bool candidateLooksRemoteDesktop =
+                candidate.Contains("remotedesktop", StringComparison.OrdinalIgnoreCase) ||
+                candidate.Contains("mstsc", StringComparison.OrdinalIgnoreCase) ||
+                candidate.Contains("远程桌面", StringComparison.OrdinalIgnoreCase) ||
+                candidate.Contains("uu远程", StringComparison.OrdinalIgnoreCase) ||
+                candidate.Contains("远程", StringComparison.OrdinalIgnoreCase);
+            if (candidateLooksRemoteDesktop && !requestedRemoteDesktop)
+            {
+                return false;
+            }
+
             bool requestedQqMusic = normalizedRequest.Contains("qq音乐") || normalizedRequest.Contains("qqmusic");
             if (requestedQqMusic)
             {
