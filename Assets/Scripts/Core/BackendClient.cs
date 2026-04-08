@@ -4204,28 +4204,24 @@ namespace DesktopAI
 
         private string ResolveMicrophoneDevice()
         {
-            if (!string.IsNullOrWhiteSpace(preferredMicrophoneDevice))
+            string explicitPreferredDevice = FindAvailableMicrophoneDevice(preferredMicrophoneDevice);
+            if (!string.IsNullOrWhiteSpace(explicitPreferredDevice))
             {
-                foreach (string device in Microphone.devices)
-                {
-                    if (string.Equals(device, preferredMicrophoneDevice, StringComparison.OrdinalIgnoreCase))
-                    {
-                        return device;
-                    }
-                }
-
-                return null;
+                return explicitPreferredDevice;
             }
 
-            return Microphone.devices.Length > 0 ? Microphone.devices[0] : null;
+            return ResolveBestAvailableMicrophoneDevice();
         }
 
         private string ResolveCurrentMicrophoneDevice()
         {
-            string activeDevice = FindAvailableMicrophoneDevice(activeMicrophoneDevice);
-            if (!string.IsNullOrWhiteSpace(activeDevice))
+            if (isRecording || isStartingRecording)
             {
-                return activeDevice;
+                string activeDevice = FindAvailableMicrophoneDevice(activeMicrophoneDevice);
+                if (!string.IsNullOrWhiteSpace(activeDevice))
+                {
+                    return activeDevice;
+                }
             }
 
             return ResolveMicrophoneDevice();
@@ -4314,12 +4310,101 @@ namespace DesktopAI
             string preferredDevice = ResolveMicrophoneDevice();
             AddCandidate(preferredDevice);
 
-            for (int index = 0; index < availableDevices.Length; index++)
+            foreach (string rankedDevice in OrderMicrophoneDevicesByPriority(availableDevices))
             {
-                AddCandidate(availableDevices[index]);
+                AddCandidate(rankedDevice);
             }
 
             return candidates.ToArray();
+        }
+
+        private string ResolveBestAvailableMicrophoneDevice()
+        {
+            string[] availableDevices = GetAvailableMicrophoneDevices();
+            if (availableDevices == null || availableDevices.Length == 0)
+            {
+                return null;
+            }
+
+            return OrderMicrophoneDevicesByPriority(availableDevices).FirstOrDefault();
+        }
+
+        private IEnumerable<string> OrderMicrophoneDevicesByPriority(IEnumerable<string> devices)
+        {
+            if (devices == null)
+            {
+                return Array.Empty<string>();
+            }
+
+            List<(string DeviceName, int Index)> indexedDevices = devices
+                .Where(device => !string.IsNullOrWhiteSpace(device))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Select((device, index) => (DeviceName: device, Index: index))
+                .ToList();
+
+            if (indexedDevices.Count == 0)
+            {
+                return Array.Empty<string>();
+            }
+
+            return indexedDevices
+                .OrderByDescending(entry => GetMicrophonePriorityScore(entry.DeviceName))
+                .ThenBy(entry => entry.Index)
+                .Select(entry => entry.DeviceName)
+                .ToArray();
+        }
+
+        private static int GetMicrophonePriorityScore(string deviceName)
+        {
+            if (string.IsNullOrWhiteSpace(deviceName))
+            {
+                return int.MinValue;
+            }
+
+            string normalized = deviceName.Trim();
+            int score = 0;
+
+            if (ContainsAny(normalized, "earpods", "airpods", "headset", "headphone", "bluetooth", "wireless", "usb", "耳机", "耳麦", "蓝牙"))
+            {
+                score += 500;
+            }
+
+            if (ContainsAny(normalized, "麦克风阵列", "microphone array", "array"))
+            {
+                score += 160;
+            }
+
+            if (ContainsAny(normalized, "realtek"))
+            {
+                score += 80;
+            }
+
+            if (ContainsAny(normalized, "虚拟", "virtual", "网易虚拟音频设备"))
+            {
+                score -= 400;
+            }
+
+            return score;
+        }
+
+        private static bool ContainsAny(string text, params string[] fragments)
+        {
+            if (string.IsNullOrWhiteSpace(text) || fragments == null || fragments.Length == 0)
+            {
+                return false;
+            }
+
+            for (int index = 0; index < fragments.Length; index++)
+            {
+                string fragment = fragments[index];
+                if (!string.IsNullOrWhiteSpace(fragment) &&
+                    text.IndexOf(fragment, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         private string FindAvailableMicrophoneDevice(string deviceName)

@@ -3180,12 +3180,6 @@ namespace DesktopAI
             if (backendClient != null)
             {
                 string activeDevice = backendClient.CurrentMicrophoneDeviceName;
-                if (ShouldPreferDedicatedWakeWordMonitoringDevice(activeDevice) &&
-                    TryResolveDedicatedWakeWordMonitoringDevice(out string dedicatedMonitoringDevice))
-                {
-                    return dedicatedMonitoringDevice;
-                }
-
                 if (!string.IsNullOrWhiteSpace(activeDevice) && !IsMonitoringDeviceBlocked(activeDevice))
                 {
                     return activeDevice;
@@ -3194,12 +3188,6 @@ namespace DesktopAI
                 if (backendClient.HasPreferredMicrophoneSelection)
                 {
                     string preferredDevice = backendClient.PreferredMicrophoneDeviceName;
-                    if (ShouldPreferDedicatedWakeWordMonitoringDevice(preferredDevice) &&
-                        TryResolveDedicatedWakeWordMonitoringDevice(out string preferredDedicatedMonitoringDevice))
-                    {
-                        return preferredDedicatedMonitoringDevice;
-                    }
-
                     if (!string.IsNullOrWhiteSpace(preferredDevice) && !IsMonitoringDeviceBlocked(preferredDevice))
                     {
                         return preferredDevice;
@@ -3213,9 +3201,8 @@ namespace DesktopAI
             }
 
             string fallbackDevice = null;
-            for (int index = 0; index < Microphone.devices.Length; index++)
+            foreach (string device in OrderMonitoringDevicesByPriority(Microphone.devices))
             {
-                string device = Microphone.devices[index];
                 if (string.IsNullOrWhiteSpace(device))
                 {
                     continue;
@@ -3231,71 +3218,77 @@ namespace DesktopAI
             return fallbackDevice;
         }
 
-        private bool TryResolveDedicatedWakeWordMonitoringDevice(out string deviceName)
+        private IEnumerable<string> OrderMonitoringDevicesByPriority(IEnumerable<string> devices)
         {
-            deviceName = null;
-            if (Microphone.devices == null || Microphone.devices.Length == 0)
+            if (devices == null)
+            {
+                return Array.Empty<string>();
+            }
+
+            List<(string DeviceName, int Index)> indexedDevices = devices
+                .Where(device => !string.IsNullOrWhiteSpace(device))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Select((device, index) => (DeviceName: device, Index: index))
+                .ToList();
+
+            return indexedDevices
+                .OrderByDescending(entry => GetMonitoringDevicePriorityScore(entry.DeviceName))
+                .ThenBy(entry => entry.Index)
+                .Select(entry => entry.DeviceName)
+                .ToArray();
+        }
+
+        private static int GetMonitoringDevicePriorityScore(string deviceName)
+        {
+            if (string.IsNullOrWhiteSpace(deviceName))
+            {
+                return int.MinValue;
+            }
+
+            string normalized = deviceName.Trim();
+            int score = 0;
+
+            if (ContainsAny(normalized, "earpods", "airpods", "headset", "headphone", "bluetooth", "wireless", "usb", "耳机", "耳麦", "蓝牙"))
+            {
+                score += 500;
+            }
+
+            if (ContainsAny(normalized, "麦克风阵列", "microphone array", "array"))
+            {
+                score += 160;
+            }
+
+            if (ContainsAny(normalized, "realtek"))
+            {
+                score += 80;
+            }
+
+            if (ContainsAny(normalized, "虚拟", "virtual", "网易虚拟音频设备"))
+            {
+                score -= 400;
+            }
+
+            return score;
+        }
+
+        private static bool ContainsAny(string text, params string[] fragments)
+        {
+            if (string.IsNullOrWhiteSpace(text) || fragments == null || fragments.Length == 0)
             {
                 return false;
             }
 
-            string[] preferredFragments =
+            for (int index = 0; index < fragments.Length; index++)
             {
-                "麦克风阵列",
-                "Realtek",
-            };
-
-            for (int fragmentIndex = 0; fragmentIndex < preferredFragments.Length; fragmentIndex++)
-            {
-                string fragment = preferredFragments[fragmentIndex];
-                for (int index = 0; index < Microphone.devices.Length; index++)
+                string fragment = fragments[index];
+                if (!string.IsNullOrWhiteSpace(fragment) &&
+                    text.IndexOf(fragment, StringComparison.OrdinalIgnoreCase) >= 0)
                 {
-                    string candidate = Microphone.devices[index];
-                    if (string.IsNullOrWhiteSpace(candidate) ||
-                        IsMonitoringDeviceBlocked(candidate) ||
-                        candidate.IndexOf(fragment, StringComparison.OrdinalIgnoreCase) < 0)
-                    {
-                        continue;
-                    }
-
-                    deviceName = candidate;
                     return true;
                 }
             }
 
-            for (int index = 0; index < Microphone.devices.Length; index++)
-            {
-                string candidate = Microphone.devices[index];
-                if (string.IsNullOrWhiteSpace(candidate) || IsMonitoringDeviceBlocked(candidate))
-                {
-                    continue;
-                }
-
-                if (candidate.IndexOf("EarPods", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    candidate.IndexOf("AirPods", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    candidate.IndexOf("Bluetooth", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    candidate.IndexOf("网易虚拟音频设备", StringComparison.OrdinalIgnoreCase) >= 0)
-                {
-                    continue;
-                }
-
-                deviceName = candidate;
-                return true;
-            }
-
             return false;
-        }
-
-        private static bool ShouldPreferDedicatedWakeWordMonitoringDevice(string deviceName)
-        {
-            if (string.IsNullOrWhiteSpace(deviceName))
-            {
-                return false;
-            }
-
-            return deviceName.IndexOf("EarPods", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   deviceName.IndexOf("AirPods", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   deviceName.IndexOf("Bluetooth", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         private bool IsMonitoringDeviceBlocked(string deviceName)
