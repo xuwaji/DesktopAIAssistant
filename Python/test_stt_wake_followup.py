@@ -64,7 +64,27 @@ class WakeFollowUpSttTests(unittest.TestCase):
             CONFIG["stt_language"] = original_language
 
         self.assertNotIn("language", wake_followup_options)
-        self.assertEqual(default_options.get("language"), "zh")
+        self.assertNotIn("language", default_options)
+
+    def test_whisper_options_force_configured_language_for_wakeword_only(self) -> None:
+        original_language = CONFIG.get("stt_language")
+        try:
+            CONFIG["stt_language"] = "zh"
+            wakeword_options = _build_whisper_options(DummyWhisperModel(), purpose="wakeword")
+        finally:
+            CONFIG["stt_language"] = original_language
+
+        self.assertEqual(wakeword_options.get("language"), "zh")
+
+    def test_whisper_options_keep_explicit_non_chinese_language_for_general_stt(self) -> None:
+        original_language = CONFIG.get("stt_language")
+        try:
+            CONFIG["stt_language"] = "en"
+            default_options = _build_whisper_options(DummyWhisperModel(), purpose=None)
+        finally:
+            CONFIG["stt_language"] = original_language
+
+        self.assertEqual(default_options.get("language"), "en")
 
     def test_wake_followup_prompt_preserves_english_app_names(self) -> None:
         prompt = _resolve_stt_initial_prompt(None, purpose=WAKE_FOLLOWUP_PURPOSE)
@@ -72,6 +92,13 @@ class WakeFollowUpSttTests(unittest.TestCase):
         self.assertIn("QQ Music", prompt)
         self.assertIn("VS Code", prompt)
         self.assertIn("英文应用名", prompt)
+
+    def test_general_stt_prompt_preserves_english_app_names(self) -> None:
+        prompt = _resolve_stt_initial_prompt(None, purpose=None)
+
+        self.assertIn("QQ Music", prompt)
+        self.assertIn("Chrome", prompt)
+        self.assertIn("不要改成中文近音词", prompt)
 
 
 if __name__ == "__main__":

@@ -297,6 +297,22 @@ WAKE_FOLLOWUP_ENGLISH_COMMAND_CUES = (
     "resume",
 )
 WAKE_FOLLOWUP_JAPANESE_CHAR_REGEX = re.compile(r"[\u3040-\u30ff]")
+CHINESE_STT_LANGUAGE_HINTS = {
+    "zh",
+    "zh-cn",
+    "zh_cn",
+    "zh-hans",
+    "zh_hans",
+    "cmn",
+    "cmn-hans",
+    "cmn_hans",
+    "mandarin",
+    "chinese",
+}
+DEFAULT_DESKTOP_APP_NAME_STT_PROMPT = (
+    "如果语音里出现常见英文应用名，请优先按原词转写，不要改成中文近音词。"
+    "常见应用名包括：QQ Music, WeChat, Chrome, Edge, VS Code, Visual Studio, Steam, Trae CN。"
+)
 DEFAULT_TECHNICAL_STT_PROMPT = (
     "如果语音里出现英文技术术语，请优先按原词转写，不要改成普通英文单词。"
     "常见术语包括：Python, C#, C++, JavaScript, TypeScript, Java, Go, Rust, Unity, Unreal, "
@@ -2362,8 +2378,12 @@ def _build_whisper_options(
         "verbose": False,
     }
 
-    if CONFIG["stt_language"] not in {"", "auto"} and not wake_followup_mode:
-        options["language"] = CONFIG["stt_language"]
+    configured_language = str(CONFIG.get("stt_language", "") or "").strip().lower()
+    if configured_language not in {"", "auto"}:
+        if wakeword_mode:
+            options["language"] = configured_language
+        elif configured_language not in CHINESE_STT_LANGUAGE_HINTS and not wake_followup_mode:
+            options["language"] = configured_language
 
     resolved_prompt = _resolve_stt_initial_prompt(prompt_override, purpose=purpose)
     if resolved_prompt:
@@ -2420,6 +2440,7 @@ def _resolve_stt_initial_prompt(prompt_override: Optional[str], purpose: Optiona
         )
 
     if not wakeword_mode:
+        parts.append(DEFAULT_DESKTOP_APP_NAME_STT_PROMPT)
         parts.append(DEFAULT_TECHNICAL_STT_PROMPT)
 
     merged = " ".join(part for part in parts if part).strip()
