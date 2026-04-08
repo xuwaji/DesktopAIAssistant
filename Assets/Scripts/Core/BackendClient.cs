@@ -2401,7 +2401,7 @@ namespace DesktopAI
 
         private static Task<(bool success, string output)> OpenApplicationLocallyAsync(string appName)
         {
-            string normalizedAppName = string.IsNullOrWhiteSpace(appName) ? string.Empty : appName.Trim();
+            string normalizedAppName = NormalizeKnownApplicationAlias(appName);
             if (string.IsNullOrWhiteSpace(normalizedAppName))
             {
                 return Task.FromResult((false, "应用名称不能为空"));
@@ -2614,7 +2614,165 @@ namespace DesktopAI
                 normalized = ReplaceIgnoreCase(normalized, removableFragments[index], string.Empty);
             }
 
-            return normalized.Trim();
+            return NormalizeKnownApplicationAlias(normalized);
+        }
+
+        private static string NormalizeKnownApplicationAlias(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                return string.Empty;
+            }
+
+            string normalized = value.Trim();
+            string compact = CompactApplicationToken(normalized);
+            if (string.IsNullOrWhiteSpace(compact))
+            {
+                return normalized;
+            }
+
+            if (IsKnownQqMusicAlias(compact))
+            {
+                return "QQ音乐";
+            }
+
+            if (IsKnownQqAlias(compact))
+            {
+                return "QQ";
+            }
+
+            if (IsKnownWeChatAlias(compact))
+            {
+                return "微信";
+            }
+
+            if (IsKnownCloudMusicAlias(compact))
+            {
+                return "网易云音乐";
+            }
+
+            return normalized;
+        }
+
+        private static bool IsKnownQqAlias(string compact)
+        {
+            if (string.IsNullOrWhiteSpace(compact))
+            {
+                return false;
+            }
+
+            string[] exactAliases =
+            {
+                "qq",
+                "腾讯qq",
+                "腾讯扣扣",
+                "扣扣",
+                "秋秋",
+                "球球",
+                "你这个对",
+                "你这个队",
+                "你这个堆",
+                "你这个q",
+                "你这个扣",
+            };
+
+            for (int index = 0; index < exactAliases.Length; index++)
+            {
+                if (string.Equals(compact, exactAliases[index], StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool IsKnownQqMusicAlias(string compact)
+        {
+            if (string.IsNullOrWhiteSpace(compact))
+            {
+                return false;
+            }
+
+            string[] exactAliases =
+            {
+                "qq音乐",
+                "qqmusic",
+                "扣扣音乐",
+                "秋秋音乐",
+                "球球音乐",
+                "腾讯音乐",
+                "q音乐",
+                "qmusic",
+                "你这个对音乐",
+                "你这个队音乐",
+            };
+
+            for (int index = 0; index < exactAliases.Length; index++)
+            {
+                if (string.Equals(compact, exactAliases[index], StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return compact.Contains("qqmusic") ||
+                   compact.Contains("qq音乐");
+        }
+
+        private static bool IsKnownWeChatAlias(string compact)
+        {
+            if (string.IsNullOrWhiteSpace(compact))
+            {
+                return false;
+            }
+
+            string[] exactAliases =
+            {
+                "微信",
+                "wechat",
+                "weixin",
+                "微讯",
+                "微星",
+                "vx",
+            };
+
+            for (int index = 0; index < exactAliases.Length; index++)
+            {
+                if (string.Equals(compact, exactAliases[index], StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool IsKnownCloudMusicAlias(string compact)
+        {
+            if (string.IsNullOrWhiteSpace(compact))
+            {
+                return false;
+            }
+
+            string[] exactAliases =
+            {
+                "网易云音乐",
+                "cloudmusic",
+                "neteasecloudmusic",
+                "网易云",
+                "云音乐",
+            };
+
+            for (int index = 0; index < exactAliases.Length; index++)
+            {
+                if (string.Equals(compact, exactAliases[index], StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         private static string ReplaceIgnoreCase(string source, string oldValue, string newValue)
