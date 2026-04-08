@@ -63,6 +63,7 @@ namespace DesktopAI
         private ChatModelCatalogResponse chatModelCatalog;
         private string lastReportedBackendIssue;
         private string activeMicrophoneDevice;
+        private string lastMicrophoneStartFailureReason;
         private string selectedChatModelId;
         private string selectedAgentModelId;
         private string backendClientToken;
@@ -183,6 +184,7 @@ namespace DesktopAI
             }
 
             string lastFailureReason = null;
+            lastMicrophoneStartFailureReason = null;
             string requestedDevice = ResolveMicrophoneDevice();
             for (int deviceIndex = 0; deviceIndex < candidateDevices.Length; deviceIndex++)
             {
@@ -199,12 +201,20 @@ namespace DesktopAI
                     bool microphoneReady = await TryStartRecordingClipAsync(activeMicrophoneDevice, clipLengthSeconds);
                     if (!microphoneReady)
                     {
-                        lastFailureReason = BuildMicrophoneStartTimeoutMessage(activeMicrophoneDevice);
+                        lastFailureReason = string.IsNullOrWhiteSpace(lastMicrophoneStartFailureReason)
+                            ? BuildMicrophoneStartTimeoutMessage(activeMicrophoneDevice)
+                            : lastMicrophoneStartFailureReason;
+                        if (IsOutputDeviceFailureMessage(lastFailureReason))
+                        {
+                            break;
+                        }
+
                         continue;
                     }
 
                     isStartingRecording = false;
                     isRecording = true;
+                    lastMicrophoneStartFailureReason = null;
 
                     if (!string.IsNullOrWhiteSpace(requestedDevice) &&
                         !string.Equals(requestedDevice, activeMicrophoneDevice, StringComparison.OrdinalIgnoreCase))
@@ -224,9 +234,15 @@ namespace DesktopAI
                 {
                     isStartingRecording = false;
                     recordedClip = null;
-                    lastFailureReason = exception.Message;
+                    lastFailureReason = string.IsNullOrWhiteSpace(lastMicrophoneStartFailureReason)
+                        ? exception.Message
+                        : lastMicrophoneStartFailureReason;
                     Debug.LogWarning(
                         $"[Backend] Failed to start microphone {FormatDeviceName(activeMicrophoneDevice)}. {exception.Message}");
+                    if (IsOutputDeviceFailureMessage(lastFailureReason))
+                    {
+                        break;
+                    }
                 }
             }
 
@@ -3885,11 +3901,36 @@ namespace DesktopAI
                 ? "未找到可尝试的麦克风设备。"
                 : $"已尝试：{string.Join("、", attemptedDevices.Where(device => !string.IsNullOrWhiteSpace(device)))}。";
 
+            if (IsOutputDeviceFailureMessage(lastFailureReason))
+            {
+                string outputTail = string.IsNullOrWhiteSpace(lastFailureReason)
+                    ? "请检查当前扬声器、耳机或虚拟声卡是否可用后重试。"
+                    : $"请检查当前扬声器、耳机或虚拟声卡是否可用后重试。最后一次失败原因：{lastFailureReason}";
+                return $"Unity 音频输出设备初始化失败。{attemptedSummary}{outputTail}";
+            }
+
             string tail = string.IsNullOrWhiteSpace(lastFailureReason)
                 ? "请切换到其他麦克风后重试。"
                 : $"最后一次失败原因：{lastFailureReason}";
 
             return $"麦克风启动失败。{attemptedSummary}{tail}";
+        }
+
+        private string BuildMicrophoneImmediateStartFailureMessage(string deviceName, int sampleRate, string details)
+        {
+            string displayName = string.IsNullOrWhiteSpace(deviceName) ? CurrentMicrophoneDisplayName : deviceName;
+            string normalizedDetails = string.IsNullOrWhiteSpace(details) ? "Microphone.Start returned no clip." : details.Trim();
+            string prefix = RuntimeAudioRecovery.IsOutputDeviceInitializationFailure(normalizedDetails)
+                ? "Unity 音频输出设备初始化失败"
+                : "麦克风启动失败";
+            return $"{prefix}：{displayName}，采样率 {sampleRate}Hz。{normalizedDetails}";
+        }
+
+        private static bool IsOutputDeviceFailureMessage(string message)
+        {
+            return RuntimeAudioRecovery.IsOutputDeviceInitializationFailure(message) ||
+                   (!string.IsNullOrWhiteSpace(message) &&
+                    message.IndexOf("Unity 音频输出设备初始化失败", StringComparison.OrdinalIgnoreCase) >= 0);
         }
 
         private string[] GetAvailableMicrophoneDevices()
@@ -4076,6 +4117,7 @@ namespace DesktopAI
 
         private async Task<bool> TryStartRecordingClipAsync(string deviceName, int clipLengthSeconds)
         {
+            lastMicrophoneStartFailureReason = null;
             foreach (int sampleRate in GetRecordingSampleRateCandidates(deviceName))
             {
                 bool attemptedOutputRecovery = false;
@@ -4088,11 +4130,12 @@ namespace DesktopAI
                         Debug.Log(
                             $"[Backend] Trying microphone start. Device={FormatDeviceName(deviceName)}, " +
                             $"sampleRate={sampleRate}Hz, attempt={attemptIndex + 1}");
+                        string recoveryDetails = string.Empty;
                         attemptClip = Microphone.Start(deviceName, false, Mathf.Max(1, clipLengthSeconds), sampleRate);
                         if (attemptClip == null)
                         {
                             if (!attemptedOutputRecovery &&
-                                RuntimeAudioRecovery.TryRecoverOutputDevice("[Backend]", out string recoveryDetails))
+                                RuntimeAudioRecovery.TryRecoverOutputDevice("[Backend]", out recoveryDetails))
                             {
                                 attemptedOutputRecovery = true;
                                 Debug.LogWarning(
@@ -4102,6 +4145,12 @@ namespace DesktopAI
                                 continue;
                             }
 
+                            lastMicrophoneStartFailureReason = BuildMicrophoneImmediateStartFailureMessage(
+                                deviceName,
+                                sampleRate,
+                                string.IsNullOrWhiteSpace(recoveryDetails)
+                                    ? "Microphone.Start returned null."
+                                    : $"Microphone.Start returned null. {recoveryDetails}");
                             break;
                         }
 
@@ -4115,6 +4164,7 @@ namespace DesktopAI
 
                         Debug.LogWarning(
                             $"[Backend] Microphone start timed out. Device={FormatDeviceName(deviceName)}, sampleRate={sampleRate}Hz, timeout={MicrophoneStartTimeoutSeconds:F1}s");
+                        lastMicrophoneStartFailureReason = BuildMicrophoneStartTimeoutMessage(deviceName);
                         break;
                     }
                     catch (Exception exception)
@@ -4128,6 +4178,10 @@ namespace DesktopAI
                         Debug.LogWarning(
                             $"[Backend] Microphone start attempt failed. Device={FormatDeviceName(deviceName)}, sampleRate={sampleRate}Hz. {exception.Message}" +
                             (recoveredOutput ? $" Retrying after Unity audio recovery. {recoveryDetails}" : string.Empty));
+                        lastMicrophoneStartFailureReason = BuildMicrophoneImmediateStartFailureMessage(
+                            deviceName,
+                            sampleRate,
+                            exception.Message);
 
                         if (recoveredOutput)
                         {

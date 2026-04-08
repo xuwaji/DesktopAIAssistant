@@ -25,6 +25,12 @@ namespace DesktopAI
         private const float MonitoringStartRetryDelaySeconds = 0.35f;
         private const int MonitoringStartRetryPasses = 2;
         private const float MonitoringDeviceFailureCooldownSeconds = 8f;
+        private const float MonitoringOutputRecoveryCooldownSeconds = 6f;
+        private const float MonitoringOutputRecoverySuccessSettleSeconds = 2.2f;
+        private const float MonitoringOutputRecoveryEscalationWindowSeconds = 18f;
+        private const float MonitoringOutputRecoverySuccessEscalationStepSeconds = 1.2f;
+        private const float MonitoringOutputRecoveryFailureEscalationStepSeconds = 2.4f;
+        private const float MonitoringOutputRecoveryMaxCooldownSeconds = 18f;
         private const float LocalKeywordVerificationWindowSeconds = 0.52f;
         private const float LocalKeywordVerificationMinRms = 0.0021f;
         private const float LocalKeywordVerificationMinPeak = 0.02f;
@@ -300,6 +306,9 @@ namespace DesktopAI
         private float lastRejectedExactShortLocalKeywordPeak;
         private int lastSnippetAbsoluteEndSample = -1;
         private float monitoringRestartNotBefore;
+        private float monitoringOutputRecoveryBlockedUntil;
+        private int monitoringOutputRecoveryIssueStreak;
+        private float monitoringLastOutputRecoveryIssueAt = -999f;
         private float listeningSuspendedUntil;
         private string lastTriggeredWakeKey;
         private float lastTriggeredWakeAt;
@@ -479,7 +488,9 @@ namespace DesktopAI
             CancellationTokenSource cts = new CancellationTokenSource();
             listeningCts = cts;
             loopRunning = true;
-            StartLocalKeywordRecognizer();
+#if (UNITY_STANDALONE_WIN || UNITY_EDITOR_WIN) && !UNITY_WEBGL
+            EnsureLocalKeywordRecognizerState();
+#endif
             _ = ListenLoopAsync(cts);
         }
 
@@ -956,6 +967,12 @@ namespace DesktopAI
 
         private async Task<bool> EnsureMonitoringMicrophoneStartedAsync(string deviceName, CancellationToken token)
         {
+            if (IsMonitoringOutputRecoveryBlocked(out _))
+            {
+                ReportMicrophoneWarning("Unity 音频输出设备初始化失败，唤醒监听正在等待音频系统恢复。");
+                return false;
+            }
+
             if (monitoringClip != null &&
                 !string.IsNullOrWhiteSpace(monitoringDeviceName) &&
                 Microphone.IsRecording(monitoringDeviceName))
@@ -996,18 +1013,23 @@ namespace DesktopAI
                                 attemptClip = Microphone.Start(candidateDeviceName, true, clipLengthSeconds, sampleRate);
                                 if (attemptClip == null)
                                 {
-                                    if (!attemptedOutputRecovery &&
-                                        RuntimeAudioRecovery.TryRecoverOutputDevice("[WakeWord]", out string recoveryDetails))
+                                    string recoveryDetails = string.Empty;
+                                    bool recoveredOutput = false;
+                                    if (!attemptedOutputRecovery)
                                     {
-                                        attemptedOutputRecovery = true;
-                                        Debug.LogWarning(
-                                            $"[WakeWord] Monitoring microphone returned null on start. Device={candidateDeviceName}, " +
-                                            $"sampleRate={sampleRate}Hz. Retrying after Unity audio recovery. {recoveryDetails}");
-                                        monitoringRestartNotBefore = Mathf.Max(
-                                            monitoringRestartNotBefore,
-                                            Time.unscaledTime + MonitoringRestartSettleSeconds);
-                                        await DelaySecondsAsync(MonitoringStartRetryDelaySeconds, token);
-                                        continue;
+                                        recoveredOutput = RuntimeAudioRecovery.TryRecoverOutputDevice("[WakeWord]", out recoveryDetails);
+                                        if (recoveredOutput || RuntimeAudioRecovery.IsOutputDeviceInitializationFailure(recoveryDetails))
+                                        {
+                                            attemptedOutputRecovery = recoveredOutput;
+                                            ArmMonitoringOutputRecoveryCooldown(recoveredOutput, recoveryDetails);
+                                            Debug.LogWarning(
+                                                $"[WakeWord] Monitoring microphone returned null on start. Device={candidateDeviceName}, " +
+                                                $"sampleRate={sampleRate}Hz. Waiting for Unity audio recovery before the next monitoring attempt. {recoveryDetails}");
+                                            monitoringRestartNotBefore = Mathf.Max(
+                                                monitoringRestartNotBefore,
+                                                Time.unscaledTime + MonitoringRestartSettleSeconds);
+                                            return false;
+                                        }
                                     }
 
                                     break;
@@ -1035,6 +1057,9 @@ namespace DesktopAI
                                 monitoringLoopCount = 0;
                                 lastSnippetAbsoluteEndSample = -1;
                                 monitoringRestartNotBefore = Time.unscaledTime;
+                                monitoringOutputRecoveryBlockedUntil = 0f;
+                                monitoringOutputRecoveryIssueStreak = 0;
+                                monitoringLastOutputRecoveryIssueAt = -999f;
                                 ClearMonitoringDeviceBlock(candidateDeviceName);
                                 if (!string.Equals(candidateDeviceName, deviceName, StringComparison.OrdinalIgnoreCase))
                                 {
@@ -1060,10 +1085,15 @@ namespace DesktopAI
                                     RuntimeAudioRecovery.IsOutputDeviceInitializationFailure(exception) &&
                                     RuntimeAudioRecovery.TryRecoverOutputDevice("[WakeWord]", out recoveryDetails);
 
+                                if (RuntimeAudioRecovery.IsOutputDeviceInitializationFailure(exception))
+                                {
+                                    ArmMonitoringOutputRecoveryCooldown(recoveredOutput, recoveredOutput ? recoveryDetails : exception.Message);
+                                }
+
                                 BlockMonitoringDevice(candidateDeviceName, exception.Message);
                                 Debug.LogWarning(
                                     $"[WakeWord] Continuous microphone start failed. Device={candidateDeviceName}, sampleRate={sampleRate}Hz. {exception.Message}" +
-                                    (recoveredOutput ? $" Retrying after Unity audio recovery. {recoveryDetails}" : string.Empty));
+                                    (recoveredOutput ? $" Waiting for Unity audio recovery before the next monitoring attempt. {recoveryDetails}" : string.Empty));
                                 if (attemptClip != null)
                                 {
                                     TryStopMicrophone(candidateDeviceName);
@@ -1076,9 +1106,7 @@ namespace DesktopAI
 
                                 if (recoveredOutput)
                                 {
-                                    attemptedOutputRecovery = true;
-                                    await DelaySecondsAsync(MonitoringStartRetryDelaySeconds, token);
-                                    continue;
+                                    return false;
                                 }
 
                                 encounteredImmediateStartFailure = true;
@@ -1103,6 +1131,53 @@ namespace DesktopAI
             }
 
             return false;
+        }
+
+        private void ArmMonitoringOutputRecoveryCooldown(bool recoveredOutput, string details)
+        {
+            float now = Time.unscaledTime;
+            if (now - monitoringLastOutputRecoveryIssueAt <= MonitoringOutputRecoveryEscalationWindowSeconds)
+            {
+                monitoringOutputRecoveryIssueStreak = Mathf.Clamp(monitoringOutputRecoveryIssueStreak + 1, 1, 8);
+            }
+            else
+            {
+                monitoringOutputRecoveryIssueStreak = 1;
+            }
+
+            monitoringLastOutputRecoveryIssueAt = now;
+
+            float baseCooldownSeconds = recoveredOutput
+                ? MonitoringOutputRecoverySuccessSettleSeconds
+                : MonitoringOutputRecoveryCooldownSeconds;
+            float escalationStepSeconds = recoveredOutput
+                ? MonitoringOutputRecoverySuccessEscalationStepSeconds
+                : MonitoringOutputRecoveryFailureEscalationStepSeconds;
+            float cooldownSeconds = Mathf.Min(
+                MonitoringOutputRecoveryMaxCooldownSeconds,
+                baseCooldownSeconds + Mathf.Max(0, monitoringOutputRecoveryIssueStreak - 1) * escalationStepSeconds);
+
+            monitoringOutputRecoveryBlockedUntil = Mathf.Max(
+                monitoringOutputRecoveryBlockedUntil,
+                now + cooldownSeconds);
+            monitoringRestartNotBefore = Mathf.Max(
+                monitoringRestartNotBefore,
+                monitoringOutputRecoveryBlockedUntil);
+            StopLocalKeywordRecognizer();
+
+            if (Application.isEditor || Debug.isDebugBuild)
+            {
+                string suffix = string.IsNullOrWhiteSpace(details) ? string.Empty : $" {details}";
+                Debug.LogWarning(
+                    $"[WakeWord] Suspended continuous monitoring for {cooldownSeconds:F1}s after audio output recovery issue " +
+                    $"(streak={monitoringOutputRecoveryIssueStreak}).{suffix}");
+            }
+        }
+
+        private bool IsMonitoringOutputRecoveryBlocked(out float remainingSeconds)
+        {
+            remainingSeconds = Mathf.Max(0f, monitoringOutputRecoveryBlockedUntil - Time.unscaledTime);
+            return remainingSeconds > 0f;
         }
 
         private string[] EnumerateMonitoringStartDeviceCandidates(string preferredDeviceName)
@@ -3493,6 +3568,7 @@ namespace DesktopAI
         private void EnsureLocalKeywordRecognizerState()
         {
             bool microphoneAvailable = TryGetAvailableWakeWordMicrophone(out _, out string microphoneWarning);
+            bool outputRecoveryBlocked = IsMonitoringOutputRecoveryBlocked(out _);
             bool shouldRun =
                 loopRunning &&
                 listeningEnabled &&
@@ -3501,11 +3577,16 @@ namespace DesktopAI
                 !wakeWordTriggerInProgress &&
                 Time.unscaledTime >= listeningSuspendedUntil &&
                 (!controller.IsBusyForWakeWord || controller.CanAcceptVoiceInputWhileBusy) &&
-                microphoneAvailable;
+                microphoneAvailable &&
+                !outputRecoveryBlocked;
 
             if (!shouldRun)
             {
-                if (!microphoneAvailable && !string.IsNullOrWhiteSpace(microphoneWarning))
+                if (outputRecoveryBlocked)
+                {
+                    ReportMicrophoneWarning("Unity 音频输出设备初始化失败，唤醒监听正在等待音频系统恢复。");
+                }
+                else if (!microphoneAvailable && !string.IsNullOrWhiteSpace(microphoneWarning))
                 {
                     ReportMicrophoneWarning(microphoneWarning);
                 }

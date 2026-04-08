@@ -730,6 +730,12 @@ namespace DesktopAI
                 return "语音识别超时，请重试。";
             }
 
+            if (RuntimeAudioRecovery.IsOutputDeviceInitializationFailure(error) ||
+                error.IndexOf("Unity 音频输出设备初始化失败", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return "Unity 音频输出设备初始化失败，请检查扬声器、耳机或虚拟声卡。";
+            }
+
             if (error.IndexOf("Microphone did not become ready in time", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 error.IndexOf("麦克风启动超时", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 error.IndexOf("Failed to start microphone", StringComparison.OrdinalIgnoreCase) >= 0)
