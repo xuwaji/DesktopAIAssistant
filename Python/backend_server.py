@@ -3680,12 +3680,24 @@ def resolve_requested_mode(
     data = payload or {}
     if force_mode:
         return normalize_session_mode(force_mode)
-    return normalize_session_mode(
+
+    explicit_mode = (
         data.get("modeHint")
         or data.get("mode_hint")
         or data.get("mode")
-        or fallback_mode
     )
+    if explicit_mode:
+        return normalize_session_mode(explicit_mode)
+
+    thread_id = str(data.get("threadId", data.get("thread_id", "")) or "").strip()
+    if thread_id:
+        session = RUNTIME.get_conversation_session(thread_id)
+        if session:
+            session_mode = str(session.get("mode", "") or "").strip()
+            if session_mode:
+                return normalize_session_mode(session_mode)
+
+    return normalize_session_mode(fallback_mode)
 
 
 async def _execute_command_local(command: str) -> Tuple[bool, str]:
@@ -4302,7 +4314,7 @@ async def process_text_turn(
             return direct_payload, fallback_context, None, direct_status, direct_error_code
         return None, fallback_context, direct_error or error, direct_status, direct_error_code or error_code
 
-    if turn_context["route_strategy"] == "chat_light_workflow":
+    if turn_context["route_strategy"] in {"chat_light_workflow", "coding_safe_action_workflow"}:
         payload, error, status, error_code = await run_chat_light_workflow_turn(
             user_message,
             model_id,

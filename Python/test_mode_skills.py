@@ -37,6 +37,11 @@ class ModeSkillsTests(unittest.TestCase):
         strategy = resolve_route_strategy("请在这个项目里实现并修改相关文件", "coding", ["code-explain"])
         self.assertEqual(strategy, "coding_runtime")
 
+    def test_route_strategy_uses_safe_workflow_for_coding_desktop_action(self) -> None:
+        skills = select_active_skill_ids("帮我打开QQ音乐", "coding")
+        strategy = resolve_route_strategy("帮我打开QQ音乐", "coding", skills)
+        self.assertEqual(strategy, "coding_safe_action_workflow")
+
     def test_route_strategy_keeps_chat_requests_out_of_light_action_workflow(self) -> None:
         skills = select_active_skill_ids("帮我打开QQ音乐", "chat")
         strategy = resolve_route_strategy("帮我打开QQ音乐", "chat", skills)

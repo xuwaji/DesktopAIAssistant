@@ -611,10 +611,27 @@ def should_use_coding_agent_runtime(user_message: str, mode: Optional[str], acti
     if not text:
         return False
 
+    if "desktop-execute-safe" in active_skill_ids and infer_chat_light_actions(user_message) and not looks_like_code_request(user_message):
+        return False
+
     if "code-review" in active_skill_ids or "feature-planning" in active_skill_ids or "security-guard" in active_skill_ids:
         return True
 
     return _count_keyword_hits(text, CODING_RUNTIME_KEYWORDS) > 0
+
+
+def should_use_coding_safe_action_workflow(user_message: str, mode: Optional[str], active_skill_ids: Sequence[str]) -> bool:
+    normalized_mode = normalize_mode(mode)
+    if normalized_mode != "coding":
+        return False
+
+    if "desktop-execute-safe" not in active_skill_ids:
+        return False
+
+    if looks_like_code_request(user_message):
+        return False
+
+    return bool(infer_chat_light_actions(user_message))
 
 
 def resolve_route_strategy(user_message: str, mode: Optional[str], active_skill_ids: Sequence[str]) -> str:
@@ -622,7 +639,11 @@ def resolve_route_strategy(user_message: str, mode: Optional[str], active_skill_
     if normalized_mode == "companion":
         return "companion_direct"
     if normalized_mode == "coding":
-        return "coding_runtime" if should_use_coding_agent_runtime(user_message, normalized_mode, active_skill_ids) else "coding_augmented_chat"
+        if should_use_coding_agent_runtime(user_message, normalized_mode, active_skill_ids):
+            return "coding_runtime"
+        if should_use_coding_safe_action_workflow(user_message, normalized_mode, active_skill_ids):
+            return "coding_safe_action_workflow"
+        return "coding_augmented_chat"
     return "chat_augmented"
 
 

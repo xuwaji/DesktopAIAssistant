@@ -69,6 +69,7 @@ namespace DesktopAI
         private string backendClientToken;
         private string conversationThreadId;
         private string currentSessionMode = SessionModes.Chat;
+        private string pendingSessionMode = string.Empty;
         private string currentAvatarPresetId = string.Empty;
         private PanelBootstrapResult cachedPanelBootstrap;
         private int activeRecordingSampleRate = 16000;
@@ -98,7 +99,7 @@ namespace DesktopAI
         public string SelectedChatModelName => ResolveSelectedChatModelName();
         public bool UseExperimentalAgentChat => useExperimentalAgentChat;
         public string ConversationThreadId => EnsureConversationThreadId();
-        public string CurrentSessionMode => currentSessionMode;
+        public string CurrentSessionMode => GetEffectiveSessionMode();
         public string CurrentAvatarPresetId => currentAvatarPresetId;
         public PanelBootstrapResult CurrentPanelBootstrap => cachedPanelBootstrap;
         public string LastErrorCode => lastErrorCode;
@@ -906,7 +907,12 @@ namespace DesktopAI
             bool emitAssistantEvents)
         {
             System.Diagnostics.Stopwatch requestTimer = System.Diagnostics.Stopwatch.StartNew();
-            ChatRequest payload = new ChatRequest { message = message };
+            string requestedMode = GetEffectiveSessionMode();
+            ChatRequest payload = new ChatRequest
+            {
+                message = message,
+                mode = requestedMode,
+            };
             payload.modelId = string.IsNullOrWhiteSpace(modelIdOverride) ? ResolveSelectedModelIdForCurrentRoute() : modelIdOverride.Trim();
             payload.threadId = string.IsNullOrWhiteSpace(threadIdOverride)
                 ? EnsureConversationThreadId()
@@ -916,6 +922,9 @@ namespace DesktopAI
             byte[] body = System.Text.Encoding.UTF8.GetBytes(json);
 
             string route = ShouldUseAgentRoute() ? "/agent/chat" : "/chat";
+            Debug.Log(
+                $"[Backend] Sending chat request. Mode={requestedMode}, Route={route}, " +
+                $"Model={FormatChatModelLabel(payload.modelId)}, Thread={payload.threadId}");
             UnityWebRequest request = new UnityWebRequest($"{serverUrl}{route}", "POST");
             request.uploadHandler = new UploadHandlerRaw(body);
             request.downloadHandler = new DownloadHandlerBuffer();
@@ -930,11 +939,12 @@ namespace DesktopAI
             {
                 Debug.Log(
                     $"[Backend] Chat request completed in {requestTimer.ElapsedMilliseconds} ms. " +
-                    $"Model={FormatChatModelLabel(payload.modelId)}");
+                    $"Model={FormatChatModelLabel(payload.modelId)}, Mode={requestedMode}, Route={route}");
 
                 ChatResponse response = JsonUtility.FromJson<ChatResponse>(request.downloadHandler.text);
                 if (response != null && response.success)
                 {
+                    LogCommandBatch("Chat", route, requestedMode, response.mode, response.route_strategy, response.commands);
                     if (string.IsNullOrWhiteSpace(threadIdOverride) && !string.IsNullOrWhiteSpace(response.thread_id))
                     {
                         conversationThreadId = response.thread_id.Trim();
@@ -1317,6 +1327,8 @@ namespace DesktopAI
                 return CreatePanelBootstrapErrorResult("Backend unavailable");
             }
 
+            string previousPendingSessionMode = pendingSessionMode;
+            bool isModeSwitchCommand = false;
             try
             {
                 PanelCommandRequest payload = new PanelCommandRequest
@@ -1329,6 +1341,14 @@ namespace DesktopAI
                     preset_id = string.IsNullOrWhiteSpace(presetId) ? string.Empty : presetId.Trim(),
                     task_id = string.IsNullOrWhiteSpace(taskId) ? string.Empty : taskId.Trim(),
                 };
+                isModeSwitchCommand =
+                    string.Equals(payload.command, "set_mode", StringComparison.OrdinalIgnoreCase) &&
+                    !string.IsNullOrWhiteSpace(payload.mode);
+                if (isModeSwitchCommand)
+                {
+                    SetPendingSessionMode(payload.mode);
+                    Debug.Log($"[Backend] Pending session mode switched to {GetEffectiveSessionMode()} before server confirmation.");
+                }
 
                 UnityWebRequest request = new UnityWebRequest($"{serverUrl}/panel/commands", "POST");
                 request.uploadHandler = new UploadHandlerRaw(Encoding.UTF8.GetBytes(JsonUtility.ToJson(payload)));
@@ -1347,6 +1367,11 @@ namespace DesktopAI
                         return response;
                     }
 
+                    if (isModeSwitchCommand)
+                    {
+                        pendingSessionMode = previousPendingSessionMode;
+                    }
+
                     string error = response != null && !string.IsNullOrWhiteSpace(response.error)
                         ? response.error
                         : "Panel command parse failed";
@@ -1360,6 +1385,11 @@ namespace DesktopAI
                     }
 
                     return CreatePanelBootstrapErrorResult(error);
+                }
+
+                if (isModeSwitchCommand)
+                {
+                    pendingSessionMode = previousPendingSessionMode;
                 }
 
                 RequestErrorInfo errorInfo = GetRequestErrorInfo(request, $"Panel command {command}");
@@ -1376,6 +1406,10 @@ namespace DesktopAI
             }
             catch (Exception exception)
             {
+                if (isModeSwitchCommand)
+                {
+                    pendingSessionMode = previousPendingSessionMode;
+                }
                 if (reportErrors)
                 {
                     RaiseError(exception.Message);
@@ -1725,9 +1759,11 @@ namespace DesktopAI
         {
             try
             {
+                string requestedMode = GetEffectiveSessionMode();
                 WWWForm form = new WWWForm();
                 form.AddBinaryData("file", audioData, "audio.wav", "audio/wav");
                 ApplySelectedModelForCurrentRoute(form);
+                ApplySessionMode(form);
                 ApplyConversationThreadId(form);
                 if (useStreamingTts)
                 {
@@ -1735,6 +1771,9 @@ namespace DesktopAI
                 }
 
                 string route = ShouldUseAgentRoute() ? "/agent/one_shot" : "/one_shot";
+                Debug.Log(
+                    $"[Backend] Sending one-shot request. Mode={requestedMode}, Route={route}, " +
+                    $"Model={FormatChatModelLabel(ResolveSelectedModelIdForCurrentRoute())}, Thread={ConversationThreadId}");
                 UnityWebRequest request = UnityWebRequest.Post($"{serverUrl}{route}", form);
                 ApplyBackendAuthorizationHeaders(request);
                 request.timeout = Mathf.Max(60, oneShotTimeoutSeconds);
@@ -1748,6 +1787,7 @@ namespace DesktopAI
                     OneShotResponse response = JsonUtility.FromJson<OneShotResponse>(responseText);
                     if (response.success)
                     {
+                        LogCommandBatch("One-shot", route, requestedMode, response.mode, response.route_strategy, response.commands);
                         if (!string.IsNullOrWhiteSpace(response.thread_id))
                         {
                             conversationThreadId = response.thread_id.Trim();
@@ -3193,6 +3233,7 @@ namespace DesktopAI
                     : bootstrap.current_session != null
                         ? bootstrap.current_session.mode
                         : currentSessionMode);
+            ClearPendingSessionMode();
 
             string resolvedThreadId = !string.IsNullOrWhiteSpace(bootstrap.active_thread_id)
                 ? bootstrap.active_thread_id
@@ -3608,7 +3649,70 @@ namespace DesktopAI
 
         private bool ShouldUseAgentRoute()
         {
-            return SessionModes.UsesAgentRoute(currentSessionMode) || useExperimentalAgentChat;
+            return SessionModes.UsesAgentRoute(GetEffectiveSessionMode()) || useExperimentalAgentChat;
+        }
+
+        private string GetEffectiveSessionMode()
+        {
+            if (!string.IsNullOrWhiteSpace(pendingSessionMode))
+            {
+                return SessionModes.Normalize(pendingSessionMode);
+            }
+
+            return SessionModes.Normalize(currentSessionMode);
+        }
+
+        private void SetPendingSessionMode(string mode)
+        {
+            pendingSessionMode = string.IsNullOrWhiteSpace(mode) ? string.Empty : SessionModes.Normalize(mode);
+        }
+
+        private void ClearPendingSessionMode()
+        {
+            pendingSessionMode = string.Empty;
+        }
+
+        private void LogCommandBatch(
+            string operationName,
+            string route,
+            string requestedMode,
+            string responseMode,
+            string routeStrategy,
+            CommandInfo[] commands)
+        {
+            string normalizedRequestedMode = SessionModes.Normalize(requestedMode);
+            string normalizedResponseMode = string.IsNullOrWhiteSpace(responseMode)
+                ? "(missing)"
+                : SessionModes.Normalize(responseMode);
+
+            if (commands == null)
+            {
+                Debug.Log(
+                    $"[Backend] {operationName} response contained no commands array. " +
+                    $"RequestedMode={normalizedRequestedMode}, ResponseMode={normalizedResponseMode}, " +
+                    $"RouteStrategy={routeStrategy}, Route={route}");
+                return;
+            }
+
+            Debug.Log(
+                $"[Backend] {operationName} response command count={commands.Length}. " +
+                $"RequestedMode={normalizedRequestedMode}, ResponseMode={normalizedResponseMode}, " +
+                $"RouteStrategy={routeStrategy}, Route={route}");
+
+            for (int index = 0; index < commands.Length; index++)
+            {
+                CommandInfo command = commands[index];
+                if (command == null)
+                {
+                    Debug.Log($"[Backend] {operationName} command[{index}] is null.");
+                    continue;
+                }
+
+                Debug.Log(
+                    $"[Backend] {operationName} command[{index}] type={command.type}, value={command.value}, " +
+                    $"success={command.success}, blocked={command.blocked}, requiresConfirmation={command.requires_confirmation}, " +
+                    $"approved={command.approved}, executed={command.executed}, queued={command.queued}, output={command.output}");
+            }
         }
 
         private string ResolveSelectedModelIdForCurrentRoute()
@@ -3873,6 +3977,16 @@ namespace DesktopAI
             }
 
             form.AddField("modelId", modelId);
+        }
+
+        private void ApplySessionMode(WWWForm form)
+        {
+            if (form == null)
+            {
+                return;
+            }
+
+            form.AddField("mode", GetEffectiveSessionMode());
         }
 
         private void ApplyConversationThreadId(WWWForm form)
@@ -4612,6 +4726,8 @@ namespace DesktopAI
             public string model_id;
             public string model_name;
             public string thread_id;
+            public string mode;
+            public string route_strategy;
             public string stt_provider;
             public string stt_fallback_provider;
             public SttDiagnostics diagnostics;
@@ -4711,6 +4827,7 @@ namespace DesktopAI
             public string message;
             public string modelId;
             public string threadId;
+            public string mode;
             public string includeTts;
         }
 
@@ -4733,6 +4850,8 @@ namespace DesktopAI
             public string model_id;
             public string model_name;
             public string thread_id;
+            public string mode;
+            public string route_strategy;
             public TtsPayload tts;
         }
 
