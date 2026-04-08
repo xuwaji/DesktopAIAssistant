@@ -2486,12 +2486,16 @@ namespace DesktopAI
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             };
 
+            int bestScore = 0;
+            string bestMatchPath = string.Empty;
             foreach (string root in roots)
             {
-                if (TryFindApplicationTargetInDirectory(root, tokens, depthRemaining: 4, out string matchPath))
-                {
-                    return matchPath;
-                }
+                TryFindApplicationTargetInDirectory(root, tokens, depthRemaining: 4, ref bestScore, ref bestMatchPath);
+            }
+
+            if (!string.IsNullOrWhiteSpace(bestMatchPath))
+            {
+                return bestMatchPath;
             }
 
             return string.Empty;
@@ -2560,26 +2564,27 @@ namespace DesktopAI
             return builder.ToString();
         }
 
-        private static bool TryFindApplicationTargetInDirectory(
+        private static void TryFindApplicationTargetInDirectory(
             string rootPath,
             HashSet<string> tokens,
             int depthRemaining,
-            out string matchPath)
+            ref int bestScore,
+            ref string bestMatchPath)
         {
-            matchPath = string.Empty;
             if (string.IsNullOrWhiteSpace(rootPath) || !Directory.Exists(rootPath) || depthRemaining < 0)
             {
-                return false;
+                return;
             }
 
             try
             {
                 foreach (string filePath in Directory.EnumerateFiles(rootPath))
                 {
-                    if (IsApplicationCandidateMatch(filePath, tokens))
+                    int score = GetApplicationCandidateMatchScore(filePath, tokens);
+                    if (score > bestScore)
                     {
-                        matchPath = filePath;
-                        return true;
+                        bestScore = score;
+                        bestMatchPath = filePath;
                     }
                 }
             }
@@ -2590,28 +2595,23 @@ namespace DesktopAI
 
             if (depthRemaining == 0)
             {
-                return false;
+                return;
             }
 
             try
             {
                 foreach (string directoryPath in Directory.EnumerateDirectories(rootPath))
                 {
-                    if (TryFindApplicationTargetInDirectory(directoryPath, tokens, depthRemaining - 1, out matchPath))
-                    {
-                        return true;
-                    }
+                    TryFindApplicationTargetInDirectory(directoryPath, tokens, depthRemaining - 1, ref bestScore, ref bestMatchPath);
                 }
             }
             catch
             {
                 // Ignore inaccessible directories while scanning common application roots.
             }
-
-            return false;
         }
 
-        private static bool IsApplicationCandidateMatch(string filePath, HashSet<string> tokens)
+        private static int GetApplicationCandidateMatchScore(string filePath, HashSet<string> tokens)
         {
             string extension = Path.GetExtension(filePath);
             if (!string.Equals(extension, ".lnk", StringComparison.OrdinalIgnoreCase) &&
@@ -2619,24 +2619,42 @@ namespace DesktopAI
                 !string.Equals(extension, ".appref-ms", StringComparison.OrdinalIgnoreCase) &&
                 !string.Equals(extension, ".url", StringComparison.OrdinalIgnoreCase))
             {
-                return false;
+                return 0;
             }
 
             string compactFileName = CompactApplicationToken(Path.GetFileNameWithoutExtension(filePath));
             if (string.IsNullOrWhiteSpace(compactFileName))
             {
-                return false;
+                return 0;
             }
 
+            int bestScore = 0;
             foreach (string token in tokens)
             {
-                if (compactFileName.Contains(token) || token.Contains(compactFileName))
+                if (string.IsNullOrWhiteSpace(token))
                 {
-                    return true;
+                    continue;
+                }
+
+                if (string.Equals(compactFileName, token, StringComparison.OrdinalIgnoreCase))
+                {
+                    bestScore = Math.Max(bestScore, 1000 + token.Length);
+                    continue;
+                }
+
+                if (compactFileName.StartsWith(token, StringComparison.OrdinalIgnoreCase))
+                {
+                    bestScore = Math.Max(bestScore, 700 + token.Length);
+                    continue;
+                }
+
+                if (compactFileName.Contains(token))
+                {
+                    bestScore = Math.Max(bestScore, 400 + token.Length);
                 }
             }
 
-            return false;
+            return bestScore;
         }
 
         private static (bool success, string output) OpenUrlLocally(string url)
