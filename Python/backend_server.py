@@ -4049,9 +4049,24 @@ def resolve_chat_light_workflow_handler(action_type: str):
     return None
 
 
-def build_chat_light_workflow_response(command_results: List[Dict[str, Any]]) -> str:
+def build_chat_light_workflow_response(
+    command_results: List[Dict[str, Any]],
+    route_strategy: Optional[str] = None,
+) -> str:
     if not command_results:
         return "我这边没有识别到可以直接执行的轻量桌面动作。"
+
+    if str(route_strategy or "").strip().lower() == "coding_safe_action_workflow":
+        summaries: List[str] = []
+        for command in command_results:
+            command_type = str(command.get("type", "") or "").strip() or "action"
+            value = str(command.get("value", "") or "").strip()
+            if command.get("requires_confirmation", False):
+                summaries.append(f"{command_type} {value} 需要你确认后再执行")
+            else:
+                summaries.append(f"{command_type} {value}")
+
+        return "我来帮你处理这些桌面动作，具体结果以系统提示为准：" + "；".join(summaries) + "。"
 
     summaries: List[str] = []
     for command in command_results:
@@ -4170,7 +4185,10 @@ async def run_chat_light_workflow_turn(
         mode=turn_context.get("mode"),
         thread_id=thread_id,
     )
-    visible_response = build_chat_light_workflow_response(command_results)
+    visible_response = build_chat_light_workflow_response(
+        command_results,
+        route_strategy=turn_context.get("route_strategy"),
+    )
     resolved_model_id = model_id or DEFAULT_CHAT_PROFILE_ID
     persist_conversation_turn(
         resolved_model_id,
