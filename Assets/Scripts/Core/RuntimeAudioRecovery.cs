@@ -47,18 +47,23 @@ namespace DesktopAI
 
                 bool reset = AudioSettings.Reset(beforeConfiguration);
                 AudioConfiguration afterConfiguration = AudioSettings.GetConfiguration();
+                int microphoneDeviceCount = GetAvailableMicrophoneDeviceCount();
+                bool recovered = reset && microphoneDeviceCount > 0;
                 details =
                     $"AudioSettings.Reset(beforeSampleRate={beforeConfiguration.sampleRate}, beforeDspBufferSize={beforeConfiguration.dspBufferSize}, " +
                     $"beforeSpeakerMode={beforeConfiguration.speakerMode}, afterSampleRate={afterConfiguration.sampleRate}, " +
                     $"afterDspBufferSize={afterConfiguration.dspBufferSize}, afterSpeakerMode={afterConfiguration.speakerMode}, " +
-                    $"wasPaused={wasPaused}) => {reset}. {DescribeAudioState()}";
+                    $"wasPaused={wasPaused}, microphoneDevices={microphoneDeviceCount}) => {reset}. {DescribeAudioState()}";
 
-                if (!reset)
+                if (!recovered)
                 {
-                    Debug.LogWarning($"{owner} Unity audio output reset returned false.");
+                    Debug.LogWarning(
+                        !reset
+                            ? $"{owner} Unity audio output reset returned false."
+                            : $"{owner} Unity audio output reset completed, but microphone enumeration is still unavailable.");
                 }
 
-                return reset;
+                return recovered;
             }
             catch (Exception exception)
             {
@@ -80,6 +85,18 @@ namespace DesktopAI
             catch (Exception exception)
             {
                 return $"AudioState(unavailable: {exception.Message})";
+            }
+        }
+
+        private static int GetAvailableMicrophoneDeviceCount()
+        {
+            try
+            {
+                return Microphone.devices?.Length ?? 0;
+            }
+            catch
+            {
+                return 0;
             }
         }
     }

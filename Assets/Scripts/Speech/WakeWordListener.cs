@@ -22,6 +22,7 @@ namespace DesktopAI
         private static bool editorCleanupHooksRegistered;
 #endif
         private const float MonitoringRestartSettleSeconds = 0.65f;
+        private const float MonitoringInitialStartupDelaySeconds = 1.2f;
         private const float MonitoringStartRetryDelaySeconds = 0.35f;
         private const int MonitoringStartRetryPasses = 2;
         private const float MonitoringDeviceFailureCooldownSeconds = 8f;
@@ -488,6 +489,12 @@ namespace DesktopAI
             CancellationTokenSource cts = new CancellationTokenSource();
             listeningCts = cts;
             loopRunning = true;
+            if (monitoringClip == null)
+            {
+                monitoringRestartNotBefore = Mathf.Max(
+                    monitoringRestartNotBefore,
+                    Time.unscaledTime + MonitoringInitialStartupDelaySeconds);
+            }
 #if (UNITY_STANDALONE_WIN || UNITY_EDITOR_WIN) && !UNITY_WEBGL
             EnsureLocalKeywordRecognizerState();
 #endif
@@ -610,6 +617,12 @@ namespace DesktopAI
 
             if (controller.IsBusyForWakeWord && !controller.CanAcceptVoiceInputWhileBusy)
             {
+                return false;
+            }
+
+            if (IsMonitoringOutputRecoveryBlocked(out _))
+            {
+                ReportMicrophoneWarning("Unity 音频输出设备初始化失败，唤醒监听正在等待音频系统恢复。");
                 return false;
             }
 
@@ -1003,7 +1016,6 @@ namespace DesktopAI
                     for (int index = 0; index < sampleRateCandidates.Length; index++)
                     {
                         int sampleRate = sampleRateCandidates[index] > 0 ? sampleRateCandidates[index] : 16000;
-                        bool attemptedOutputRecovery = false;
                         AudioClip attemptClip = null;
 
                         try
@@ -1012,22 +1024,17 @@ namespace DesktopAI
                             if (attemptClip == null)
                             {
                                 string recoveryDetails = string.Empty;
-                                bool recoveredOutput = false;
-                                if (!attemptedOutputRecovery)
+                                bool recoveredOutput = RuntimeAudioRecovery.TryRecoverOutputDevice("[WakeWord]", out recoveryDetails);
+                                if (recoveredOutput || RuntimeAudioRecovery.IsOutputDeviceInitializationFailure(recoveryDetails))
                                 {
-                                    recoveredOutput = RuntimeAudioRecovery.TryRecoverOutputDevice("[WakeWord]", out recoveryDetails);
-                                    if (recoveredOutput || RuntimeAudioRecovery.IsOutputDeviceInitializationFailure(recoveryDetails))
-                                    {
-                                        attemptedOutputRecovery = recoveredOutput;
-                                        ArmMonitoringOutputRecoveryCooldown(recoveredOutput, recoveryDetails);
-                                        Debug.LogWarning(
-                                            $"[WakeWord] Monitoring microphone returned null on start. Device={candidateDeviceName}, " +
-                                            $"sampleRate={sampleRate}Hz. Waiting for Unity audio recovery before the next monitoring attempt. {recoveryDetails}");
-                                        monitoringRestartNotBefore = Mathf.Max(
-                                            monitoringRestartNotBefore,
-                                            Time.unscaledTime + MonitoringRestartSettleSeconds);
-                                        return false;
-                                    }
+                                    ArmMonitoringOutputRecoveryCooldown(recoveredOutput, recoveryDetails);
+                                    Debug.LogWarning(
+                                        $"[WakeWord] Monitoring microphone returned null on start. Device={candidateDeviceName}, " +
+                                        $"sampleRate={sampleRate}Hz. Waiting for Unity audio recovery before the next monitoring attempt. {recoveryDetails}");
+                                    monitoringRestartNotBefore = Mathf.Max(
+                                        monitoringRestartNotBefore,
+                                        Time.unscaledTime + MonitoringRestartSettleSeconds);
+                                    return false;
                                 }
 
                                 break;
@@ -1079,7 +1086,6 @@ namespace DesktopAI
                         {
                             string recoveryDetails = string.Empty;
                             bool recoveredOutput =
-                                !attemptedOutputRecovery &&
                                 RuntimeAudioRecovery.IsOutputDeviceInitializationFailure(exception) &&
                                 RuntimeAudioRecovery.TryRecoverOutputDevice("[WakeWord]", out recoveryDetails);
 
