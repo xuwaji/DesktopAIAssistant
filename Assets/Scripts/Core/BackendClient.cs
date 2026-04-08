@@ -2517,12 +2517,14 @@ namespace DesktopAI
             string normalized = string.IsNullOrWhiteSpace(appName) ? string.Empty : appName.Trim();
             AddToken(normalized);
             AddToken(Path.GetFileNameWithoutExtension(normalized));
+            AddToken(NormalizeApplicationLookupText(normalized));
 
             string lowered = normalized.ToLowerInvariant();
             if (lowered.Contains("qq音乐") || lowered.Contains("qqmusic") || lowered.Contains("qq music"))
             {
                 AddToken("QQMusic");
                 AddToken("QQMusic.exe");
+                AddToken("qqmusic");
             }
 
             if (lowered.Contains("微信") || lowered.Contains("wechat"))
@@ -2531,18 +2533,109 @@ namespace DesktopAI
                 AddToken("Weixin");
             }
 
+            if (lowered == "qq" || lowered.Contains("腾讯qq"))
+            {
+                AddToken("QQ");
+                AddToken("TencentQQ");
+            }
+
             if (lowered.Contains("网易云音乐") || lowered.Contains("cloudmusic"))
             {
                 AddToken("CloudMusic");
+                AddToken("NeteaseCloudMusic");
+                AddToken("NetEase Cloud Music");
             }
 
             if (lowered.Contains("vscode") || lowered.Contains("vs code") || lowered.Contains("visual studio code"))
             {
                 AddToken("Code");
                 AddToken("Code.exe");
+                AddToken("VSCode");
+            }
+
+            if (lowered.Contains("visual studio") && !lowered.Contains("code"))
+            {
+                AddToken("VisualStudio");
+                AddToken("devenv");
+            }
+
+            if (lowered.Contains("chrome") || lowered.Contains("谷歌"))
+            {
+                AddToken("Chrome");
+                AddToken("GoogleChrome");
+            }
+
+            if (lowered.Contains("edge"))
+            {
+                AddToken("msedge");
+                AddToken("Edge");
+            }
+
+            if (lowered.Contains("steam"))
+            {
+                AddToken("steam");
             }
 
             return tokens;
+        }
+
+        private static string NormalizeApplicationLookupText(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                return string.Empty;
+            }
+
+            string normalized = value.Trim();
+            string[] removableFragments =
+            {
+                "客户端",
+                "应用程序",
+                "应用",
+                "程序",
+                "软件",
+                "助手",
+                "桌面版",
+                "最新版",
+                "app",
+                "application",
+                "client",
+            };
+
+            for (int index = 0; index < removableFragments.Length; index++)
+            {
+                normalized = ReplaceIgnoreCase(normalized, removableFragments[index], string.Empty);
+            }
+
+            return normalized.Trim();
+        }
+
+        private static string ReplaceIgnoreCase(string source, string oldValue, string newValue)
+        {
+            if (string.IsNullOrEmpty(source) ||
+                string.IsNullOrEmpty(oldValue) ||
+                string.Equals(oldValue, newValue, StringComparison.Ordinal))
+            {
+                return source;
+            }
+
+            var builder = new StringBuilder(source.Length);
+            int searchIndex = 0;
+            while (searchIndex < source.Length)
+            {
+                int matchIndex = source.IndexOf(oldValue, searchIndex, StringComparison.OrdinalIgnoreCase);
+                if (matchIndex < 0)
+                {
+                    builder.Append(source, searchIndex, source.Length - searchIndex);
+                    break;
+                }
+
+                builder.Append(source, searchIndex, matchIndex - searchIndex);
+                builder.Append(newValue);
+                searchIndex = matchIndex + oldValue.Length;
+            }
+
+            return builder.ToString();
         }
 
         private static string CompactApplicationToken(string value)
@@ -2623,12 +2716,13 @@ namespace DesktopAI
             }
 
             string compactFileName = CompactApplicationToken(Path.GetFileNameWithoutExtension(filePath));
+            string compactFullPath = CompactApplicationToken(filePath);
             if (string.IsNullOrWhiteSpace(compactFileName))
             {
                 return 0;
             }
 
-            int bestScore = 0;
+            int bestScore = GetApplicationContainerScore(extension, compactFullPath);
             foreach (string token in tokens)
             {
                 if (string.IsNullOrWhiteSpace(token))
@@ -2654,7 +2748,98 @@ namespace DesktopAI
                 }
             }
 
+            if (bestScore > 0)
+            {
+                bestScore -= GetApplicationPenaltyScore(compactFileName, compactFullPath);
+            }
+
             return bestScore;
+        }
+
+        private static int GetApplicationContainerScore(string extension, string compactFullPath)
+        {
+            int score = 0;
+            if (string.Equals(extension, ".lnk", StringComparison.OrdinalIgnoreCase))
+            {
+                score += 120;
+            }
+            else if (string.Equals(extension, ".appref-ms", StringComparison.OrdinalIgnoreCase))
+            {
+                score += 100;
+            }
+            else if (string.Equals(extension, ".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                score += 60;
+            }
+            else if (string.Equals(extension, ".url", StringComparison.OrdinalIgnoreCase))
+            {
+                score += 40;
+            }
+
+            if (!string.IsNullOrWhiteSpace(compactFullPath))
+            {
+                if (compactFullPath.Contains("startmenu") || compactFullPath.Contains("programs"))
+                {
+                    score += 60;
+                }
+
+                if (compactFullPath.Contains("desktop"))
+                {
+                    score += 20;
+                }
+            }
+
+            return score;
+        }
+
+        private static int GetApplicationPenaltyScore(string compactFileName, string compactFullPath)
+        {
+            string candidate = $"{compactFileName} {compactFullPath}";
+            string[] severePenaltyKeywords =
+            {
+                "uninstall",
+                "unins",
+                "setup",
+                "installer",
+                "install",
+                "repair",
+                "remove",
+            };
+            string[] mediumPenaltyKeywords =
+            {
+                "update",
+                "updater",
+                "upgrade",
+                "helper",
+                "service",
+                "broker",
+                "crash",
+                "report",
+                "reporter",
+                "feedback",
+                "assistant",
+                "elevation",
+                "runtime",
+            };
+
+            int penalty = 0;
+            for (int index = 0; index < severePenaltyKeywords.Length; index++)
+            {
+                if (candidate.Contains(severePenaltyKeywords[index], StringComparison.OrdinalIgnoreCase))
+                {
+                    penalty += 600;
+                }
+            }
+
+            for (int index = 0; index < mediumPenaltyKeywords.Length; index++)
+            {
+                if (candidate.Contains(mediumPenaltyKeywords[index], StringComparison.OrdinalIgnoreCase))
+                {
+                    penalty += 180;
+                }
+            }
+
+            return penalty;
         }
 
         private static (bool success, string output) OpenUrlLocally(string url)
