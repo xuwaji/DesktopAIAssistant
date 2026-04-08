@@ -2227,12 +2227,6 @@ namespace DesktopAI
             OnCommandExecuted?.Invoke($"{command.type}: {command.value} -> {command.output}");
         }
 
-        private bool IsRemoteBackendMode()
-        {
-            return settings?.backend != null &&
-                   string.Equals(settings.backend.mode, "remote", StringComparison.OrdinalIgnoreCase);
-        }
-
         private static bool IsQueuedCommand(CommandInfo command)
         {
             if (command == null)
@@ -2251,7 +2245,7 @@ namespace DesktopAI
 
         private static bool IsRemoteQueueFailure(CommandInfo command)
         {
-            if (command == null || command.success)
+            if (command == null)
             {
                 return false;
             }
@@ -2271,23 +2265,57 @@ namespace DesktopAI
                 ? string.Empty
                 : command.type.Trim().ToLowerInvariant();
             return normalizedType == "open" ||
+                   normalizedType == "open_application" ||
                    normalizedType == "url" ||
+                   normalizedType == "open_url" ||
                    normalizedType == "folder" ||
-                   normalizedType == "search";
+                   normalizedType == "open_folder" ||
+                   normalizedType == "search" ||
+                   normalizedType == "search_files";
+        }
+
+        private static bool IsRemoteExecutionUnavailableOutput(string output)
+        {
+            if (string.IsNullOrWhiteSpace(output))
+            {
+                return false;
+            }
+
+            string normalized = output.Trim();
+            return normalized.IndexOf("Failed to queue", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   normalized.IndexOf("Executor bridge is disabled", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   normalized.IndexOf("remote desktop actions are unavailable", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   normalized.IndexOf("executor_default_device_id is not configured", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   normalized.IndexOf("远端执行链路未能完成", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   normalized.IndexOf("远端仅返回了排队结果", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         private static bool ShouldTryLocalSafeCommandFallback(CommandInfo command)
         {
-            return IsLocallyRunnableSafeCommand(command) &&
-                   (IsQueuedCommand(command) || IsRemoteQueueFailure(command));
+            if (!IsLocallyRunnableSafeCommand(command) ||
+                command == null ||
+                command.blocked ||
+                command.requires_confirmation ||
+                command.executed)
+            {
+                return false;
+            }
+
+            return IsQueuedCommand(command) ||
+                   IsRemoteQueueFailure(command) ||
+                   IsRemoteExecutionUnavailableOutput(command.output);
         }
 
         private async Task<bool> TryExecuteQueuedSafeCommandLocallyAsync(CommandInfo command)
         {
-            if (!IsRemoteBackendMode() || !ShouldTryLocalSafeCommandFallback(command))
+            if (!ShouldTryLocalSafeCommandFallback(command))
             {
                 return false;
             }
+
+            Debug.Log(
+                $"[Backend] Attempting local safe-command fallback. type={command.type}, value={command.value}, " +
+                $"success={command.success}, queued={command.queued}, executed={command.executed}, output={command.output}");
 
             (bool success, string output) = await ExecuteSafeCommandLocallyAsync(command);
             string remoteOutput = string.IsNullOrWhiteSpace(command.output)
@@ -2315,12 +2343,16 @@ namespace DesktopAI
             switch (normalizedType)
             {
                 case "open":
+                case "open_application":
                     return await OpenApplicationLocallyAsync(value);
                 case "url":
+                case "open_url":
                     return OpenUrlLocally(value);
                 case "folder":
+                case "open_folder":
                     return OpenFolderLocally(value);
                 case "search":
+                case "search_files":
                     return await SearchFilesLocallyAsync(value);
                 default:
                     return (false, $"Unsupported local command type: {normalizedType}");
