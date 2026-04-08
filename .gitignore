@@ -38,6 +38,10 @@ Assets/Scripts/Core/*
 Assets/Scripts/Speech/*
 !Assets/Editor/MissingScriptScanner.cs
 !Assets/Editor/MissingScriptScanner.cs.meta
+!Assets/Editor/DesktopAiFontSetup.cs
+!Assets/Editor/DesktopAiFontSetup.cs.meta
+!Assets/Editor/DesktopAiSceneSanitizer.cs
+!Assets/Editor/DesktopAiSceneSanitizer.cs.meta
 !Assets/Scripts/Core/BackendClient.cs
 !Assets/Scripts/Core/MainSceneController.cs
 !Assets/Scripts/Core/RuntimeAudioRecovery.cs

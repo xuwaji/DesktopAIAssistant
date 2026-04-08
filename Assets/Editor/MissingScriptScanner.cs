@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Text;
 using UnityEditor;
+using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
@@ -13,13 +14,15 @@ namespace DesktopAI.Editor
         public static void ScanMissingScripts()
         {
             var findings = new List<string>();
+            var scannedScenePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-            ScanOpenScenes(findings);
+            ScanOpenScenes(findings, scannedScenePaths);
+            ScanSceneAssets(findings, scannedScenePaths);
             ScanPrefabs(findings);
 
             if (findings.Count == 0)
             {
-                Debug.Log("[MissingScriptScanner] No missing scripts found in open scenes or prefabs under Assets.");
+                Debug.Log("[MissingScriptScanner] No missing scripts found in scene assets, open scenes, or prefabs under Assets.");
                 EditorUtility.DisplayDialog("Missing Script Scanner", "No missing scripts found.", "OK");
                 return;
             }
@@ -35,7 +38,7 @@ namespace DesktopAI.Editor
             EditorUtility.DisplayDialog("Missing Script Scanner", $"Found {findings.Count} missing script reference(s). Check Console for details.", "OK");
         }
 
-        private static void ScanOpenScenes(List<string> findings)
+        private static void ScanOpenScenes(List<string> findings, HashSet<string> scannedScenePaths)
         {
             for (int sceneIndex = 0; sceneIndex < SceneManager.sceneCount; sceneIndex++)
             {
@@ -45,11 +48,59 @@ namespace DesktopAI.Editor
                     continue;
                 }
 
-                GameObject[] roots = scene.GetRootGameObjects();
-                for (int rootIndex = 0; rootIndex < roots.Length; rootIndex++)
+                if (!string.IsNullOrWhiteSpace(scene.path))
                 {
-                    ScanGameObjectRecursive(roots[rootIndex], $"Scene:{scene.path}", findings);
+                    scannedScenePaths.Add(scene.path);
                 }
+
+                ScanScene(scene, $"Scene:{scene.path}", findings);
+            }
+        }
+
+        private static void ScanSceneAssets(List<string> findings, HashSet<string> scannedScenePaths)
+        {
+            string[] sceneGuids = AssetDatabase.FindAssets("t:Scene", new[] { "Assets" });
+            for (int index = 0; index < sceneGuids.Length; index++)
+            {
+                string scenePath = AssetDatabase.GUIDToAssetPath(sceneGuids[index]);
+                if (string.IsNullOrWhiteSpace(scenePath) || scannedScenePaths.Contains(scenePath))
+                {
+                    continue;
+                }
+
+                Scene loadedScene = default(Scene);
+                bool openedForScan = false;
+
+                try
+                {
+                    loadedScene = EditorSceneManager.OpenScene(scenePath, OpenSceneMode.Additive);
+                    openedForScan = loadedScene.IsValid() && loadedScene.isLoaded;
+                    if (openedForScan)
+                    {
+                        ScanScene(loadedScene, $"SceneAsset:{scenePath}", findings);
+                    }
+                }
+                finally
+                {
+                    if (openedForScan && loadedScene.IsValid() && loadedScene.isLoaded)
+                    {
+                        EditorSceneManager.CloseScene(loadedScene, true);
+                    }
+                }
+            }
+        }
+
+        private static void ScanScene(Scene scene, string containerLabel, List<string> findings)
+        {
+            if (!scene.IsValid() || !scene.isLoaded)
+            {
+                return;
+            }
+
+            GameObject[] roots = scene.GetRootGameObjects();
+            for (int rootIndex = 0; rootIndex < roots.Length; rootIndex++)
+            {
+                ScanGameObjectRecursive(roots[rootIndex], containerLabel, findings);
             }
         }
 
