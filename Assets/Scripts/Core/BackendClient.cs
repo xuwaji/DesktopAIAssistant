@@ -2484,6 +2484,8 @@ namespace DesktopAI
 
             int bestScore = 0;
             string bestMatchPath = string.Empty;
+            int secondBestScore = 0;
+            string secondBestPath = string.Empty;
             foreach (string root in roots)
             {
                 TryFindApplicationTargetInDirectory(
@@ -2492,19 +2494,23 @@ namespace DesktopAI
                     appName,
                     depthRemaining: GetApplicationSearchDepth(root),
                     ref bestScore,
-                    ref bestMatchPath);
+                    ref bestMatchPath,
+                    ref secondBestScore,
+                    ref secondBestPath);
             }
 
             if (!string.IsNullOrWhiteSpace(bestMatchPath))
             {
                 int minimumAcceptedScore = GetMinimumAcceptedApplicationMatchScore(appName);
-                if (bestScore >= minimumAcceptedScore)
+                int minimumScoreGap = GetMinimumAcceptedApplicationScoreGap(appName, bestScore, secondBestScore);
+                int scoreGap = bestScore - secondBestScore;
+                if (bestScore >= minimumAcceptedScore && scoreGap >= minimumScoreGap)
                 {
                     return bestMatchPath;
                 }
 
                 Debug.LogWarning(
-                    $"[Backend] Rejected low-confidence application match. requested={appName}, score={bestScore}, threshold={minimumAcceptedScore}, candidate={bestMatchPath}");
+                    $"[Backend] Rejected low-confidence or ambiguous application match. requested={appName}, score={bestScore}, threshold={minimumAcceptedScore}, second={secondBestScore}, gap={scoreGap}, minGap={minimumScoreGap}, candidate={bestMatchPath}, secondCandidate={secondBestPath}");
             }
 
             return string.Empty;
@@ -2875,7 +2881,9 @@ namespace DesktopAI
             string requestedAppName,
             int depthRemaining,
             ref int bestScore,
-            ref string bestMatchPath)
+            ref string bestMatchPath,
+            ref int secondBestScore,
+            ref string secondBestPath)
         {
             if (string.IsNullOrWhiteSpace(rootPath) || !Directory.Exists(rootPath) || depthRemaining < 0)
             {
@@ -2887,11 +2895,13 @@ namespace DesktopAI
                 foreach (string filePath in Directory.EnumerateFiles(rootPath))
                 {
                     int score = GetApplicationCandidateMatchScore(filePath, tokens, requestedAppName);
-                    if (score > bestScore)
-                    {
-                        bestScore = score;
-                        bestMatchPath = filePath;
-                    }
+                    UpdateTopApplicationMatches(
+                        filePath,
+                        score,
+                        ref bestScore,
+                        ref bestMatchPath,
+                        ref secondBestScore,
+                        ref secondBestPath);
                 }
             }
             catch
@@ -2914,12 +2924,63 @@ namespace DesktopAI
                         requestedAppName,
                         depthRemaining - 1,
                         ref bestScore,
-                        ref bestMatchPath);
+                        ref bestMatchPath,
+                        ref secondBestScore,
+                        ref secondBestPath);
                 }
             }
             catch
             {
                 // Ignore inaccessible directories while scanning common application roots.
+            }
+        }
+
+        private static void UpdateTopApplicationMatches(
+            string filePath,
+            int score,
+            ref int bestScore,
+            ref string bestMatchPath,
+            ref int secondBestScore,
+            ref string secondBestPath)
+        {
+            if (score <= 0 || string.IsNullOrWhiteSpace(filePath))
+            {
+                return;
+            }
+
+            if (string.Equals(filePath, bestMatchPath, StringComparison.OrdinalIgnoreCase))
+            {
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                }
+
+                return;
+            }
+
+            if (score > bestScore)
+            {
+                secondBestScore = bestScore;
+                secondBestPath = bestMatchPath;
+                bestScore = score;
+                bestMatchPath = filePath;
+                return;
+            }
+
+            if (string.Equals(filePath, secondBestPath, StringComparison.OrdinalIgnoreCase))
+            {
+                if (score > secondBestScore)
+                {
+                    secondBestScore = score;
+                }
+
+                return;
+            }
+
+            if (score > secondBestScore)
+            {
+                secondBestScore = score;
+                secondBestPath = filePath;
             }
         }
 
@@ -3017,6 +3078,27 @@ namespace DesktopAI
             return 520;
         }
 
+        private static int GetMinimumAcceptedApplicationScoreGap(string requestedAppName, int bestScore, int secondBestScore)
+        {
+            string normalizedRequest = CompactApplicationToken(NormalizeApplicationLookupText(requestedAppName));
+            if (string.IsNullOrWhiteSpace(normalizedRequest))
+            {
+                return 160;
+            }
+
+            if (bestScore >= 1000 && secondBestScore <= 0)
+            {
+                return 0;
+            }
+
+            if (normalizedRequest.Length <= 3)
+            {
+                return 180;
+            }
+
+            return 120;
+        }
+
         private static bool IsApplicationCandidateCompatible(string requestedAppName, string compactFileName, string compactFullPath)
         {
             string normalizedRequest = CompactApplicationToken(NormalizeApplicationLookupText(requestedAppName));
@@ -3026,6 +3108,32 @@ namespace DesktopAI
             }
 
             string candidate = $"{compactFileName} {compactFullPath}";
+            bool requestedSystemTool =
+                normalizedRequest.Contains("powershell", StringComparison.OrdinalIgnoreCase) ||
+                normalizedRequest.Contains("cmd", StringComparison.OrdinalIgnoreCase) ||
+                normalizedRequest.Contains("terminal", StringComparison.OrdinalIgnoreCase) ||
+                normalizedRequest.Contains("命令提示符", StringComparison.OrdinalIgnoreCase) ||
+                normalizedRequest.Contains("控制面板", StringComparison.OrdinalIgnoreCase) ||
+                normalizedRequest.Contains("任务管理器", StringComparison.OrdinalIgnoreCase) ||
+                normalizedRequest.Contains("设备管理器", StringComparison.OrdinalIgnoreCase) ||
+                normalizedRequest.Contains("注册表", StringComparison.OrdinalIgnoreCase);
+            bool candidateLooksSystemTool =
+                candidate.Contains("powershell", StringComparison.OrdinalIgnoreCase) ||
+                candidate.Contains("windowsterminal", StringComparison.OrdinalIgnoreCase) ||
+                candidate.Contains("cmd", StringComparison.OrdinalIgnoreCase) ||
+                candidate.Contains("controlpanel", StringComparison.OrdinalIgnoreCase) ||
+                candidate.Contains("taskmanager", StringComparison.OrdinalIgnoreCase) ||
+                candidate.Contains("devmgmt", StringComparison.OrdinalIgnoreCase) ||
+                candidate.Contains("regedit", StringComparison.OrdinalIgnoreCase) ||
+                candidate.Contains("命令提示符", StringComparison.OrdinalIgnoreCase) ||
+                candidate.Contains("控制面板", StringComparison.OrdinalIgnoreCase) ||
+                candidate.Contains("任务管理器", StringComparison.OrdinalIgnoreCase) ||
+                candidate.Contains("设备管理器", StringComparison.OrdinalIgnoreCase);
+            if (candidateLooksSystemTool && !requestedSystemTool)
+            {
+                return false;
+            }
+
             bool requestedRemoteDesktop =
                 normalizedRequest.Contains("远程桌面", StringComparison.OrdinalIgnoreCase) ||
                 normalizedRequest.Contains("remotedesktop", StringComparison.OrdinalIgnoreCase) ||

@@ -2710,7 +2710,54 @@ namespace DesktopAI
                 return true;
             }
 
+            if (LooksLikeLocalAppOpenCandidate(normalizedTarget, compactTarget))
+            {
+                appName = normalizedTarget;
+                return true;
+            }
+
             return false;
+        }
+
+        private bool LooksLikeLocalAppOpenCandidate(string normalizedTarget, string compactTarget)
+        {
+            if (string.IsNullOrWhiteSpace(normalizedTarget) || string.IsNullOrWhiteSpace(compactTarget))
+            {
+                return false;
+            }
+
+            if (CountVisibleCharacters(normalizedTarget) <= 1 || CountVisibleCharacters(normalizedTarget) > 24)
+            {
+                return false;
+            }
+
+            string[] blockedUiTargets =
+            {
+                "编程模式",
+                "聊天模式",
+                "陪伴模式",
+                "编程",
+                "聊天",
+                "陪伴",
+                "设置",
+                "历史",
+                "任务",
+                "面板",
+                "控制台",
+                "日志",
+                "最近日志",
+            };
+
+            for (int index = 0; index < blockedUiTargets.Length; index++)
+            {
+                string blocked = blockedUiTargets[index];
+                if (normalizedTarget.IndexOf(blocked, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         private string TrimConversationIntentPhrase(string text, params string[] phrases)
