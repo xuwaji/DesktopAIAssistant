@@ -1004,115 +1004,110 @@ namespace DesktopAI
                     {
                         int sampleRate = sampleRateCandidates[index] > 0 ? sampleRateCandidates[index] : 16000;
                         bool attemptedOutputRecovery = false;
-                        for (int attemptIndex = 0; attemptIndex < 2; attemptIndex++)
+                        AudioClip attemptClip = null;
+
+                        try
                         {
-                            AudioClip attemptClip = null;
-
-                            try
-                            {
-                                attemptClip = Microphone.Start(candidateDeviceName, true, clipLengthSeconds, sampleRate);
-                                if (attemptClip == null)
-                                {
-                                    string recoveryDetails = string.Empty;
-                                    bool recoveredOutput = false;
-                                    if (!attemptedOutputRecovery)
-                                    {
-                                        recoveredOutput = RuntimeAudioRecovery.TryRecoverOutputDevice("[WakeWord]", out recoveryDetails);
-                                        if (recoveredOutput || RuntimeAudioRecovery.IsOutputDeviceInitializationFailure(recoveryDetails))
-                                        {
-                                            attemptedOutputRecovery = recoveredOutput;
-                                            ArmMonitoringOutputRecoveryCooldown(recoveredOutput, recoveryDetails);
-                                            Debug.LogWarning(
-                                                $"[WakeWord] Monitoring microphone returned null on start. Device={candidateDeviceName}, " +
-                                                $"sampleRate={sampleRate}Hz. Waiting for Unity audio recovery before the next monitoring attempt. {recoveryDetails}");
-                                            monitoringRestartNotBefore = Mathf.Max(
-                                                monitoringRestartNotBefore,
-                                                Time.unscaledTime + MonitoringRestartSettleSeconds);
-                                            return false;
-                                        }
-                                    }
-
-                                    break;
-                                }
-
-                                bool microphoneReady = await WaitForMicrophoneReadyAsync(candidateDeviceName, token);
-                                if (!microphoneReady)
-                                {
-                                    Debug.LogWarning(
-                                        $"[WakeWord] Microphone start timed out. Device={candidateDeviceName}, sampleRate={sampleRate}Hz");
-                                    BlockMonitoringDevice(candidateDeviceName, $"start timeout at {sampleRate}Hz");
-                                    TryStopMicrophone(candidateDeviceName);
-                                    Destroy(attemptClip);
-
-                                    monitoringRestartNotBefore = Mathf.Max(
-                                        monitoringRestartNotBefore,
-                                        Time.unscaledTime + MonitoringStartRetryDelaySeconds);
-                                    break;
-                                }
-
-                                monitoringClip = attemptClip;
-                                monitoringDeviceName = candidateDeviceName;
-                                monitoringSampleRate = sampleRate;
-                                monitoringLastPosition = Microphone.GetPosition(candidateDeviceName);
-                                monitoringLoopCount = 0;
-                                lastSnippetAbsoluteEndSample = -1;
-                                monitoringRestartNotBefore = Time.unscaledTime;
-                                monitoringOutputRecoveryBlockedUntil = 0f;
-                                monitoringOutputRecoveryIssueStreak = 0;
-                                monitoringLastOutputRecoveryIssueAt = -999f;
-                                ClearMonitoringDeviceBlock(candidateDeviceName);
-                                if (!string.Equals(candidateDeviceName, deviceName, StringComparison.OrdinalIgnoreCase))
-                                {
-                                    Debug.LogWarning(
-                                        $"[WakeWord] Preferred microphone '{deviceName}' was unavailable for monitoring. Falling back to '{candidateDeviceName}'.");
-                                }
-                                return true;
-                            }
-                            catch (OperationCanceledException)
-                            {
-                                if (attemptClip != null)
-                                {
-                                    TryStopMicrophone(candidateDeviceName);
-                                    Destroy(attemptClip);
-                                }
-                                throw;
-                            }
-                            catch (Exception exception)
+                            attemptClip = Microphone.Start(candidateDeviceName, true, clipLengthSeconds, sampleRate);
+                            if (attemptClip == null)
                             {
                                 string recoveryDetails = string.Empty;
-                                bool recoveredOutput =
-                                    !attemptedOutputRecovery &&
-                                    RuntimeAudioRecovery.IsOutputDeviceInitializationFailure(exception) &&
-                                    RuntimeAudioRecovery.TryRecoverOutputDevice("[WakeWord]", out recoveryDetails);
-
-                                if (RuntimeAudioRecovery.IsOutputDeviceInitializationFailure(exception))
+                                bool recoveredOutput = false;
+                                if (!attemptedOutputRecovery)
                                 {
-                                    ArmMonitoringOutputRecoveryCooldown(recoveredOutput, recoveredOutput ? recoveryDetails : exception.Message);
+                                    recoveredOutput = RuntimeAudioRecovery.TryRecoverOutputDevice("[WakeWord]", out recoveryDetails);
+                                    if (recoveredOutput || RuntimeAudioRecovery.IsOutputDeviceInitializationFailure(recoveryDetails))
+                                    {
+                                        attemptedOutputRecovery = recoveredOutput;
+                                        ArmMonitoringOutputRecoveryCooldown(recoveredOutput, recoveryDetails);
+                                        Debug.LogWarning(
+                                            $"[WakeWord] Monitoring microphone returned null on start. Device={candidateDeviceName}, " +
+                                            $"sampleRate={sampleRate}Hz. Waiting for Unity audio recovery before the next monitoring attempt. {recoveryDetails}");
+                                        monitoringRestartNotBefore = Mathf.Max(
+                                            monitoringRestartNotBefore,
+                                            Time.unscaledTime + MonitoringRestartSettleSeconds);
+                                        return false;
+                                    }
                                 }
 
-                                BlockMonitoringDevice(candidateDeviceName, exception.Message);
+                                break;
+                            }
+
+                            bool microphoneReady = await WaitForMicrophoneReadyAsync(candidateDeviceName, token);
+                            if (!microphoneReady)
+                            {
                                 Debug.LogWarning(
-                                    $"[WakeWord] Continuous microphone start failed. Device={candidateDeviceName}, sampleRate={sampleRate}Hz. {exception.Message}" +
-                                    (recoveredOutput ? $" Waiting for Unity audio recovery before the next monitoring attempt. {recoveryDetails}" : string.Empty));
-                                if (attemptClip != null)
-                                {
-                                    TryStopMicrophone(candidateDeviceName);
-                                    Destroy(attemptClip);
-                                }
+                                    $"[WakeWord] Microphone start timed out. Device={candidateDeviceName}, sampleRate={sampleRate}Hz");
+                                BlockMonitoringDevice(candidateDeviceName, $"start timeout at {sampleRate}Hz");
+                                TryStopMicrophone(candidateDeviceName);
+                                Destroy(attemptClip);
 
                                 monitoringRestartNotBefore = Mathf.Max(
                                     monitoringRestartNotBefore,
-                                    Time.unscaledTime + MonitoringRestartSettleSeconds);
-
-                                if (recoveredOutput)
-                                {
-                                    return false;
-                                }
-
-                                encounteredImmediateStartFailure = true;
+                                    Time.unscaledTime + MonitoringStartRetryDelaySeconds);
+                                break;
                             }
 
-                            break;
+                            monitoringClip = attemptClip;
+                            monitoringDeviceName = candidateDeviceName;
+                            monitoringSampleRate = sampleRate;
+                            monitoringLastPosition = Microphone.GetPosition(candidateDeviceName);
+                            monitoringLoopCount = 0;
+                            lastSnippetAbsoluteEndSample = -1;
+                            monitoringRestartNotBefore = Time.unscaledTime;
+                            monitoringOutputRecoveryBlockedUntil = 0f;
+                            monitoringOutputRecoveryIssueStreak = 0;
+                            monitoringLastOutputRecoveryIssueAt = -999f;
+                            ClearMonitoringDeviceBlock(candidateDeviceName);
+                            if (!string.Equals(candidateDeviceName, deviceName, StringComparison.OrdinalIgnoreCase))
+                            {
+                                Debug.LogWarning(
+                                    $"[WakeWord] Preferred microphone '{deviceName}' was unavailable for monitoring. Falling back to '{candidateDeviceName}'.");
+                            }
+                            return true;
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            if (attemptClip != null)
+                            {
+                                TryStopMicrophone(candidateDeviceName);
+                                Destroy(attemptClip);
+                            }
+                            throw;
+                        }
+                        catch (Exception exception)
+                        {
+                            string recoveryDetails = string.Empty;
+                            bool recoveredOutput =
+                                !attemptedOutputRecovery &&
+                                RuntimeAudioRecovery.IsOutputDeviceInitializationFailure(exception) &&
+                                RuntimeAudioRecovery.TryRecoverOutputDevice("[WakeWord]", out recoveryDetails);
+
+                            if (RuntimeAudioRecovery.IsOutputDeviceInitializationFailure(exception))
+                            {
+                                ArmMonitoringOutputRecoveryCooldown(recoveredOutput, recoveredOutput ? recoveryDetails : exception.Message);
+                            }
+
+                            BlockMonitoringDevice(candidateDeviceName, exception.Message);
+                            Debug.LogWarning(
+                                $"[WakeWord] Continuous microphone start failed. Device={candidateDeviceName}, sampleRate={sampleRate}Hz. {exception.Message}" +
+                                (recoveredOutput ? $" Waiting for Unity audio recovery before the next monitoring attempt. {recoveryDetails}" : string.Empty));
+                            if (attemptClip != null)
+                            {
+                                TryStopMicrophone(candidateDeviceName);
+                                Destroy(attemptClip);
+                            }
+
+                            monitoringRestartNotBefore = Mathf.Max(
+                                monitoringRestartNotBefore,
+                                Time.unscaledTime + MonitoringRestartSettleSeconds);
+
+                            if (recoveredOutput)
+                            {
+                                return false;
+                            }
+
+                            encounteredImmediateStartFailure = true;
                         }
 
                         if (encounteredImmediateStartFailure)
