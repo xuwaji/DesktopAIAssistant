@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using TMPro;
 using UnityEngine;
@@ -46,6 +47,8 @@ namespace DesktopAI
         private const int MaxConversationEntries = 120;
         private const string ConversationInputSourceTyped = "typed";
         private const string ConversationInputSourceVoice = "voice";
+        private static readonly Regex DesktopActionUrlPattern = new Regex(@"https?://[^\s\]\)）>}]+", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex DesktopActionWindowsPathPattern = new Regex(@"[A-Za-z]:\\(?:[^\\/:*?""<>|\r\n]+\\)*[^\\/:*?""<>|\r\n]*", RegexOptions.Compiled);
         private static readonly string[] WakeFollowUpStreamingFillerTokens =
         {
             "thank you",
@@ -2477,6 +2480,12 @@ namespace DesktopAI
                 }
                 else
                 {
+                    if (!await EnsureCodingModeForDesktopActionTurnAsync(turn))
+                    {
+                        CompleteConversationTurn(turn, null, "切换到编程模式失败，这次桌面动作没有执行成功。");
+                        return;
+                    }
+
                     Task<AssistantReply> chatReplyTask = backendClient.SendChatReplyAsync(turn.Command, turn.ThreadId, false, false);
                     Task completedTask = await Task.WhenAny(
                         chatReplyTask,
@@ -2517,6 +2526,120 @@ namespace DesktopAI
                 activeConversationTurnCount = 0;
                 FinalizeConversationPipelineIfIdle();
             }
+        }
+
+        private async Task<bool> EnsureCodingModeForDesktopActionTurnAsync(ConversationTurnRequest turn)
+        {
+            if (turn == null || backendClient == null)
+            {
+                return false;
+            }
+
+            if (!ShouldAutoSwitchToCodingForDesktopAction(turn.Command))
+            {
+                return true;
+            }
+
+            UpdateStatus("检测到桌面动作，正在自动切换到编程模式...");
+            PanelBootstrapResult result = await backendClient.SendPanelCommandAsync(
+                "set_mode",
+                mode: SessionModes.Coding,
+                reportErrors: false);
+            if (result == null || !result.success)
+            {
+                UpdateStatus(string.IsNullOrWhiteSpace(result?.error) ? "自动切换到编程模式失败。" : result.error);
+                RefreshShellPanelNow();
+                return false;
+            }
+
+            ApplyPanelBootstrapToScene(result, false, false);
+            AddToConversation(
+                $"<color=#888>{DateTime.Now:HH:mm:ss}</color> <color=#90EE90>[系统]</color> " +
+                $"已自动切换到编程模式，准备执行桌面动作。");
+            UpdateStatus("已自动切换到编程模式，正在执行桌面动作...");
+            RefreshShellPanelNow();
+            return true;
+        }
+
+        private bool ShouldAutoSwitchToCodingForDesktopAction(string commandText)
+        {
+            if (string.Equals(CurrentSessionMode, SessionModes.Coding, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            string normalizedText = NormalizeWakeWordCommand(commandText);
+            if (string.IsNullOrWhiteSpace(normalizedText))
+            {
+                return false;
+            }
+
+            if (TryNormalizeWakeWordSessionModeCommand(normalizedText, out _))
+            {
+                return false;
+            }
+
+            string loweredText = normalizedText.ToLowerInvariant();
+            bool hasOpenCue = ContainsAnyConversationCue(
+                loweredText,
+                "打开",
+                "启动",
+                "运行",
+                "open",
+                "launch",
+                "run");
+            bool hasSearchCue = ContainsAnyConversationCue(
+                loweredText,
+                "搜索",
+                "查找",
+                "search",
+                "find");
+            bool hasDesktopTargetCue = ContainsAnyConversationCue(
+                loweredText,
+                "网址",
+                "链接",
+                "网站",
+                "网页",
+                "url",
+                "link",
+                "folder",
+                "文件夹",
+                "目录",
+                "qq音乐",
+                "qq music",
+                "chrome",
+                "edge",
+                "vscode",
+                "visual studio",
+                "微信",
+                "qq");
+
+            if (DesktopActionUrlPattern.IsMatch(normalizedText) || DesktopActionWindowsPathPattern.IsMatch(normalizedText))
+            {
+                return true;
+            }
+
+            return hasSearchCue || (hasOpenCue && (hasDesktopTargetCue || normalizedText.Length <= 48));
+        }
+
+        private static bool ContainsAnyConversationCue(string text, params string[] cues)
+        {
+            if (string.IsNullOrWhiteSpace(text) || cues == null || cues.Length == 0)
+            {
+                return false;
+            }
+
+            foreach (string cue in cues)
+            {
+                string normalizedCue = string.IsNullOrWhiteSpace(cue) ? string.Empty : cue.Trim().ToLowerInvariant();
+                if (!string.IsNullOrWhiteSpace(normalizedCue) &&
+                    text.IndexOf(normalizedCue, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         private async void ObserveLateConversationTurnTask(Task<AssistantReply> task, ConversationTurnRequest turn)
