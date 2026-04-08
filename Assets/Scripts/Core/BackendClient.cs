@@ -317,6 +317,11 @@ namespace DesktopAI
 
         public async Task<string> StopRecordingAndRecognizeSilentlyAsync(string promptHint, int timeoutSeconds)
         {
+            return await StopRecordingAndRecognizeSilentlyAsync(promptHint, null, timeoutSeconds);
+        }
+
+        public async Task<string> StopRecordingAndRecognizeSilentlyAsync(string promptHint, string sttPurpose, int timeoutSeconds)
+        {
             byte[] wavData = await StopRecordingAndBuildWavAsync(reportErrors: false);
             if (wavData == null)
             {
@@ -324,7 +329,7 @@ namespace DesktopAI
             }
 
             System.Diagnostics.Stopwatch processTimer = System.Diagnostics.Stopwatch.StartNew();
-            string result = await RecognizeSpeechInternalAsync(wavData, false, false, promptHint, null, timeoutSeconds);
+            string result = await RecognizeSpeechInternalAsync(wavData, false, false, promptHint, sttPurpose, timeoutSeconds);
             processTimer.Stop();
             Debug.Log($"[Backend] Silent speech recognition pipeline finished in {processTimer.ElapsedMilliseconds} ms.");
             return result;
@@ -342,12 +347,21 @@ namespace DesktopAI
 
         public Task<string> RecognizeSpeechSilentlyWithHintAsync(byte[] audioData, string promptHint)
         {
-            return RecognizeSpeechInternalAsync(audioData, false, false, promptHint, null, null);
+            return RecognizeSpeechSilentlyWithHintAsync(audioData, promptHint, null, null);
         }
 
         public Task<string> RecognizeSpeechSilentlyWithHintAsync(byte[] audioData, string promptHint, int timeoutSeconds)
         {
-            return RecognizeSpeechInternalAsync(audioData, false, false, promptHint, null, timeoutSeconds);
+            return RecognizeSpeechSilentlyWithHintAsync(audioData, promptHint, null, timeoutSeconds);
+        }
+
+        public Task<string> RecognizeSpeechSilentlyWithHintAsync(
+            byte[] audioData,
+            string promptHint,
+            string sttPurpose,
+            int? timeoutSeconds = null)
+        {
+            return RecognizeSpeechInternalAsync(audioData, false, false, promptHint, sttPurpose, timeoutSeconds);
         }
 
         public Task<string> RecognizeWakeWordSilentlyAsync(byte[] audioData, string promptHint)

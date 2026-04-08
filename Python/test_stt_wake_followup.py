@@ -7,11 +7,18 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from backend_server import (  # noqa: E402
+    CONFIG,
     WAKE_FOLLOWUP_PURPOSE,
     _build_dashscope_asr_options,
+    _build_whisper_options,
     _normalize_stt_purpose,
     _normalize_stt_text,
+    _resolve_stt_initial_prompt,
 )
+
+
+class DummyWhisperModel:
+    device = None
 
 
 class WakeFollowUpSttTests(unittest.TestCase):
@@ -36,12 +43,35 @@ class WakeFollowUpSttTests(unittest.TestCase):
         self.assertEqual(cleaned, "帮我打开coding面板")
         self.assertFalse(diagnostics.get("wake_followup_tail_truncated", False))
 
-    def test_dashscope_asr_options_force_chinese_for_wake_followup(self) -> None:
-        self.assertEqual(
-            _build_dashscope_asr_options(WAKE_FOLLOWUP_PURPOSE).get("language"),
-            "zh",
-        )
+    def test_cleanup_keeps_english_app_name_with_open_command(self) -> None:
+        diagnostics = {"stt_purpose": WAKE_FOLLOWUP_PURPOSE}
+        cleaned = _normalize_stt_text("帮我打开QQ Music", diagnostics)
+
+        self.assertEqual(cleaned, "帮我打开QQ Music")
+        self.assertFalse(diagnostics.get("wake_followup_tail_truncated", False))
+
+    def test_dashscope_asr_options_do_not_force_chinese_for_wake_followup(self) -> None:
+        self.assertNotIn("language", _build_dashscope_asr_options(WAKE_FOLLOWUP_PURPOSE))
         self.assertNotIn("language", _build_dashscope_asr_options(None))
+
+    def test_whisper_options_do_not_force_configured_language_for_wake_followup(self) -> None:
+        original_language = CONFIG.get("stt_language")
+        try:
+            CONFIG["stt_language"] = "zh"
+            wake_followup_options = _build_whisper_options(DummyWhisperModel(), purpose=WAKE_FOLLOWUP_PURPOSE)
+            default_options = _build_whisper_options(DummyWhisperModel(), purpose=None)
+        finally:
+            CONFIG["stt_language"] = original_language
+
+        self.assertNotIn("language", wake_followup_options)
+        self.assertEqual(default_options.get("language"), "zh")
+
+    def test_wake_followup_prompt_preserves_english_app_names(self) -> None:
+        prompt = _resolve_stt_initial_prompt(None, purpose=WAKE_FOLLOWUP_PURPOSE)
+
+        self.assertIn("QQ Music", prompt)
+        self.assertIn("VS Code", prompt)
+        self.assertIn("英文应用名", prompt)
 
 
 if __name__ == "__main__":

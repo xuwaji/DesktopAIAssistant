@@ -47,6 +47,7 @@ namespace DesktopAI
         private const int MaxConversationEntries = 120;
         private const string ConversationInputSourceTyped = "typed";
         private const string ConversationInputSourceVoice = "voice";
+        private const string WakeFollowUpSttPurpose = "wake_followup";
         private static readonly Regex DesktopActionUrlPattern = new Regex(@"https?://[^\s\]\)）>}]+", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex DesktopActionWindowsPathPattern = new Regex(@"[A-Za-z]:\\(?:[^\\/:*?""<>|\r\n]+\\)*[^\\/:*?""<>|\r\n]*", RegexOptions.Compiled);
         private static readonly string[] WakeFollowUpStreamingFillerTokens =
@@ -1065,6 +1066,108 @@ namespace DesktopAI
             return builder.ToString();
         }
 
+        private int CountWakeFollowUpAsciiLetters(string text)
+        {
+            string normalizedText = NormalizeWakeWordCommand(text);
+            if (string.IsNullOrWhiteSpace(normalizedText))
+            {
+                return 0;
+            }
+
+            int asciiLetterCount = 0;
+            for (int index = 0; index < normalizedText.Length; index++)
+            {
+                char character = normalizedText[index];
+                if ((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z'))
+                {
+                    asciiLetterCount++;
+                }
+            }
+
+            return asciiLetterCount;
+        }
+
+        private int CountWakeFollowUpCjkCharacters(string text)
+        {
+            string normalizedText = NormalizeWakeWordCommand(text);
+            if (string.IsNullOrWhiteSpace(normalizedText))
+            {
+                return 0;
+            }
+
+            int cjkCount = 0;
+            for (int index = 0; index < normalizedText.Length; index++)
+            {
+                char character = normalizedText[index];
+                if (character >= 0x4E00 && character <= 0x9FFF)
+                {
+                    cjkCount++;
+                }
+            }
+
+            return cjkCount;
+        }
+
+        private bool HasWakeFollowUpActionContext(string contextText = null)
+        {
+            return ContainsStrongWakeFollowUpIntentCue(contextText) ||
+                   ContainsStrongWakeFollowUpIntentCue(wakeWordFollowUpStreamingTranscript) ||
+                   ContainsStrongWakeFollowUpIntentCue(pendingWakeWordCommandPrefix);
+        }
+
+        private bool LooksLikeWakeFollowUpActionCommandOrTarget(string transcript, string contextText = null)
+        {
+            string normalizedTranscript = NormalizeWakeWordCommand(transcript);
+            if (string.IsNullOrWhiteSpace(normalizedTranscript))
+            {
+                return false;
+            }
+
+            if (TryResolveDirectLocalApplicationLaunchTarget(normalizedTranscript, out _))
+            {
+                return true;
+            }
+
+            int asciiLetterCount = CountWakeFollowUpAsciiLetters(normalizedTranscript);
+            if (asciiLetterCount <= 0)
+            {
+                return false;
+            }
+
+            if (ContainsStrongWakeFollowUpIntentCue(normalizedTranscript))
+            {
+                return true;
+            }
+
+            string normalizedContext = NormalizeWakeWordCommand(contextText);
+            if (!string.IsNullOrWhiteSpace(normalizedContext) &&
+                TryResolveDirectLocalApplicationLaunchTarget($"{normalizedContext} {normalizedTranscript}", out _))
+            {
+                return true;
+            }
+
+            if (!HasWakeFollowUpActionContext(contextText))
+            {
+                return false;
+            }
+
+            int cjkCount = CountWakeFollowUpCjkCharacters(normalizedTranscript);
+            if (LooksLikeStreamingWakeFollowUpFillerTranscript(normalizedTranscript, asciiLetterCount, cjkCount))
+            {
+                return false;
+            }
+
+            string loweredTranscript = normalizedTranscript.ToLowerInvariant();
+            if (loweredTranscript.Contains("thank") ||
+                loweredTranscript.Contains("thanks") ||
+                loweredTranscript.Contains("bye"))
+            {
+                return false;
+            }
+
+            return CountVisibleCharacters(normalizedTranscript) <= 24;
+        }
+
         private bool LooksLikeGarbledWakeFollowUpTranscript(string transcript, bool isStreamingPartial = false)
         {
             string normalizedTranscript = NormalizeWakeWordCommand(transcript);
@@ -1073,26 +1176,13 @@ namespace DesktopAI
                 return true;
             }
 
-            int asciiLetterCount = 0;
-            int cjkCount = 0;
-            for (int index = 0; index < normalizedTranscript.Length; index++)
-            {
-                char character = normalizedTranscript[index];
-                if ((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z'))
-                {
-                    asciiLetterCount++;
-                }
-                else if (character >= 0x4E00 && character <= 0x9FFF)
-                {
-                    cjkCount++;
-                }
-            }
-
             if (IsAllowedMixedScriptWakeFollowUpControlPhrase(normalizedTranscript))
             {
                 return false;
             }
 
+            int asciiLetterCount = CountWakeFollowUpAsciiLetters(normalizedTranscript);
+            int cjkCount = CountWakeFollowUpCjkCharacters(normalizedTranscript);
             if (asciiLetterCount >= 4 && cjkCount <= 6)
             {
                 return true;
@@ -1123,6 +1213,11 @@ namespace DesktopAI
             }
 
             if (TryNormalizeWakeWordSessionModeCommand(normalizedTranscript, out _))
+            {
+                return true;
+            }
+
+            if (LooksLikeWakeFollowUpActionCommandOrTarget(normalizedTranscript))
             {
                 return true;
             }
@@ -1219,6 +1314,9 @@ namespace DesktopAI
                 "出来",
                 "打开",
                 "关闭",
+                "启动",
+                "运行",
+                "开启",
                 "播放",
                 "暂停",
                 "继续",
@@ -1229,6 +1327,12 @@ namespace DesktopAI
                 "搜索",
                 "切换",
                 "回到",
+                "open",
+                "launch",
+                "run",
+                "start",
+                "search",
+                "find",
                 "能听到吗",
                 "能听见吗",
             };
@@ -1264,7 +1368,7 @@ namespace DesktopAI
             return false;
         }
 
-        private bool IsLowConfidenceWakeFollowUpStreamingTail(string tailText)
+        private bool IsLowConfidenceWakeFollowUpStreamingTail(string tailText, string contextText = null)
         {
             string normalizedTail = NormalizeWakeWordCommand(tailText);
             if (string.IsNullOrWhiteSpace(normalizedTail))
@@ -1273,25 +1377,14 @@ namespace DesktopAI
             }
 
             if (IsAllowedMixedScriptWakeFollowUpControlPhrase(normalizedTail) ||
+                LooksLikeWakeFollowUpActionCommandOrTarget(normalizedTail, contextText) ||
                 ContainsStrongWakeFollowUpIntentCue(normalizedTail))
             {
                 return false;
             }
 
-            int asciiLetterCount = 0;
-            int cjkCount = 0;
-            for (int index = 0; index < normalizedTail.Length; index++)
-            {
-                char character = normalizedTail[index];
-                if ((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z'))
-                {
-                    asciiLetterCount++;
-                }
-                else if (character >= 0x4E00 && character <= 0x9FFF)
-                {
-                    cjkCount++;
-                }
-            }
+            int asciiLetterCount = CountWakeFollowUpAsciiLetters(normalizedTail);
+            int cjkCount = CountWakeFollowUpCjkCharacters(normalizedTail);
 
             if (LooksLikeStreamingWakeFollowUpFillerTranscript(normalizedTail, asciiLetterCount, cjkCount))
             {
@@ -1800,6 +1893,7 @@ namespace DesktopAI
                 transcript = await backendClient.RecognizeSpeechSilentlyWithHintAsync(
                     segmentWav,
                     promptHint,
+                    WakeFollowUpSttPurpose,
                     WakeFollowUpSegmentRecognitionTimeoutSeconds);
             }
             catch (Exception exception)
@@ -1860,7 +1954,7 @@ namespace DesktopAI
                     : normalizedTranscript.Substring(normalizedTranscript.Length - WakeFollowUpStreamingPromptTailChars);
 
             const string basePrompt =
-                "已唤醒后的短句识别，优先识别中文口语命令，如：在吗、你在吗、你好、出来一下、能听到吗、帮我打开。不要输出嗯、啊、oh、ah、yes、hey 这类口头填充词，拿不准时返回空。";
+                "已唤醒后的短句识别。提取唤醒后的真实命令，保留中文，也保留英文应用名、缩写、字母和数字，例如 QQ Music、WeChat、Chrome、Edge、VS Code、Visual Studio、Steam、Trae CN。不要把这些英文名称改写成中文近音词，不要输出嗯、啊、oh、ah、yes、hey 这类口头填充词，拿不准时返回空。";
 
             if (string.IsNullOrWhiteSpace(tailPrompt))
             {
@@ -1880,7 +1974,7 @@ namespace DesktopAI
             string normalizedPrefix = NormalizeWakeWordCommand(commandPrefix);
             if (!string.IsNullOrWhiteSpace(normalizedPrefix))
             {
-                return $"已唤醒后的短句识别，优先识别中文口语命令，如：在吗、你在吗、你好、出来一下、能听到吗、帮我打开。当前前缀：{normalizedPrefix}";
+                return $"{BuildWakeWordFollowUpStreamingPromptHint()} 当前前缀：{normalizedPrefix}";
             }
 
             return BuildWakeWordFollowUpStreamingPromptHint();
@@ -1890,7 +1984,7 @@ namespace DesktopAI
         {
             string normalizedPrefix = NormalizeWakeWordCommand(commandPrefix);
             const string basePrompt =
-                "这是唤醒词前后约2秒的预录音，可能包含唤醒词和唤醒后立刻说出的命令。只提取唤醒词后的中文短句命令，不要重复唤醒词，不要输出嗯、啊、oh、ah、yes、hey 这类口头填充词，拿不准时返回空。";
+                "这是唤醒词前后约2秒的预录音，可能包含唤醒词和唤醒后立刻说出的命令。只提取唤醒词后的真实短句命令，保留中文，也保留英文应用名、缩写、字母和数字，例如 QQ Music、WeChat、Chrome、Edge、VS Code、Visual Studio、Steam、Trae CN。不要重复唤醒词，不要把英文名称改写成中文近音词，不要输出嗯、啊、oh、ah、yes、hey 这类口头填充词，拿不准时返回空。";
             return string.IsNullOrWhiteSpace(normalizedPrefix)
                 ? basePrompt
                 : $"{basePrompt} 当前前缀：{normalizedPrefix}";
@@ -1945,6 +2039,7 @@ namespace DesktopAI
                 transcript = await backendClient.RecognizeSpeechSilentlyWithHintAsync(
                     preRollWav,
                     promptHint,
+                    WakeFollowUpSttPurpose,
                     WakeFollowUpPreRollRecognitionTimeoutSeconds);
             }
             catch (Exception exception)
@@ -2061,7 +2156,7 @@ namespace DesktopAI
             if (nextSegment.StartsWith(accumulated, StringComparison.OrdinalIgnoreCase))
             {
                 string appendedTail = nextSegment.Substring(accumulated.Length);
-                if (IsLowConfidenceWakeFollowUpStreamingTail(appendedTail))
+                if (IsLowConfidenceWakeFollowUpStreamingTail(appendedTail, accumulated))
                 {
                     return accumulated;
                 }
@@ -2075,7 +2170,7 @@ namespace DesktopAI
                 if (accumulated.EndsWith(nextSegment.Substring(0, overlap), StringComparison.OrdinalIgnoreCase))
                 {
                     string appendedTail = nextSegment.Substring(overlap);
-                    if (IsLowConfidenceWakeFollowUpStreamingTail(appendedTail))
+                    if (IsLowConfidenceWakeFollowUpStreamingTail(appendedTail, accumulated))
                     {
                         return accumulated;
                     }
@@ -2308,6 +2403,7 @@ namespace DesktopAI
                     string promptHint = BuildWakeWordFollowUpOneShotPromptHint(prefix);
                     Task<string> followUpRecognitionTask = backendClient.StopRecordingAndRecognizeSilentlyAsync(
                         promptHint,
+                        WakeFollowUpSttPurpose,
                         WakeFollowUpOneShotRecognitionTimeoutSeconds);
                     followUpTranscript = CanonicalizeWakeWordFollowUpTranscript(await followUpRecognitionTask);
                 }

@@ -261,7 +261,17 @@ WAKE_FOLLOWUP_ALLOWED_MIXED_SCRIPT_TOKENS = (
     "python",
     "unity",
     "vscode",
+    "vs code",
     "visual studio",
+    "qq",
+    "qq music",
+    "qqmusic",
+    "wechat",
+    "chrome",
+    "edge",
+    "steam",
+    "trae",
+    "trae cn",
 )
 WAKE_FOLLOWUP_TAIL_COMMAND_CUES = (
     "打开",
@@ -273,6 +283,18 @@ WAKE_FOLLOWUP_TAIL_COMMAND_CUES = (
     "帮我",
     "请",
     "执行",
+)
+WAKE_FOLLOWUP_ENGLISH_COMMAND_CUES = (
+    "open",
+    "launch",
+    "run",
+    "start",
+    "search",
+    "find",
+    "switch",
+    "play",
+    "pause",
+    "resume",
 )
 WAKE_FOLLOWUP_JAPANESE_CHAR_REGEX = re.compile(r"[\u3040-\u30ff]")
 DEFAULT_TECHNICAL_STT_PROMPT = (
@@ -2326,6 +2348,7 @@ def _build_whisper_options(
     fast_decode: bool = False,
 ) -> Dict[str, Any]:
     wakeword_mode = _is_wakeword_purpose(purpose)
+    wake_followup_mode = _is_wake_followup_purpose(purpose)
     options: Dict[str, Any] = {
         "task": "transcribe",
         "temperature": 0.0,
@@ -2339,7 +2362,7 @@ def _build_whisper_options(
         "verbose": False,
     }
 
-    if CONFIG["stt_language"] not in {"", "auto"}:
+    if CONFIG["stt_language"] not in {"", "auto"} and not wake_followup_mode:
         options["language"] = CONFIG["stt_language"]
 
     resolved_prompt = _resolve_stt_initial_prompt(prompt_override, purpose=purpose)
@@ -2390,7 +2413,11 @@ def _resolve_stt_initial_prompt(prompt_override: Optional[str], purpose: Optiona
         parts.append(configured_prompt)
 
     if wake_followup_mode:
-        parts.append("这是已唤醒后的中文短句识别，优先保留自然中文内容，不要输出 oh、ah、yeah、でも 这类口头填充词或杂音词。")
+        parts.append(
+            "这是已唤醒后的短句识别。保留中文，也保留英文应用名、缩写、字母和数字，"
+            "例如 QQ Music、WeChat、Chrome、Edge、VS Code、Visual Studio、Steam、Trae CN。"
+            "不要把这些英文名称改写成中文近音词，不要输出 oh、ah、yeah、でも 这类口头填充词或杂音词。"
+        )
 
     if not wakeword_mode:
         parts.append(DEFAULT_TECHNICAL_STT_PROMPT)
@@ -2698,9 +2725,42 @@ def _strip_wake_followup_noise_tokens(text: str) -> str:
     return cleaned
 
 
+def _count_ascii_letters(text: str) -> int:
+    total = 0
+    for character in str(text or ""):
+        lowered = character.lower()
+        if "a" <= lowered <= "z":
+            total += 1
+    return total
+
+
+def _looks_like_wake_followup_action_command(text: str) -> bool:
+    raw_text = str(text or "").strip()
+    if not raw_text:
+        return False
+
+    lowered_text = raw_text.lower()
+    compact_text = _normalize_text_for_match(raw_text)
+    ascii_letter_count = _count_ascii_letters(raw_text)
+
+    if any(token in lowered_text for token in WAKE_FOLLOWUP_ALLOWED_MIXED_SCRIPT_TOKENS):
+        return True
+
+    if any(cue in raw_text for cue in WAKE_FOLLOWUP_TAIL_COMMAND_CUES):
+        return ascii_letter_count >= 1 or _count_cjk_characters(raw_text) >= 2
+
+    if ascii_letter_count >= 3 and any(cue in compact_text for cue in WAKE_FOLLOWUP_ENGLISH_COMMAND_CUES):
+        return True
+
+    return False
+
+
 def _find_wake_followup_suspicious_tail_index(text: str) -> int:
     raw_text = str(text or "").strip()
     if not raw_text:
+        return -1
+
+    if _looks_like_wake_followup_action_command(raw_text):
         return -1
 
     first_foreign_index = -1
@@ -2715,6 +2775,9 @@ def _find_wake_followup_suspicious_tail_index(text: str) -> int:
     prefix = raw_text[:first_foreign_index].strip()
     tail = raw_text[first_foreign_index:].strip()
     if _count_cjk_characters(prefix) < 4:
+        return -1
+
+    if _looks_like_wake_followup_action_command(f"{prefix} {tail}"):
         return -1
 
     lowered_tail = tail.lower()
@@ -3377,7 +3440,7 @@ class LocalWhisperProvider(STTProvider):
 
 def _build_dashscope_asr_options(purpose: Optional[str]) -> Dict[str, Any]:
     options: Dict[str, Any] = {"enable_itn": False}
-    if _is_wakeword_purpose(purpose) or _is_wake_followup_purpose(purpose):
+    if _is_wakeword_purpose(purpose):
         options["language"] = "zh"
     return options
 
