@@ -21,8 +21,12 @@ namespace DesktopAI
         private RectTransform panelRoot;
         private RectTransform sidebarSection;
         private RectTransform contentSection;
+        private RectTransform overviewCard;
         private RectTransform modeCard;
+        private RectTransform editorCard;
         private RectTransform actionsCard;
+        private RectTransform historyCard;
+        private RectTransform conversationCard;
         private RectTransform composerCard;
         private CanvasGroup canvasGroup;
         private GridLayoutGroup modeButtonGrid;
@@ -280,7 +284,7 @@ namespace DesktopAI
 
         private void BuildSidebar(RectTransform parent)
         {
-            RectTransform overviewCard = CreateSectionCard(
+            overviewCard = CreateSectionCard(
                 parent,
                 "SessionOverviewCard",
                 new Color(0.1f, 0.12f, 0.19f, 0.96f),
@@ -311,7 +315,7 @@ namespace DesktopAI
             CreateModeButton(modeContainer, "聊天", SessionModes.Chat);
             CreateModeButton(modeContainer, "编程", SessionModes.Coding);
 
-            RectTransform editorCard = CreateSectionCard(
+            editorCard = CreateSectionCard(
                 parent,
                 "EditorCard",
                 new Color(0.09f, 0.11f, 0.18f, 0.94f),
@@ -338,14 +342,14 @@ namespace DesktopAI
             CreateActionButton(actions, "设置", async () => await controller.OpenControlSurfaceAsync("settings"));
             CreateActionButton(actions, "任务", async () => await controller.OpenControlSurfaceAsync("tasks"));
 
-            RectTransform historyCard = CreateSectionCard(
+            historyCard = CreateSectionCard(
                 parent,
                 "RecentSessionsCard",
                 new Color(0.09f, 0.11f, 0.18f, 0.94f),
                 16,
                 16,
                 10f,
-                minHeight: 220f,
+                minHeight: 120f,
                 flexibleHeight: 1f);
             CreateLabel(historyCard, "最近会话", 20f, FontStyles.Bold);
             sessionListContainer = CreateScrollableVerticalList(historyCard, "RecentSessions");
@@ -354,14 +358,14 @@ namespace DesktopAI
 
         private void BuildContent(RectTransform parent)
         {
-            RectTransform conversationCard = CreateSectionCard(
+            conversationCard = CreateSectionCard(
                 parent,
                 "ConversationCard",
                 new Color(0.09f, 0.1f, 0.16f, 0.96f),
                 18,
                 18,
                 14f,
-                minHeight: 360f,
+                minHeight: 220f,
                 flexibleHeight: 1f);
             CreateLabel(conversationCard, "当前对话", 28f, FontStyles.Bold);
             conversationText = CreateConversationDisplay(conversationCard);
@@ -1380,8 +1384,8 @@ namespace DesktopAI
 
             LayoutElement layout = root.GetComponent<LayoutElement>();
             layout.flexibleHeight = 1f;
-            layout.minHeight = 180f;
-            layout.preferredHeight = 220f;
+            layout.minHeight = 96f;
+            layout.preferredHeight = 160f;
 
             RectTransform viewport = new GameObject("Viewport", typeof(RectTransform), typeof(Image), typeof(Mask)).GetComponent<RectTransform>();
             viewport.SetParent(root.transform, false);
@@ -1777,6 +1781,8 @@ namespace DesktopAI
             changed |= UpdateResponsiveGrid(actionsButtonGrid, actionsCard, 2, 40f, 108f, 160f);
             changed |= UpdateResponsiveGrid(composerButtonGrid, composerCard, 3, 44f, 96f, 168f);
 
+            changed |= ApplyResponsiveHeights();
+
             if (!changed)
             {
                 return false;
@@ -1785,6 +1791,38 @@ namespace DesktopAI
             Canvas.ForceUpdateCanvases();
             LayoutRebuilder.ForceRebuildLayoutImmediate(panelRoot);
             return true;
+        }
+
+        private bool ApplyResponsiveHeights()
+        {
+            bool changed = false;
+
+            VerticalLayoutGroup sidebarLayout = sidebarSection != null ? sidebarSection.GetComponent<VerticalLayoutGroup>() : null;
+            if (sidebarLayout != null && overviewCard != null && modeCard != null && editorCard != null && actionsCard != null && historyCard != null)
+            {
+                float sidebarHeight = GetInnerHeight(sidebarSection);
+                float fixedSidebarHeight =
+                    GetPreferredOrCurrentHeight(overviewCard) +
+                    GetPreferredOrCurrentHeight(modeCard) +
+                    GetPreferredOrCurrentHeight(editorCard) +
+                    GetPreferredOrCurrentHeight(actionsCard) +
+                    sidebarLayout.spacing * 4f;
+                float historyHeight = Mathf.Clamp(sidebarHeight - fixedSidebarHeight, 108f, 320f);
+                changed |= SetAdaptiveHeight(historyCard, historyHeight, 108f, 1f);
+            }
+
+            VerticalLayoutGroup contentLayout = contentSection != null ? contentSection.GetComponent<VerticalLayoutGroup>() : null;
+            if (contentLayout != null && conversationCard != null && composerCard != null)
+            {
+                float contentHeight = GetInnerHeight(contentSection);
+                float fixedContentHeight =
+                    GetPreferredOrCurrentHeight(composerCard) +
+                    contentLayout.spacing;
+                float conversationHeight = Mathf.Clamp(contentHeight - fixedContentHeight, 180f, 1200f);
+                changed |= SetAdaptiveHeight(conversationCard, conversationHeight, 180f, 1f);
+            }
+
+            return changed;
         }
 
         private static bool UpdateResponsiveGrid(
@@ -1866,6 +1904,39 @@ namespace DesktopAI
             return Mathf.Max(0f, width);
         }
 
+        private static float GetInnerHeight(RectTransform rect)
+        {
+            if (rect == null)
+            {
+                return 0f;
+            }
+
+            float height = rect.rect.height;
+            HorizontalOrVerticalLayoutGroup layout = rect.GetComponent<HorizontalOrVerticalLayoutGroup>();
+            if (layout != null)
+            {
+                height -= layout.padding.top + layout.padding.bottom;
+            }
+
+            return Mathf.Max(0f, height);
+        }
+
+        private static float GetPreferredOrCurrentHeight(RectTransform rect)
+        {
+            if (rect == null)
+            {
+                return 0f;
+            }
+
+            float preferred = LayoutUtility.GetPreferredHeight(rect);
+            if (preferred > 0.5f)
+            {
+                return preferred;
+            }
+
+            return Mathf.Max(0f, rect.rect.height);
+        }
+
         private static float GetHorizontalOverlap(RectTransform left, RectTransform right, float desiredGap)
         {
             if (left == null || right == null)
@@ -1921,6 +1992,28 @@ namespace DesktopAI
             bool changed = Mathf.Abs(element.minWidth - width) > 0.5f || Mathf.Abs(element.flexibleWidth - 1f) > 0.01f;
             element.minWidth = width;
             element.flexibleWidth = 1f;
+            return changed;
+        }
+
+        private static bool SetAdaptiveHeight(RectTransform rect, float preferredHeight, float minHeight, float flexibleHeight)
+        {
+            if (rect == null)
+            {
+                return false;
+            }
+
+            LayoutElement element = rect.GetComponent<LayoutElement>();
+            if (element == null)
+            {
+                return false;
+            }
+
+            bool changed = Mathf.Abs(element.preferredHeight - preferredHeight) > 0.5f ||
+                           Mathf.Abs(element.minHeight - minHeight) > 0.5f ||
+                           Mathf.Abs(element.flexibleHeight - flexibleHeight) > 0.01f;
+            element.preferredHeight = preferredHeight;
+            element.minHeight = minHeight;
+            element.flexibleHeight = flexibleHeight;
             return changed;
         }
 
