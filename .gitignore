@@ -36,6 +36,10 @@ Assets/Scripts/*
 Assets/Scripts/Core/*
 !Assets/Scripts/Speech/
 Assets/Scripts/Speech/*
+!Assets/Models/
+Assets/Models/*
+!Assets/Models/爱莉希雅—霁月婵娟2.0/
+Assets/Models/爱莉希雅—霁月婵娟2.0/*
 !Assets/Editor/MissingScriptScanner.cs
 !Assets/Editor/MissingScriptScanner.cs.meta
 !Assets/Editor/DesktopAiFontSetup.cs
@@ -54,6 +58,8 @@ Assets/Scripts/Speech/*
 !Assets/Scripts/Core/BackendClient.cs.meta
 !Assets/Scripts/Core/MainSceneController.cs.meta
 !Assets/Scripts/Speech/WakeWordListener.cs.meta
+!Assets/Models/爱莉希雅—霁月婵娟2.0/Sidebar.prefab
+!Assets/Models/爱莉希雅—霁月婵娟2.0/Sidebar.prefab.meta
 
 # Safety rules for local-only files
 .claude/

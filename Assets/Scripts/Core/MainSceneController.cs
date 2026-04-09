@@ -533,6 +533,7 @@ namespace DesktopAI
 
         private void OnCommandExecuted(string result)
         {
+            Debug.Log($"[Command] {result}");
             AddToConversation(
                 $"<color=#888>{DateTime.Now:HH:mm:ss}</color> <color=#90EE90>[系统]</color> " +
                 $"{PrepareConversationRichTextPayload(result, result)}");
@@ -2650,6 +2651,8 @@ namespace DesktopAI
 
             (bool success, string normalizedTarget, string output) = await backendClient.OpenApplicationLocallyDirectAsync(appName);
             string displayTarget = string.IsNullOrWhiteSpace(normalizedTarget) ? appName : normalizedTarget;
+            Debug.Log(
+                $"[Conversation] Direct local app launch finished. turn={turn.DisplayId:00}, target={displayTarget}, success={success}, output={output}");
             string replyText = BuildDirectLocalApplicationLaunchReply(displayTarget, success, output);
             AssistantReply reply = await backendClient.BuildAssistantReplyFromTextAsync(replyText, turn.ThreadId);
             return (true, reply ?? AssistantReply.CreateTextOnly(replyText, threadId: turn.ThreadId));
