@@ -20,6 +20,9 @@ namespace DesktopAI
         private MainSceneController controller;
         private RectTransform panelRoot;
         private RectTransform sidebarSection;
+        private RectTransform sidebarViewport;
+        private RectTransform sidebarContentRoot;
+        private ScrollRect sidebarScrollRect;
         private RectTransform contentSection;
         private RectTransform overviewCard;
         private RectTransform modeCard;
@@ -206,12 +209,19 @@ namespace DesktopAI
             horizontalLayout.childControlWidth = true;
             horizontalLayout.childControlHeight = true;
 
-            GameObject sidebar = CreatePanelSection(root.transform, "Sidebar", new Color(0.08f, 0.1f, 0.16f, 0.94f), 320f);
+            GameObject sidebar = CreateScrollablePanelSection(
+                root.transform,
+                "Sidebar",
+                new Color(0.08f, 0.1f, 0.16f, 0.94f),
+                320f,
+                out sidebarViewport,
+                out sidebarContentRoot,
+                out sidebarScrollRect);
             GameObject content = CreatePanelSection(root.transform, "Content", new Color(0.08f, 0.09f, 0.14f, 0.94f), 0f);
             sidebarSection = sidebar.GetComponent<RectTransform>();
             contentSection = content.GetComponent<RectTransform>();
 
-            BuildSidebar(sidebarSection);
+            BuildSidebar(sidebarContentRoot);
             BuildContent(contentSection);
             preferredEditorOverlayRoot = CreatePreferredEditorOverlayRoot(panelRoot);
             preferredEditorDropdownBackdrop = CreatePreferredEditorDropdownBackdrop(preferredEditorOverlayRoot);
@@ -279,6 +289,69 @@ namespace DesktopAI
             verticalLayout.childControlHeight = true;
             verticalLayout.childForceExpandWidth = true;
             verticalLayout.childForceExpandHeight = false;
+            return section;
+        }
+
+        private static GameObject CreateScrollablePanelSection(
+            Transform parent,
+            string name,
+            Color color,
+            float preferredWidth,
+            out RectTransform viewport,
+            out RectTransform content,
+            out ScrollRect scrollRect)
+        {
+            GameObject section = new GameObject(name, typeof(RectTransform), typeof(Image), typeof(LayoutElement), typeof(ScrollRect));
+            section.transform.SetParent(parent, false);
+
+            Image sectionImage = section.GetComponent<Image>();
+            sectionImage.color = color;
+
+            LayoutElement layoutElement = section.GetComponent<LayoutElement>();
+            layoutElement.preferredWidth = preferredWidth;
+            layoutElement.minWidth = preferredWidth;
+            layoutElement.flexibleWidth = 0f;
+
+            viewport = new GameObject("Viewport", typeof(RectTransform), typeof(Image), typeof(Mask)).GetComponent<RectTransform>();
+            viewport.SetParent(section.transform, false);
+            viewport.anchorMin = Vector2.zero;
+            viewport.anchorMax = Vector2.one;
+            viewport.offsetMin = Vector2.zero;
+            viewport.offsetMax = Vector2.zero;
+            viewport.GetComponent<Image>().color = new Color(1f, 1f, 1f, 0.001f);
+            viewport.GetComponent<Mask>().showMaskGraphic = false;
+
+            content = new GameObject(
+                "Content",
+                typeof(RectTransform),
+                typeof(VerticalLayoutGroup),
+                typeof(ContentSizeFitter)).GetComponent<RectTransform>();
+            content.SetParent(viewport, false);
+            content.anchorMin = new Vector2(0f, 1f);
+            content.anchorMax = new Vector2(1f, 1f);
+            content.pivot = new Vector2(0.5f, 1f);
+            content.anchoredPosition = Vector2.zero;
+
+            VerticalLayoutGroup verticalLayout = content.GetComponent<VerticalLayoutGroup>();
+            verticalLayout.padding = new RectOffset(18, 18, 18, 18);
+            verticalLayout.spacing = 16f;
+            verticalLayout.childControlWidth = true;
+            verticalLayout.childControlHeight = true;
+            verticalLayout.childForceExpandWidth = true;
+            verticalLayout.childForceExpandHeight = false;
+
+            ContentSizeFitter fitter = content.GetComponent<ContentSizeFitter>();
+            fitter.verticalFit = ContentSizeFitter.FitMode.PreferredSize;
+            fitter.horizontalFit = ContentSizeFitter.FitMode.Unconstrained;
+
+            scrollRect = section.GetComponent<ScrollRect>();
+            scrollRect.viewport = viewport;
+            scrollRect.content = content;
+            scrollRect.horizontal = false;
+            scrollRect.vertical = true;
+            scrollRect.movementType = ScrollRect.MovementType.Clamped;
+            scrollRect.scrollSensitivity = 24f;
+
             return section;
         }
 
@@ -1797,10 +1870,10 @@ namespace DesktopAI
         {
             bool changed = false;
 
-            VerticalLayoutGroup sidebarLayout = sidebarSection != null ? sidebarSection.GetComponent<VerticalLayoutGroup>() : null;
+            VerticalLayoutGroup sidebarLayout = sidebarContentRoot != null ? sidebarContentRoot.GetComponent<VerticalLayoutGroup>() : null;
             if (sidebarLayout != null && overviewCard != null && modeCard != null && editorCard != null && actionsCard != null && historyCard != null)
             {
-                float sidebarHeight = GetInnerHeight(sidebarSection);
+                float sidebarHeight = GetInnerHeight(sidebarViewport != null ? sidebarViewport : sidebarSection);
                 float fixedSidebarHeight =
                     GetPreferredOrCurrentHeight(overviewCard) +
                     GetPreferredOrCurrentHeight(modeCard) +
