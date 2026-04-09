@@ -24,10 +24,17 @@ class ModeSkillsTests(unittest.TestCase):
         self.assertIn("general-assistant", skills)
         self.assertNotIn("desktop-execute-safe", skills)
         self.assertNotIn("code-explain", skills)
+        self.assertNotIn("editor-ready-code", skills)
 
     def test_coding_mode_selects_safe_execute_skill_for_desktop_action(self) -> None:
         skills = select_active_skill_ids("帮我打开这个文件夹并搜索日志", "coding")
         self.assertIn("desktop-execute-safe", skills)
+
+    def test_code_questions_always_enable_editor_ready_skill(self) -> None:
+        chat_skills = select_active_skill_ids("请解释这段 Python 代码并给我修正版", "chat")
+        coding_skills = select_active_skill_ids("请直接写一个 Android Activity", "coding")
+        self.assertIn("editor-ready-code", chat_skills)
+        self.assertIn("editor-ready-code", coding_skills)
 
     def test_coding_mode_avoids_review_and_planning_overlap(self) -> None:
         skills = select_active_skill_ids("请帮我 review 这个重构方案并做代码审查", "coding")

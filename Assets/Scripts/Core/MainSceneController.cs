@@ -3056,6 +3056,8 @@ namespace DesktopAI
                 "目录",
                 "qq音乐",
                 "qq music",
+                "google",
+                "谷歌",
                 "chrome",
                 "edge",
                 "vscode",

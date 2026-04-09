@@ -13,6 +13,7 @@ LEGACY_MODE_ALIASES = {
 MODE_SKILL_ALLOWLISTS: Dict[str, Tuple[str, ...]] = {
     "chat": (
         "general-assistant",
+        "editor-ready-code",
         "code-explain",
         "error-analysis",
         "learning-style",
@@ -20,6 +21,7 @@ MODE_SKILL_ALLOWLISTS: Dict[str, Tuple[str, ...]] = {
     ),
     "coding": (
         "desktop-execute-safe",
+        "editor-ready-code",
         "code-explain",
         "error-analysis",
         "code-review",
@@ -33,6 +35,13 @@ MODE_SKILL_ALLOWLISTS: Dict[str, Tuple[str, ...]] = {
 BASE_SKILL_BY_MODE = {
     "chat": "general-assistant",
 }
+
+CODE_REQUEST_REQUIRED_SKILLS = {
+    "chat": ("editor-ready-code",),
+    "coding": ("editor-ready-code",),
+}
+
+NON_COUNTED_SPECIAL_SKILLS = {"editor-ready-code"}
 
 MAX_SPECIAL_SKILLS = {
     "chat": 1,
@@ -79,6 +88,16 @@ SKILL_LIBRARY: Dict[str, Dict[str, Any]] = {
         "reaction_hint": "ready_to_help",
         "speech_brief": True,
         "panel_detail_level": "compact",
+    },
+    "editor-ready-code": {
+        "kind": "special",
+        "modes": {"chat", "coding"},
+        "keywords": (),
+        "system_prompt": (
+            "Active skill: editor-ready-code. Apply this only when the user is asking a code question or wants code output. "
+            "In coding mode, generate complete editor-ready code that can be pasted directly into VS Code, Android Studio, Cursor, and similar editors: keep syntax complete, preserve indentation, include required imports or package/namespace declarations, avoid ellipses and omitted sections, and separate multiple files clearly. "
+            "In chat mode, keep code editor-formatted and syntactically valid in fenced code blocks, but present it as snippets or examples rather than claiming files were created."
+        ),
     },
     "code-explain": {
         "kind": "special",
@@ -343,6 +362,12 @@ CODE_CONTEXT_KEYWORDS = (
     "编译",
     "测试",
     "test",
+    "android",
+    "activity",
+    "kotlin",
+    "jetpack",
+    "compose",
+    "xml",
     "unity",
     "python",
     "c#",
@@ -531,14 +556,19 @@ def select_active_skill_ids(user_message: str, mode: Optional[str]) -> List[str]
 
     text = str(user_message or "").strip().lower()
     selected: List[str] = []
+    required_skill_ids = tuple(CODE_REQUEST_REQUIRED_SKILLS.get(normalized_mode, ())) if looks_like_code_request(text) else ()
 
     base_skill_id = BASE_SKILL_BY_MODE.get(normalized_mode)
     if base_skill_id and base_skill_id in allowed_skill_ids:
         selected.append(base_skill_id)
 
+    for skill_id in required_skill_ids:
+        if skill_id in allowed_skill_ids and skill_id not in selected:
+            selected.append(skill_id)
+
     scored_candidates: List[Tuple[int, str]] = []
     for skill_id in allowed_skill_ids:
-        if skill_id == base_skill_id:
+        if skill_id == base_skill_id or skill_id in required_skill_ids:
             continue
 
         skill_config = SKILL_LIBRARY.get(skill_id, {})
@@ -562,7 +592,13 @@ def select_active_skill_ids(user_message: str, mode: Optional[str]) -> List[str]
     for _score, skill_id in scored_candidates:
         if skill_id not in selected:
             selected.append(skill_id)
-        special_count = len([item for item in selected if item != base_skill_id])
+        special_count = len(
+            [
+                item
+                for item in selected
+                if item != base_skill_id and item not in NON_COUNTED_SPECIAL_SKILLS
+            ]
+        )
         if special_count >= max_special_skills:
             break
 

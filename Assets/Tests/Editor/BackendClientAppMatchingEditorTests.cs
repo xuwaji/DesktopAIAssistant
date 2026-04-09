@@ -21,6 +21,18 @@ namespace DesktopAI.Tests.Editor
             return (bool)result;
         }
 
+        private static bool InvokeAreEquivalentApplicationCandidates(string firstPath, string secondPath)
+        {
+            MethodInfo method = typeof(BackendClient).GetMethod(
+                "AreEquivalentApplicationCandidates",
+                BindingFlags.NonPublic | BindingFlags.Static);
+
+            Assert.NotNull(method, "Expected BackendClient.AreEquivalentApplicationCandidates to exist.");
+            object result = method.Invoke(null, new object[] { firstPath, secondPath });
+            Assert.IsInstanceOf<bool>(result);
+            return (bool)result;
+        }
+
         [Test]
         public void AppCompatibility_AllowsQqMusicChineseShortcutForEnglishRequest()
         {
@@ -63,6 +75,35 @@ namespace DesktopAI.Tests.Editor
                 "programs/微信/微信.lnk");
 
             Assert.IsTrue(allowed);
+        }
+
+        [Test]
+        public void NormalizeApplicationNameForLocalLaunch_MapsGoogleAliasesToChrome()
+        {
+            Assert.AreEqual("Chrome", BackendClient.NormalizeApplicationNameForLocalLaunch("Google"));
+            Assert.AreEqual("Chrome", BackendClient.NormalizeApplicationNameForLocalLaunch("Google 的浏览器"));
+            Assert.AreEqual("Chrome", BackendClient.NormalizeApplicationNameForLocalLaunch("谷歌浏览器"));
+        }
+
+        [Test]
+        public void AppCompatibility_RequiresChromeLikeCandidateForGoogleAlias()
+        {
+            bool allowed = InvokeIsApplicationCandidateCompatible(
+                "Google",
+                "googledrive",
+                "programs/google/google drive.lnk");
+
+            Assert.IsFalse(allowed);
+        }
+
+        [Test]
+        public void EquivalentCandidates_TreatDuplicateChromeShortcutsAsSameApp()
+        {
+            bool equivalent = InvokeAreEquivalentApplicationCandidates(
+                @"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Google Chrome.lnk",
+                @"C:\Users\Public\Desktop\Chrome.lnk");
+
+            Assert.IsTrue(equivalent);
         }
     }
 }

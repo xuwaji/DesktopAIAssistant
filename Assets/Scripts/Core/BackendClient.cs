@@ -2518,13 +2518,15 @@ namespace DesktopAI
                 int minimumAcceptedScore = GetMinimumAcceptedApplicationMatchScore(appName);
                 int minimumScoreGap = GetMinimumAcceptedApplicationScoreGap(appName, bestScore, secondBestScore);
                 int scoreGap = bestScore - secondBestScore;
-                if (bestScore >= minimumAcceptedScore && scoreGap >= minimumScoreGap)
+                bool equivalentTopCandidates = AreEquivalentApplicationCandidates(bestMatchPath, secondBestPath);
+                if (bestScore >= minimumAcceptedScore &&
+                    (equivalentTopCandidates || scoreGap >= minimumScoreGap))
                 {
                     return bestMatchPath;
                 }
 
                 Debug.LogWarning(
-                    $"[Backend] Rejected low-confidence or ambiguous application match. requested={appName}, score={bestScore}, threshold={minimumAcceptedScore}, second={secondBestScore}, gap={scoreGap}, minGap={minimumScoreGap}, candidate={bestMatchPath}, secondCandidate={secondBestPath}");
+                    $"[Backend] Rejected low-confidence or ambiguous application match. requested={appName}, score={bestScore}, threshold={minimumAcceptedScore}, second={secondBestScore}, gap={scoreGap}, minGap={minimumScoreGap}, equivalentTopCandidates={equivalentTopCandidates}, candidate={bestMatchPath}, secondCandidate={secondBestPath}");
             }
 
             return string.Empty;
@@ -2548,6 +2550,7 @@ namespace DesktopAI
             AddToken(Path.GetFileNameWithoutExtension(normalized));
             AddToken(NormalizeApplicationLookupText(normalized));
 
+            string compactNormalized = CompactApplicationToken(normalized);
             string lowered = normalized.ToLowerInvariant();
             if (lowered.Contains("qq音乐") || lowered.Contains("qqmusic") || lowered.Contains("qq music"))
             {
@@ -2588,10 +2591,14 @@ namespace DesktopAI
                 AddToken("devenv");
             }
 
-            if (lowered.Contains("chrome") || lowered.Contains("谷歌"))
+            if (IsKnownChromeAlias(compactNormalized) ||
+                lowered.Contains("chrome") ||
+                lowered.Contains("google") ||
+                lowered.Contains("谷歌"))
             {
                 AddToken("Chrome");
                 AddToken("GoogleChrome");
+                AddToken("Google Chrome");
             }
 
             if (lowered.Contains("edge"))
@@ -2678,6 +2685,11 @@ namespace DesktopAI
             if (IsKnownCloudMusicAlias(compact))
             {
                 return "网易云音乐";
+            }
+
+            if (IsKnownChromeAlias(compact))
+            {
+                return "Chrome";
             }
 
             if (IsKnownTraeCnAlias(compact))
@@ -2807,6 +2819,44 @@ namespace DesktopAI
             }
 
             return false;
+        }
+
+        private static bool IsKnownChromeAlias(string compact)
+        {
+            if (string.IsNullOrWhiteSpace(compact))
+            {
+                return false;
+            }
+
+            string[] exactAliases =
+            {
+                "chrome",
+                "google",
+                "googlechrome",
+                "googlebrowser",
+                "google浏览器",
+                "google的浏览器",
+                "谷歌",
+                "谷歌浏览器",
+                "谷歌的浏览器",
+                "chrome浏览器",
+            };
+
+            for (int index = 0; index < exactAliases.Length; index++)
+            {
+                if (string.Equals(compact, exactAliases[index], StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return compact.Contains("googlechrome", StringComparison.OrdinalIgnoreCase) ||
+                   compact.Contains("googlebrowser", StringComparison.OrdinalIgnoreCase) ||
+                   compact.Contains("google浏览器", StringComparison.OrdinalIgnoreCase) ||
+                   compact.Contains("谷歌浏览器", StringComparison.OrdinalIgnoreCase) ||
+                   compact.Contains("chrome浏览器", StringComparison.OrdinalIgnoreCase) ||
+                   (compact.Contains("google", StringComparison.OrdinalIgnoreCase) &&
+                    compact.Contains("浏览器", StringComparison.OrdinalIgnoreCase));
         }
 
         private static bool IsKnownTraeCnAlias(string compact)
@@ -3192,6 +3242,18 @@ namespace DesktopAI
                     "云音乐");
             }
 
+            bool requestedChrome = IsKnownChromeAlias(normalizedRequest) ||
+                                   normalizedRequest.Contains("chrome", StringComparison.OrdinalIgnoreCase);
+            if (requestedChrome)
+            {
+                return CandidateContainsKnownAlias(
+                    candidate,
+                    "Chrome",
+                    "GoogleChrome",
+                    "Google Chrome",
+                    "谷歌浏览器");
+            }
+
             return true;
         }
 
@@ -3213,6 +3275,38 @@ namespace DesktopAI
             }
 
             return false;
+        }
+
+        private static bool AreEquivalentApplicationCandidates(string firstPath, string secondPath)
+        {
+            string firstIdentity = GetEquivalentApplicationCandidateIdentity(firstPath);
+            string secondIdentity = GetEquivalentApplicationCandidateIdentity(secondPath);
+            if (string.IsNullOrWhiteSpace(firstIdentity) || string.IsNullOrWhiteSpace(secondIdentity))
+            {
+                return false;
+            }
+
+            return string.Equals(firstIdentity, secondIdentity, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string GetEquivalentApplicationCandidateIdentity(string applicationPath)
+        {
+            if (string.IsNullOrWhiteSpace(applicationPath))
+            {
+                return string.Empty;
+            }
+
+            string fileName = Path.GetFileNameWithoutExtension(applicationPath);
+            if (string.IsNullOrWhiteSpace(fileName))
+            {
+                return string.Empty;
+            }
+
+            string normalizedName = NormalizeApplicationLookupText(fileName);
+            string compactIdentity = CompactApplicationToken(normalizedName);
+            return string.IsNullOrWhiteSpace(compactIdentity)
+                ? CompactApplicationToken(fileName)
+                : compactIdentity;
         }
 
         private static bool LooksLikeExplicitShellTarget(string target)
