@@ -1,0 +1,1591 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using TMPro;
+using UnityEngine;
+using UnityEngine.UI;
+
+namespace DesktopAI
+{
+    public sealed class ConversationShellPanel : MonoBehaviour
+    {
+        private const float RefreshIntervalSeconds = 1.25f;
+        private const float SessionRefreshIntervalSeconds = 3f;
+        private const float ConversationAutoScrollBottomThreshold = 0.025f;
+        private const float ConversationAutoScrollBottomThresholdPixels = 18f;
+
+        [SerializeField] private Canvas targetCanvas;
+
+        private MainSceneController controller;
+        private RectTransform panelRoot;
+        private CanvasGroup canvasGroup;
+        private TextMeshProUGUI statusLabel;
+        private TextMeshProUGUI threadLabel;
+        private TextMeshProUGUI modeLabel;
+        private TextMeshProUGUI modelLabel;
+        private TextMeshProUGUI preferredEditorLabel;
+        private TextMeshProUGUI conversationText;
+        private ScrollRect conversationScrollRect;
+        private RectTransform conversationContent;
+        private RectTransform conversationViewport;
+        private TextMeshProUGUI emptySessionsLabel;
+        private TMP_InputField inputField;
+        private Button recordButton;
+        private Button sendButton;
+        private Button newConversationButton;
+        private Button returnCurrentButton;
+        private readonly List<Button> modeButtons = new List<Button>();
+        private readonly List<TextMeshProUGUI> modeButtonLabels = new List<TextMeshProUGUI>();
+        private readonly List<Button> preferredEditorButtons = new List<Button>();
+        private readonly List<TextMeshProUGUI> preferredEditorButtonLabels = new List<TextMeshProUGUI>();
+        private readonly List<TextMeshProUGUI> preferredEditorButtonCheckmarks = new List<TextMeshProUGUI>();
+        private readonly List<string> preferredEditorButtonValues = new List<string>();
+        private Button preferredEditorSelectorButton;
+        private TextMeshProUGUI preferredEditorSelectorBadge;
+        private TextMeshProUGUI preferredEditorSelectorText;
+        private TextMeshProUGUI preferredEditorSelectorChevron;
+        private RectTransform preferredEditorDropdownContainer;
+        private bool preferredEditorDropdownExpanded;
+        private string lastPreferredEditorSignature = string.Empty;
+        private readonly List<Button> sessionButtons = new List<Button>();
+        private readonly List<TextMeshProUGUI> sessionButtonLabels = new List<TextMeshProUGUI>();
+        private RectTransform sessionListContainer;
+        private ConversationSessionSummary[] recentSessions = Array.Empty<ConversationSessionSummary>();
+        private float nextRefreshAt;
+        private float nextSessionRefreshAt;
+        private bool isRefreshingSessions;
+        private string lastObservedThreadId = string.Empty;
+        private string lastRenderedConversationThreadId = string.Empty;
+        private string lastRenderedConversationText = string.Empty;
+        private float lastConversationLayoutWidth = -1f;
+        private bool keepConversationPinnedToBottom = true;
+        private bool suppressConversationScrollTracking;
+        private TMP_FontAsset fontOverride;
+
+        public void Bind(MainSceneController value)
+        {
+            controller = value;
+            EnsureBuilt();
+            nextRefreshAt = 0f;
+            nextSessionRefreshAt = 0f;
+            lastRenderedConversationThreadId = string.Empty;
+            lastConversationLayoutWidth = -1f;
+            keepConversationPinnedToBottom = true;
+        }
+
+        public void SetVisible(bool visible)
+        {
+            EnsureBuilt();
+            if (canvasGroup != null)
+            {
+                canvasGroup.alpha = visible ? 1f : 0f;
+                canvasGroup.interactable = visible;
+                canvasGroup.blocksRaycasts = visible;
+            }
+        }
+
+        public void RefreshNow()
+        {
+            EnsureBuilt();
+            nextRefreshAt = Time.unscaledTime + RefreshIntervalSeconds;
+            RefreshUi();
+        }
+
+        public void ApplyFont(TMP_FontAsset fontAsset)
+        {
+            fontOverride = fontAsset;
+            if (panelRoot == null || fontAsset == null)
+            {
+                return;
+            }
+
+            TextMeshProUGUI[] labels = panelRoot.GetComponentsInChildren<TextMeshProUGUI>(true);
+            for (int index = 0; index < labels.Length; index++)
+            {
+                if (labels[index] != null)
+                {
+                    labels[index].font = fontAsset;
+                }
+            }
+
+            TMP_InputField[] fields = panelRoot.GetComponentsInChildren<TMP_InputField>(true);
+            for (int index = 0; index < fields.Length; index++)
+            {
+                TMP_InputField field = fields[index];
+                if (field == null)
+                {
+                    continue;
+                }
+
+                if (field.textComponent != null)
+                {
+                    field.textComponent.font = fontAsset;
+                }
+
+                if (field.placeholder is TextMeshProUGUI placeholder)
+                {
+                    placeholder.font = fontAsset;
+                }
+            }
+        }
+
+        private void Update()
+        {
+            if (controller == null)
+            {
+                return;
+            }
+
+            if (Time.unscaledTime >= nextRefreshAt)
+            {
+                nextRefreshAt = Time.unscaledTime + RefreshIntervalSeconds;
+                RefreshUi();
+            }
+
+            string currentThreadId = controller.CurrentConversationThreadId ?? string.Empty;
+            if (!string.Equals(lastObservedThreadId, currentThreadId, StringComparison.Ordinal))
+            {
+                lastObservedThreadId = currentThreadId;
+                nextSessionRefreshAt = 0f;
+            }
+
+            if (!isRefreshingSessions && Time.unscaledTime >= nextSessionRefreshAt)
+            {
+                nextSessionRefreshAt = Time.unscaledTime + SessionRefreshIntervalSeconds;
+                _ = RefreshSessionsAsync();
+            }
+        }
+
+        private void EnsureBuilt()
+        {
+            if (panelRoot != null)
+            {
+                return;
+            }
+
+            ResolveCanvas();
+            if (targetCanvas == null)
+            {
+                return;
+            }
+
+            GameObject root = new GameObject("ConversationShellPanel", typeof(RectTransform), typeof(CanvasGroup), typeof(Image));
+            root.transform.SetParent(targetCanvas.transform, false);
+            panelRoot = root.GetComponent<RectTransform>();
+            panelRoot.anchorMin = new Vector2(0.03f, 0.04f);
+            panelRoot.anchorMax = new Vector2(0.97f, 0.96f);
+            panelRoot.offsetMin = Vector2.zero;
+            panelRoot.offsetMax = Vector2.zero;
+            panelRoot.SetAsLastSibling();
+
+            canvasGroup = root.GetComponent<CanvasGroup>();
+
+            Image background = root.GetComponent<Image>();
+            background.color = new Color(0.06f, 0.08f, 0.12f, 0.66f);
+
+            HorizontalLayoutGroup horizontalLayout = root.AddComponent<HorizontalLayoutGroup>();
+            horizontalLayout.spacing = 14f;
+            horizontalLayout.padding = new RectOffset(18, 18, 18, 18);
+            horizontalLayout.childForceExpandWidth = true;
+            horizontalLayout.childForceExpandHeight = true;
+            horizontalLayout.childControlWidth = true;
+            horizontalLayout.childControlHeight = true;
+
+            GameObject sidebar = CreatePanelSection(root.transform, "Sidebar", new Color(0.1f, 0.12f, 0.18f, 0.88f), 280f);
+            GameObject content = CreatePanelSection(root.transform, "Content", new Color(0.09f, 0.1f, 0.16f, 0.9f), 0f);
+
+            BuildSidebar(sidebar.transform as RectTransform);
+            BuildContent(content.transform as RectTransform);
+            ApplyFont(fontOverride);
+            RefreshUi();
+            LayoutRebuilder.ForceRebuildLayoutImmediate(panelRoot);
+        }
+
+        private void ResolveCanvas()
+        {
+            if (targetCanvas != null)
+            {
+                return;
+            }
+
+            targetCanvas = GetComponentInParent<Canvas>() ?? FindObjectOfType<Canvas>();
+            if (targetCanvas != null)
+            {
+                return;
+            }
+
+            GameObject canvasObject = new GameObject(
+                "ConversationShellCanvas",
+                typeof(Canvas),
+                typeof(CanvasScaler),
+                typeof(GraphicRaycaster));
+            Canvas createdCanvas = canvasObject.GetComponent<Canvas>();
+            createdCanvas.renderMode = RenderMode.ScreenSpaceOverlay;
+            createdCanvas.sortingOrder = 80;
+
+            CanvasScaler scaler = canvasObject.GetComponent<CanvasScaler>();
+            scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
+            scaler.referenceResolution = new Vector2(1280f, 720f);
+            scaler.matchWidthOrHeight = 0.5f;
+
+            targetCanvas = createdCanvas;
+        }
+
+        private static GameObject CreatePanelSection(Transform parent, string name, Color color, float preferredWidth)
+        {
+            GameObject section = new GameObject(name, typeof(RectTransform), typeof(Image), typeof(LayoutElement));
+            section.transform.SetParent(parent, false);
+            Image sectionImage = section.GetComponent<Image>();
+            sectionImage.color = color;
+
+            LayoutElement layoutElement = section.GetComponent<LayoutElement>();
+            if (preferredWidth > 0f)
+            {
+                layoutElement.preferredWidth = preferredWidth;
+                layoutElement.flexibleWidth = 0f;
+            }
+            else
+            {
+                layoutElement.flexibleWidth = 1f;
+            }
+
+            VerticalLayoutGroup verticalLayout = section.AddComponent<VerticalLayoutGroup>();
+            verticalLayout.padding = new RectOffset(16, 16, 16, 16);
+            verticalLayout.spacing = 12f;
+            verticalLayout.childControlWidth = true;
+            verticalLayout.childControlHeight = true;
+            verticalLayout.childForceExpandWidth = true;
+            verticalLayout.childForceExpandHeight = false;
+            return section;
+        }
+
+        private void BuildSidebar(RectTransform parent)
+        {
+            CreateLabel(parent, "当前会话", 28f, FontStyles.Bold);
+            CreateSpacer(parent, 4f);
+            statusLabel = CreateAutoHeightLabel(parent, "正在初始化...", 18f, FontStyles.Normal, 72f);
+            modeLabel = CreateAutoHeightLabel(parent, "模式：聊天", 18f, FontStyles.Normal, 26f);
+            threadLabel = CreateAutoHeightLabel(parent, "线程：-", 16f, FontStyles.Normal, 42f);
+            threadLabel.enableAutoSizing = true;
+            threadLabel.fontSizeMin = 11f;
+            threadLabel.fontSizeMax = 16f;
+            threadLabel.overflowMode = TextOverflowModes.Overflow;
+            modelLabel = CreateAutoHeightLabel(parent, "模型：-", 16f, FontStyles.Normal, 26f);
+
+            RectTransform modeContainer = CreateButtonRow(parent, "ModeButtons", 3);
+            CreateModeButton(modeContainer, "陪伴", SessionModes.Companion);
+            CreateModeButton(modeContainer, "聊天", SessionModes.Chat);
+            CreateModeButton(modeContainer, "编程", SessionModes.Coding);
+
+            preferredEditorLabel = CreateAutoHeightLabel(parent, "代码编辑器：自动", 16f, FontStyles.Normal, 26f);
+            preferredEditorSelectorButton = CreatePreferredEditorSelector(parent);
+            preferredEditorDropdownContainer = CreatePreferredEditorDropdown(parent);
+            RebuildPreferredEditorButtons(forceRebuild: true);
+
+            RectTransform actions = CreateButtonRow(parent, "ActionButtons", 1);
+            newConversationButton = CreateActionButton(actions, "新建对话", async () => await controller.StartNewConversationAsync());
+            returnCurrentButton = CreateActionButton(actions, "回到当前", async () => await controller.ReturnToCurrentConversationAsync());
+            CreateActionButton(actions, "完整历史", async () => await controller.OpenControlSurfaceAsync("history"));
+            CreateActionButton(actions, "设置", async () => await controller.OpenControlSurfaceAsync("settings"));
+            CreateActionButton(actions, "任务", async () => await controller.OpenControlSurfaceAsync("tasks"));
+
+            CreateLabel(parent, "最近会话", 22f, FontStyles.Bold);
+            sessionListContainer = CreateScrollableVerticalList(parent, "RecentSessions");
+            emptySessionsLabel = CreateLabel(sessionListContainer, "暂无会话。", 18f, FontStyles.Italic);
+        }
+
+        private void BuildContent(RectTransform parent)
+        {
+            CreateLabel(parent, "当前对话", 28f, FontStyles.Bold);
+            conversationText = CreateConversationDisplay(parent);
+
+            RectTransform inputArea = new GameObject(
+                "InputArea",
+                typeof(RectTransform),
+                typeof(VerticalLayoutGroup),
+                typeof(LayoutElement)).GetComponent<RectTransform>();
+            inputArea.SetParent(parent, false);
+            VerticalLayoutGroup layout = inputArea.GetComponent<VerticalLayoutGroup>();
+            layout.spacing = 10f;
+            layout.childControlHeight = true;
+            layout.childControlWidth = true;
+            layout.childForceExpandHeight = false;
+            LayoutElement inputLayout = inputArea.GetComponent<LayoutElement>();
+            inputLayout.preferredHeight = 132f;
+
+            inputField = CreateInputField(inputArea, "和爱莉聊聊，或说“打开历史 / 切到编程模式”");
+
+            RectTransform buttonRow = CreateCompactButtonRow(inputArea, "InputButtons", 3, 148f, 40f);
+            recordButton = CreateActionButton(buttonRow, "开始录音", async () => await controller.ToggleRecordingFromShellAsync());
+            sendButton = CreateActionButton(buttonRow, "发送", async () =>
+            {
+                string text = inputField != null ? inputField.text : string.Empty;
+                if (inputField != null)
+                {
+                    inputField.text = string.Empty;
+                }
+
+                await controller.SubmitTextFromShellAsync(text);
+            });
+            CreateActionButton(buttonRow, "打开控制台", async () => await controller.OpenControlSurfaceAsync("conversation"));
+        }
+
+        private void RefreshUi()
+        {
+            if (controller == null)
+            {
+                return;
+            }
+
+            bool layoutDirty = false;
+            bool conversationChanged = false;
+            bool conversationThreadChanged = false;
+            bool conversationLayoutChanged = false;
+            bool shouldAutoScrollConversation = keepConversationPinnedToBottom;
+            bool shouldRestoreConversationScroll = false;
+            float preservedConversationScrollOffset = 0f;
+
+            if (statusLabel != null)
+            {
+                statusLabel.text = controller.CurrentStatusText;
+                layoutDirty |= RefreshDynamicLabelHeight(statusLabel, 52f);
+            }
+
+            if (threadLabel != null)
+            {
+                string threadId = controller.CurrentConversationThreadId;
+                threadLabel.text = string.IsNullOrWhiteSpace(threadId)
+                    ? "线程：未激活"
+                    : $"线程：{FormatThreadId(threadId)}";
+                layoutDirty |= RefreshDynamicLabelHeight(threadLabel, 42f);
+            }
+
+            if (modeLabel != null)
+            {
+                modeLabel.text = $"模式：{controller.CurrentSessionModeDisplayName}";
+                layoutDirty |= RefreshDynamicLabelHeight(modeLabel, 30f);
+            }
+
+            if (modelLabel != null)
+            {
+                modelLabel.text = $"模型：{controller.CurrentChatModelDisplayName}";
+                layoutDirty |= RefreshDynamicLabelHeight(modelLabel, 30f);
+            }
+
+            if (preferredEditorLabel != null)
+            {
+                preferredEditorLabel.text = $"代码编辑器：{controller.PreferredCodeEditorDisplayName}";
+                layoutDirty |= RefreshDynamicLabelHeight(preferredEditorLabel, 30f);
+            }
+
+            RebuildPreferredEditorButtons();
+
+            if (preferredEditorSelectorBadge != null)
+            {
+                preferredEditorSelectorBadge.text = BuildPreferredEditorBadgeText(controller.PreferredCodeEditorDisplayName);
+            }
+
+            if (preferredEditorSelectorText != null)
+            {
+                preferredEditorSelectorText.text = controller.PreferredCodeEditorDisplayName;
+            }
+
+            if (preferredEditorSelectorChevron != null)
+            {
+                preferredEditorSelectorChevron.text = preferredEditorDropdownExpanded ? "▴" : "▾";
+            }
+
+            if (preferredEditorSelectorButton != null)
+            {
+                ColorBlock colors = preferredEditorSelectorButton.colors;
+                colors.normalColor = preferredEditorDropdownExpanded
+                    ? new Color(0.96f, 0.96f, 0.98f, 1f)
+                    : new Color(0.93f, 0.93f, 0.96f, 1f);
+                colors.highlightedColor = new Color(1f, 1f, 1f, 1f);
+                colors.pressedColor = new Color(0.86f, 0.87f, 0.91f, 1f);
+                preferredEditorSelectorButton.colors = colors;
+            }
+
+            if (conversationText != null)
+            {
+                string currentConversationThreadId = controller.CurrentConversationThreadId ?? string.Empty;
+                conversationThreadChanged = !string.Equals(
+                    lastRenderedConversationThreadId,
+                    currentConversationThreadId,
+                    StringComparison.Ordinal);
+                if (conversationThreadChanged)
+                {
+                    lastRenderedConversationThreadId = currentConversationThreadId;
+                    lastConversationLayoutWidth = -1f;
+                    keepConversationPinnedToBottom = true;
+                }
+
+                shouldAutoScrollConversation = keepConversationPinnedToBottom || conversationThreadChanged;
+                preservedConversationScrollOffset = GetConversationScrollOffset();
+                shouldRestoreConversationScroll = !shouldAutoScrollConversation && IsConversationScrollable();
+
+                string transcript = controller.CurrentConversationPanelText;
+                string nextText = string.IsNullOrWhiteSpace(transcript) ? "当前会话还没有内容。" : transcript;
+                if (!string.Equals(lastRenderedConversationText, nextText, StringComparison.Ordinal))
+                {
+                    lastRenderedConversationText = nextText;
+                    conversationText.text = nextText;
+                    conversationText.ForceMeshUpdate();
+                    conversationChanged = true;
+                }
+
+                float conversationLayoutWidth = GetConversationLayoutWidth();
+                if (conversationChanged ||
+                    Mathf.Abs(lastConversationLayoutWidth - conversationLayoutWidth) > 0.5f)
+                {
+                    lastConversationLayoutWidth = conversationLayoutWidth;
+                    UpdateConversationLayout(conversationLayoutWidth);
+                    layoutDirty = true;
+                    conversationLayoutChanged = true;
+                }
+            }
+
+            if (recordButton != null)
+            {
+                TextMeshProUGUI label = recordButton.GetComponentInChildren<TextMeshProUGUI>();
+                if (label != null)
+                {
+                    label.text = controller.IsRecordingActive ? "停止录音" : "开始录音";
+                }
+            }
+
+            for (int index = 0; index < modeButtons.Count; index++)
+            {
+                Button button = modeButtons[index];
+                TextMeshProUGUI label = modeButtonLabels[index];
+                ConversationModeMarker marker = button.GetComponent<ConversationModeMarker>();
+                bool selected = marker != null &&
+                                string.Equals(controller.CurrentSessionMode, marker.Mode, StringComparison.OrdinalIgnoreCase);
+                ColorBlock colors = button.colors;
+                colors.normalColor = selected ? new Color(0.91f, 0.45f, 0.63f, 1f) : new Color(0.18f, 0.2f, 0.27f, 1f);
+                colors.highlightedColor = selected ? colors.normalColor : new Color(0.24f, 0.27f, 0.36f, 1f);
+                colors.pressedColor = new Color(0.4f, 0.18f, 0.28f, 1f);
+                button.colors = colors;
+                if (label != null)
+                {
+                    label.color = selected ? new Color(0.08f, 0.09f, 0.12f, 1f) : Color.white;
+                }
+            }
+
+            for (int index = 0; index < preferredEditorButtons.Count; index++)
+            {
+                Button button = preferredEditorButtons[index];
+                TextMeshProUGUI label = preferredEditorButtonLabels[index];
+                TextMeshProUGUI checkmark = index < preferredEditorButtonCheckmarks.Count
+                    ? preferredEditorButtonCheckmarks[index]
+                    : null;
+                string editorValue = preferredEditorButtonValues[index];
+                bool selected = PreferredCodeEditors.EqualsSelection(
+                    controller.PreferredCodeEditor,
+                    editorValue);
+                ColorBlock colors = button.colors;
+                colors.normalColor = selected ? new Color(0.24f, 0.37f, 0.58f, 1f) : new Color(0.18f, 0.2f, 0.27f, 1f);
+                colors.highlightedColor = selected ? new Color(0.29f, 0.42f, 0.65f, 1f) : new Color(0.24f, 0.27f, 0.36f, 1f);
+                colors.pressedColor = selected ? new Color(0.19f, 0.3f, 0.48f, 1f) : new Color(0.14f, 0.17f, 0.24f, 1f);
+                button.colors = colors;
+                if (label != null)
+                {
+                    label.color = selected
+                        ? new Color(0.97f, 0.98f, 1f, 1f)
+                        : new Color(0.92f, 0.93f, 0.96f, 1f);
+                }
+
+                if (checkmark != null)
+                {
+                    checkmark.color = selected
+                        ? new Color(0.97f, 0.98f, 1f, 1f)
+                        : new Color(1f, 1f, 1f, 0.18f);
+                }
+            }
+
+            if (layoutDirty && panelRoot != null)
+            {
+                Canvas.ForceUpdateCanvases();
+                LayoutRebuilder.ForceRebuildLayoutImmediate(panelRoot);
+            }
+
+            if (conversationChanged || conversationThreadChanged || conversationLayoutChanged)
+            {
+                if (shouldAutoScrollConversation)
+                {
+                    ScrollConversationToBottom();
+                }
+                else if (shouldRestoreConversationScroll)
+                {
+                    RestoreConversationScrollOffset(preservedConversationScrollOffset);
+                }
+            }
+        }
+
+        private async Task RefreshSessionsAsync()
+        {
+            if (controller == null || !controller.CanBrowseConversationHistory)
+            {
+                return;
+            }
+
+            isRefreshingSessions = true;
+            try
+            {
+                ConversationHistoryResult result = await controller.GetHistorySessionsAsync(8, 0);
+                recentSessions = result != null && result.success && result.sessions != null
+                    ? result.sessions
+                    : Array.Empty<ConversationSessionSummary>();
+                RenderSessionButtons();
+            }
+            finally
+            {
+                isRefreshingSessions = false;
+            }
+        }
+
+        private void RenderSessionButtons()
+        {
+            if (sessionListContainer == null)
+            {
+                return;
+            }
+
+            for (int index = sessionButtons.Count - 1; index >= 0; index--)
+            {
+                if (sessionButtons[index] != null)
+                {
+                    Destroy(sessionButtons[index].gameObject);
+                }
+            }
+            sessionButtons.Clear();
+            sessionButtonLabels.Clear();
+
+            if (emptySessionsLabel != null)
+            {
+                emptySessionsLabel.gameObject.SetActive(recentSessions == null || recentSessions.Length == 0);
+            }
+
+            if (recentSessions == null)
+            {
+                return;
+            }
+
+            for (int index = 0; index < recentSessions.Length; index++)
+            {
+                ConversationSessionSummary session = recentSessions[index];
+                if (session == null || string.IsNullOrWhiteSpace(session.thread_id))
+                {
+                    continue;
+                }
+
+                string labelText = $"{ResolveSessionModeLabel(session.mode)} | {ResolveSessionTitle(session)}";
+                Button button = CreateSessionButton(sessionListContainer, labelText);
+                button.onClick.AddListener(() => _ = controller.ResumeConversationThreadAsync(session.thread_id));
+                sessionButtons.Add(button);
+                sessionButtonLabels.Add(button.GetComponentInChildren<TextMeshProUGUI>());
+            }
+
+            LayoutRebuilder.ForceRebuildLayoutImmediate(panelRoot);
+        }
+
+        private static string ResolveSessionTitle(ConversationSessionSummary session)
+        {
+            if (session == null)
+            {
+                return "会话";
+            }
+
+            if (!string.IsNullOrWhiteSpace(session.display_title))
+            {
+                return session.display_title;
+            }
+
+            if (!string.IsNullOrWhiteSpace(session.last_message_preview))
+            {
+                return session.last_message_preview;
+            }
+
+            return $"会话 {session.thread_id}";
+        }
+
+        private static string ResolveSessionModeLabel(string mode)
+        {
+            string normalized = SessionModes.Normalize(mode);
+            return normalized switch
+            {
+                SessionModes.Companion => "陪伴",
+                SessionModes.Coding => "编程",
+                _ => "聊天",
+            };
+        }
+
+        private void CreateModeButton(RectTransform parent, string label, string mode)
+        {
+            Button button = CreateSimpleButton(parent, label, 86f, 40f);
+            ConversationModeMarker marker = button.gameObject.AddComponent<ConversationModeMarker>();
+            marker.Mode = mode;
+            button.onClick.AddListener(() => _ = controller.SetSessionModeAsync(mode));
+            modeButtons.Add(button);
+            modeButtonLabels.Add(button.GetComponentInChildren<TextMeshProUGUI>());
+        }
+
+        private Button CreatePreferredEditorSelector(Transform parent)
+        {
+            GameObject root = new GameObject(
+                "PreferredEditorSelector",
+                typeof(RectTransform),
+                typeof(Image),
+                typeof(Button),
+                typeof(LayoutElement));
+            root.transform.SetParent(parent, false);
+
+            Image background = root.GetComponent<Image>();
+            background.color = new Color(0.93f, 0.93f, 0.96f, 1f);
+
+            Button button = root.GetComponent<Button>();
+            ColorBlock colors = button.colors;
+            colors.normalColor = background.color;
+            colors.highlightedColor = Color.white;
+            colors.pressedColor = new Color(0.86f, 0.87f, 0.91f, 1f);
+            colors.selectedColor = colors.normalColor;
+            button.colors = colors;
+            button.onClick.AddListener(TogglePreferredEditorDropdown);
+
+            LayoutElement layout = root.GetComponent<LayoutElement>();
+            layout.preferredHeight = 44f;
+            layout.minHeight = 44f;
+
+            HorizontalLayoutGroup row = root.AddComponent<HorizontalLayoutGroup>();
+            row.padding = new RectOffset(10, 10, 6, 6);
+            row.spacing = 8f;
+            row.childAlignment = TextAnchor.MiddleLeft;
+            row.childControlWidth = true;
+            row.childControlHeight = true;
+            row.childForceExpandWidth = false;
+            row.childForceExpandHeight = false;
+
+            preferredEditorSelectorBadge = CreateSelectorBadge(root.transform);
+            preferredEditorSelectorText = CreateSelectorValueLabel(root.transform, "自动");
+            preferredEditorSelectorChevron = CreateSelectorChevron(root.transform);
+            return button;
+        }
+
+        private RectTransform CreatePreferredEditorDropdown(Transform parent)
+        {
+            GameObject root = new GameObject(
+                "PreferredEditorDropdown",
+                typeof(RectTransform),
+                typeof(Image),
+                typeof(VerticalLayoutGroup),
+                typeof(LayoutElement));
+            root.transform.SetParent(parent, false);
+
+            Image background = root.GetComponent<Image>();
+            background.color = new Color(0.09f, 0.1f, 0.14f, 0.96f);
+
+            VerticalLayoutGroup layout = root.GetComponent<VerticalLayoutGroup>();
+            layout.padding = new RectOffset(8, 8, 8, 8);
+            layout.spacing = 6f;
+            layout.childAlignment = TextAnchor.UpperLeft;
+            layout.childControlWidth = true;
+            layout.childControlHeight = true;
+            layout.childForceExpandWidth = true;
+            layout.childForceExpandHeight = false;
+
+            LayoutElement element = root.GetComponent<LayoutElement>();
+            element.preferredHeight = 0f;
+            element.minHeight = 0f;
+            element.ignoreLayout = true;
+
+            root.SetActive(false);
+            return root.GetComponent<RectTransform>();
+        }
+
+        private TextMeshProUGUI CreateSelectorBadge(Transform parent)
+        {
+            GameObject root = new GameObject(
+                "Badge",
+                typeof(RectTransform),
+                typeof(Image),
+                typeof(LayoutElement));
+            root.transform.SetParent(parent, false);
+
+            Image background = root.GetComponent<Image>();
+            background.color = new Color(0.12f, 0.13f, 0.17f, 1f);
+
+            LayoutElement layout = root.GetComponent<LayoutElement>();
+            layout.preferredWidth = 28f;
+            layout.preferredHeight = 28f;
+            layout.minWidth = 28f;
+            layout.minHeight = 28f;
+
+            TextMeshProUGUI label = new GameObject("Text", typeof(RectTransform), typeof(TextMeshProUGUI)).GetComponent<TextMeshProUGUI>();
+            label.transform.SetParent(root.transform, false);
+            label.rectTransform.anchorMin = Vector2.zero;
+            label.rectTransform.anchorMax = Vector2.one;
+            label.rectTransform.offsetMin = Vector2.zero;
+            label.rectTransform.offsetMax = Vector2.zero;
+            label.alignment = TextAlignmentOptions.Center;
+            label.fontSize = 12f;
+            label.fontStyle = FontStyles.Bold;
+            label.color = Color.white;
+            label.raycastTarget = false;
+            label.text = "A";
+            return label;
+        }
+
+        private TextMeshProUGUI CreateSelectorValueLabel(Transform parent, string text)
+        {
+            GameObject root = new GameObject(
+                "Value",
+                typeof(RectTransform),
+                typeof(TextMeshProUGUI),
+                typeof(LayoutElement));
+            root.transform.SetParent(parent, false);
+
+            LayoutElement layout = root.GetComponent<LayoutElement>();
+            layout.flexibleWidth = 1f;
+            layout.minWidth = 0f;
+
+            TextMeshProUGUI label = root.GetComponent<TextMeshProUGUI>();
+            label.text = text;
+            label.fontSize = 16f;
+            label.color = new Color(0.08f, 0.09f, 0.12f, 1f);
+            label.alignment = TextAlignmentOptions.MidlineLeft;
+            label.enableWordWrapping = false;
+            label.overflowMode = TextOverflowModes.Ellipsis;
+            label.raycastTarget = false;
+            return label;
+        }
+
+        private TextMeshProUGUI CreateSelectorChevron(Transform parent)
+        {
+            GameObject root = new GameObject(
+                "Chevron",
+                typeof(RectTransform),
+                typeof(TextMeshProUGUI),
+                typeof(LayoutElement));
+            root.transform.SetParent(parent, false);
+
+            LayoutElement layout = root.GetComponent<LayoutElement>();
+            layout.preferredWidth = 20f;
+            layout.minWidth = 20f;
+
+            TextMeshProUGUI label = root.GetComponent<TextMeshProUGUI>();
+            label.text = "▾";
+            label.fontSize = 18f;
+            label.color = new Color(0.2f, 0.21f, 0.28f, 1f);
+            label.alignment = TextAlignmentOptions.Center;
+            label.enableWordWrapping = false;
+            label.raycastTarget = false;
+            return label;
+        }
+
+        private void TogglePreferredEditorDropdown()
+        {
+            preferredEditorDropdownExpanded = !preferredEditorDropdownExpanded;
+            UpdatePreferredEditorDropdownState();
+            RefreshNow();
+        }
+
+        private void SetPreferredEditorAndCollapse(string editor)
+        {
+            preferredEditorDropdownExpanded = false;
+            UpdatePreferredEditorDropdownState();
+            _ = controller.SetPreferredCodeEditorAsync(editor);
+        }
+
+        private void CreatePreferredEditorButton(RectTransform parent, string label, string editor)
+        {
+            GameObject root = new GameObject(
+                "EditorOption",
+                typeof(RectTransform),
+                typeof(Image),
+                typeof(Button),
+                typeof(LayoutElement));
+            root.transform.SetParent(parent, false);
+
+            Image background = root.GetComponent<Image>();
+            background.color = new Color(0.18f, 0.2f, 0.27f, 1f);
+
+            Button button = root.GetComponent<Button>();
+            ColorBlock colors = button.colors;
+            colors.normalColor = background.color;
+            colors.highlightedColor = new Color(0.24f, 0.27f, 0.36f, 1f);
+            colors.pressedColor = new Color(0.14f, 0.17f, 0.24f, 1f);
+            colors.selectedColor = colors.highlightedColor;
+            button.colors = colors;
+
+            LayoutElement layout = root.GetComponent<LayoutElement>();
+            layout.preferredHeight = 36f;
+            layout.minHeight = 36f;
+            layout.flexibleWidth = 1f;
+
+            HorizontalLayoutGroup row = root.AddComponent<HorizontalLayoutGroup>();
+            row.padding = new RectOffset(10, 10, 6, 6);
+            row.spacing = 8f;
+            row.childAlignment = TextAnchor.MiddleLeft;
+            row.childControlWidth = true;
+            row.childControlHeight = true;
+            row.childForceExpandWidth = false;
+            row.childForceExpandHeight = false;
+
+            CreatePreferredEditorOptionBadge(root.transform, BuildPreferredEditorBadgeText(label));
+            TextMeshProUGUI valueLabel = CreatePreferredEditorOptionLabel(root.transform, label);
+            TextMeshProUGUI checkmarkLabel = CreatePreferredEditorOptionCheckmark(root.transform);
+
+            button.onClick.AddListener(() => SetPreferredEditorAndCollapse(editor));
+            preferredEditorButtons.Add(button);
+            preferredEditorButtonLabels.Add(valueLabel);
+            preferredEditorButtonCheckmarks.Add(checkmarkLabel);
+            preferredEditorButtonValues.Add(editor);
+        }
+
+        private void RebuildPreferredEditorButtons(bool forceRebuild = false)
+        {
+            if (preferredEditorDropdownContainer == null)
+            {
+                return;
+            }
+
+            string nextSignature = BuildPreferredEditorSignature();
+            if (!forceRebuild &&
+                string.Equals(lastPreferredEditorSignature, nextSignature, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            lastPreferredEditorSignature = nextSignature;
+
+            for (int index = preferredEditorDropdownContainer.childCount - 1; index >= 0; index--)
+            {
+                Transform child = preferredEditorDropdownContainer.GetChild(index);
+                if (child == null)
+                {
+                    continue;
+                }
+
+                child.gameObject.SetActive(false);
+                if (Application.isPlaying)
+                {
+                    Destroy(child.gameObject);
+                }
+                else
+                {
+                    DestroyImmediate(child.gameObject);
+                }
+            }
+
+            preferredEditorButtons.Clear();
+            preferredEditorButtonLabels.Clear();
+            preferredEditorButtonCheckmarks.Clear();
+            preferredEditorButtonValues.Clear();
+
+            CreatePreferredEditorButton(preferredEditorDropdownContainer, "自动", PreferredCodeEditors.Auto);
+
+            CodeEditorOptionData[] editors = controller != null
+                ? controller.AvailableCodeEditors
+                : Array.Empty<CodeEditorOptionData>();
+            for (int index = 0; index < editors.Length; index++)
+            {
+                CodeEditorOptionData option = editors[index];
+                if (option == null ||
+                    string.IsNullOrWhiteSpace(option.display_name) ||
+                    string.IsNullOrWhiteSpace(option.target_path))
+                {
+                    continue;
+                }
+
+                CreatePreferredEditorButton(preferredEditorDropdownContainer, option.display_name, option.target_path);
+            }
+
+            UpdatePreferredEditorContainerLayout();
+            UpdatePreferredEditorDropdownState();
+            if (panelRoot != null)
+            {
+                Canvas.ForceUpdateCanvases();
+                LayoutRebuilder.ForceRebuildLayoutImmediate(panelRoot);
+            }
+        }
+
+        private string BuildPreferredEditorSignature()
+        {
+            if (controller == null)
+            {
+                return string.Empty;
+            }
+
+            CodeEditorOptionData[] editors = controller.AvailableCodeEditors;
+            if (editors == null || editors.Length == 0)
+            {
+                return "auto";
+            }
+
+            return "auto|" + string.Join(
+                "|",
+                editors
+                    .Where(option => option != null)
+                    .Select(option => $"{option.display_name}>{option.target_path}"));
+        }
+
+        private void UpdatePreferredEditorContainerLayout()
+        {
+            if (preferredEditorDropdownContainer == null)
+            {
+                return;
+            }
+
+            LayoutElement element = preferredEditorDropdownContainer.GetComponent<LayoutElement>();
+            VerticalLayoutGroup layout = preferredEditorDropdownContainer.GetComponent<VerticalLayoutGroup>();
+            if (layout == null || element == null)
+            {
+                return;
+            }
+
+            int buttonCount = Mathf.Max(1, preferredEditorButtons.Count);
+            float height = layout.padding.top + layout.padding.bottom +
+                           buttonCount * 36f +
+                           Mathf.Max(0, buttonCount - 1) * layout.spacing;
+            element.preferredHeight = preferredEditorDropdownExpanded ? Mathf.Max(44f, height) : 0f;
+            element.minHeight = preferredEditorDropdownExpanded ? 44f : 0f;
+            element.ignoreLayout = !preferredEditorDropdownExpanded;
+        }
+
+        private void UpdatePreferredEditorDropdownState()
+        {
+            if (preferredEditorDropdownContainer == null)
+            {
+                return;
+            }
+
+            preferredEditorDropdownContainer.gameObject.SetActive(preferredEditorDropdownExpanded);
+            UpdatePreferredEditorContainerLayout();
+        }
+
+        private static string BuildPreferredEditorBadgeText(string displayName)
+        {
+            if (string.IsNullOrWhiteSpace(displayName))
+            {
+                return "A";
+            }
+
+            string trimmed = displayName.Trim();
+            if (string.Equals(trimmed, "自动", StringComparison.OrdinalIgnoreCase))
+            {
+                return "A";
+            }
+
+            string[] parts = trimmed.Split(new[] { ' ', '-', '_', ':' }, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length >= 2)
+            {
+                return (parts[0][0].ToString() + parts[1][0].ToString()).ToUpperInvariant();
+            }
+
+            if (trimmed.Length >= 2)
+            {
+                return trimmed.Substring(0, 2).ToUpperInvariant();
+            }
+
+            return trimmed.Substring(0, 1).ToUpperInvariant();
+        }
+
+        private static TextMeshProUGUI CreatePreferredEditorOptionBadge(Transform parent, string text)
+        {
+            GameObject root = new GameObject(
+                "Badge",
+                typeof(RectTransform),
+                typeof(Image),
+                typeof(LayoutElement));
+            root.transform.SetParent(parent, false);
+
+            Image background = root.GetComponent<Image>();
+            background.color = new Color(0.12f, 0.15f, 0.2f, 1f);
+
+            LayoutElement layout = root.GetComponent<LayoutElement>();
+            layout.preferredWidth = 22f;
+            layout.preferredHeight = 22f;
+            layout.minWidth = 22f;
+            layout.minHeight = 22f;
+
+            TextMeshProUGUI label = new GameObject("Text", typeof(RectTransform), typeof(TextMeshProUGUI)).GetComponent<TextMeshProUGUI>();
+            label.transform.SetParent(root.transform, false);
+            label.rectTransform.anchorMin = Vector2.zero;
+            label.rectTransform.anchorMax = Vector2.one;
+            label.rectTransform.offsetMin = Vector2.zero;
+            label.rectTransform.offsetMax = Vector2.zero;
+            label.alignment = TextAlignmentOptions.Center;
+            label.fontSize = 10f;
+            label.fontStyle = FontStyles.Bold;
+            label.color = new Color(0.9f, 0.93f, 0.99f, 1f);
+            label.raycastTarget = false;
+            label.text = text;
+            return label;
+        }
+
+        private static TextMeshProUGUI CreatePreferredEditorOptionLabel(Transform parent, string text)
+        {
+            GameObject root = new GameObject(
+                "Label",
+                typeof(RectTransform),
+                typeof(TextMeshProUGUI),
+                typeof(LayoutElement));
+            root.transform.SetParent(parent, false);
+
+            LayoutElement layout = root.GetComponent<LayoutElement>();
+            layout.flexibleWidth = 1f;
+            layout.minWidth = 0f;
+
+            TextMeshProUGUI label = root.GetComponent<TextMeshProUGUI>();
+            label.text = text;
+            label.fontSize = 15f;
+            label.color = new Color(0.92f, 0.93f, 0.96f, 1f);
+            label.alignment = TextAlignmentOptions.MidlineLeft;
+            label.enableWordWrapping = false;
+            label.overflowMode = TextOverflowModes.Ellipsis;
+            label.raycastTarget = false;
+            return label;
+        }
+
+        private static TextMeshProUGUI CreatePreferredEditorOptionCheckmark(Transform parent)
+        {
+            GameObject root = new GameObject(
+                "Checkmark",
+                typeof(RectTransform),
+                typeof(TextMeshProUGUI),
+                typeof(LayoutElement));
+            root.transform.SetParent(parent, false);
+
+            LayoutElement layout = root.GetComponent<LayoutElement>();
+            layout.preferredWidth = 18f;
+            layout.minWidth = 18f;
+
+            TextMeshProUGUI label = root.GetComponent<TextMeshProUGUI>();
+            label.text = "✓";
+            label.fontSize = 16f;
+            label.fontStyle = FontStyles.Bold;
+            label.color = new Color(1f, 1f, 1f, 0.22f);
+            label.alignment = TextAlignmentOptions.Center;
+            label.enableWordWrapping = false;
+            label.raycastTarget = false;
+            return label;
+        }
+
+        private static RectTransform CreateButtonRow(Transform parent, string name, int columns)
+        {
+            RectTransform row = new GameObject(name, typeof(RectTransform), typeof(GridLayoutGroup), typeof(LayoutElement)).GetComponent<RectTransform>();
+            row.SetParent(parent, false);
+            GridLayoutGroup grid = row.GetComponent<GridLayoutGroup>();
+            grid.cellSize = new Vector2(columns > 1 ? 102f : 180f, 40f);
+            grid.spacing = new Vector2(8f, 8f);
+            grid.constraint = GridLayoutGroup.Constraint.FixedColumnCount;
+            grid.constraintCount = columns > 1 ? columns : 1;
+            LayoutElement element = row.GetComponent<LayoutElement>();
+            element.preferredHeight = columns > 1 ? 92f : 236f;
+            return row;
+        }
+
+        private static RectTransform CreateCompactButtonRow(
+            Transform parent,
+            string name,
+            int columns,
+            float cellWidth,
+            float cellHeight)
+        {
+            RectTransform row = new GameObject(name, typeof(RectTransform), typeof(GridLayoutGroup), typeof(LayoutElement)).GetComponent<RectTransform>();
+            row.SetParent(parent, false);
+
+            GridLayoutGroup grid = row.GetComponent<GridLayoutGroup>();
+            grid.cellSize = new Vector2(cellWidth, cellHeight);
+            grid.spacing = new Vector2(8f, 8f);
+            grid.constraint = GridLayoutGroup.Constraint.FixedColumnCount;
+            grid.constraintCount = Mathf.Max(1, columns);
+
+            LayoutElement element = row.GetComponent<LayoutElement>();
+            element.preferredHeight = cellHeight;
+            return row;
+        }
+
+        private static RectTransform CreateVerticalList(Transform parent, string name)
+        {
+            RectTransform root = new GameObject(name, typeof(RectTransform), typeof(VerticalLayoutGroup), typeof(LayoutElement)).GetComponent<RectTransform>();
+            root.SetParent(parent, false);
+            VerticalLayoutGroup layout = root.GetComponent<VerticalLayoutGroup>();
+            layout.spacing = 8f;
+            layout.childControlWidth = true;
+            layout.childControlHeight = true;
+            layout.childForceExpandHeight = false;
+            LayoutElement element = root.GetComponent<LayoutElement>();
+            element.flexibleHeight = 1f;
+            return root;
+        }
+
+        private static RectTransform CreateScrollableVerticalList(Transform parent, string name)
+        {
+            GameObject root = new GameObject(name, typeof(RectTransform), typeof(Image), typeof(ScrollRect), typeof(LayoutElement));
+            root.transform.SetParent(parent, false);
+            root.GetComponent<Image>().color = new Color(0.05f, 0.06f, 0.1f, 0.45f);
+
+            LayoutElement layout = root.GetComponent<LayoutElement>();
+            layout.flexibleHeight = 1f;
+            layout.minHeight = 180f;
+            layout.preferredHeight = 220f;
+
+            RectTransform viewport = new GameObject("Viewport", typeof(RectTransform), typeof(Image), typeof(Mask)).GetComponent<RectTransform>();
+            viewport.SetParent(root.transform, false);
+            viewport.anchorMin = Vector2.zero;
+            viewport.anchorMax = Vector2.one;
+            viewport.offsetMin = new Vector2(8f, 8f);
+            viewport.offsetMax = new Vector2(-8f, -8f);
+            viewport.GetComponent<Image>().color = new Color(1f, 1f, 1f, 0.001f);
+            viewport.GetComponent<Mask>().showMaskGraphic = false;
+
+            RectTransform content = new GameObject("Content", typeof(RectTransform), typeof(VerticalLayoutGroup), typeof(ContentSizeFitter)).GetComponent<RectTransform>();
+            content.SetParent(viewport, false);
+            content.anchorMin = new Vector2(0f, 1f);
+            content.anchorMax = new Vector2(1f, 1f);
+            content.pivot = new Vector2(0.5f, 1f);
+            content.anchoredPosition = Vector2.zero;
+
+            VerticalLayoutGroup contentLayout = content.GetComponent<VerticalLayoutGroup>();
+            contentLayout.spacing = 8f;
+            contentLayout.childControlWidth = true;
+            contentLayout.childControlHeight = true;
+            contentLayout.childForceExpandHeight = false;
+
+            ContentSizeFitter fitter = content.GetComponent<ContentSizeFitter>();
+            fitter.verticalFit = ContentSizeFitter.FitMode.PreferredSize;
+            fitter.horizontalFit = ContentSizeFitter.FitMode.Unconstrained;
+
+            ScrollRect scrollRect = root.GetComponent<ScrollRect>();
+            scrollRect.viewport = viewport;
+            scrollRect.content = content;
+            scrollRect.horizontal = false;
+            scrollRect.vertical = true;
+            scrollRect.movementType = ScrollRect.MovementType.Clamped;
+
+            return content;
+        }
+
+        private static TextMeshProUGUI CreateLabel(Transform parent, string text, float fontSize, FontStyles fontStyle)
+        {
+            GameObject labelObject = new GameObject("Label", typeof(RectTransform), typeof(TextMeshProUGUI), typeof(LayoutElement));
+            labelObject.transform.SetParent(parent, false);
+            TextMeshProUGUI label = labelObject.GetComponent<TextMeshProUGUI>();
+            label.text = text;
+            label.fontSize = fontSize;
+            label.color = Color.white;
+            label.fontStyle = fontStyle;
+            label.enableWordWrapping = true;
+            label.raycastTarget = false;
+            LayoutElement layoutElement = labelObject.GetComponent<LayoutElement>();
+            layoutElement.preferredHeight = fontSize >= 24f ? 36f : 28f;
+            return label;
+        }
+
+        private static TextMeshProUGUI CreateAutoHeightLabel(
+            Transform parent,
+            string text,
+            float fontSize,
+            FontStyles fontStyle,
+            float minHeight)
+        {
+            GameObject labelObject = new GameObject(
+                "AutoHeightLabel",
+                typeof(RectTransform),
+                typeof(TextMeshProUGUI),
+                typeof(LayoutElement));
+            labelObject.transform.SetParent(parent, false);
+
+            TextMeshProUGUI label = labelObject.GetComponent<TextMeshProUGUI>();
+            label.text = text;
+            label.fontSize = fontSize;
+            label.color = Color.white;
+            label.fontStyle = fontStyle;
+            label.enableWordWrapping = true;
+            label.overflowMode = TextOverflowModes.Ellipsis;
+            label.raycastTarget = false;
+
+            LayoutElement layoutElement = labelObject.GetComponent<LayoutElement>();
+            layoutElement.minHeight = minHeight;
+            layoutElement.preferredHeight = minHeight;
+            return label;
+        }
+
+        private TextMeshProUGUI CreateConversationDisplay(Transform parent)
+        {
+            GameObject container = new GameObject(
+                "ConversationDisplay",
+                typeof(RectTransform),
+                typeof(Image),
+                typeof(LayoutElement),
+                typeof(ScrollRect));
+            container.transform.SetParent(parent, false);
+            Image image = container.GetComponent<Image>();
+            image.color = new Color(0.05f, 0.06f, 0.1f, 0.72f);
+            LayoutElement layoutElement = container.GetComponent<LayoutElement>();
+            layoutElement.flexibleHeight = 1f;
+            layoutElement.preferredHeight = 380f;
+
+            conversationViewport = new GameObject("Viewport", typeof(RectTransform), typeof(Image), typeof(RectMask2D)).GetComponent<RectTransform>();
+            conversationViewport.SetParent(container.transform, false);
+            conversationViewport.anchorMin = Vector2.zero;
+            conversationViewport.anchorMax = Vector2.one;
+            conversationViewport.offsetMin = new Vector2(12f, 12f);
+            conversationViewport.offsetMax = new Vector2(-12f, -12f);
+            conversationViewport.GetComponent<Image>().color = new Color(1f, 1f, 1f, 0.001f);
+
+            conversationContent = new GameObject(
+                "Content",
+                typeof(RectTransform)).GetComponent<RectTransform>();
+            conversationContent.SetParent(conversationViewport, false);
+            conversationContent.anchorMin = new Vector2(0f, 1f);
+            conversationContent.anchorMax = new Vector2(1f, 1f);
+            conversationContent.pivot = new Vector2(0.5f, 1f);
+            conversationContent.anchoredPosition = Vector2.zero;
+            conversationContent.offsetMin = new Vector2(0f, -24f);
+            conversationContent.offsetMax = Vector2.zero;
+
+            TextMeshProUGUI label = new GameObject(
+                "Text",
+                typeof(RectTransform),
+                typeof(TextMeshProUGUI)).GetComponent<TextMeshProUGUI>();
+            label.transform.SetParent(conversationContent, false);
+            label.rectTransform.anchorMin = new Vector2(0f, 1f);
+            label.rectTransform.anchorMax = new Vector2(1f, 1f);
+            label.rectTransform.pivot = new Vector2(0.5f, 1f);
+            label.rectTransform.anchoredPosition = Vector2.zero;
+            label.rectTransform.offsetMin = new Vector2(0f, -24f);
+            label.rectTransform.offsetMax = Vector2.zero;
+            label.fontSize = 20f;
+            label.color = Color.white;
+            label.enableWordWrapping = true;
+            label.richText = true;
+            label.alignment = TextAlignmentOptions.TopLeft;
+            label.overflowMode = TextOverflowModes.Overflow;
+            label.margin = new Vector4(0f, 0f, 0f, 0f);
+            label.raycastTarget = false;
+
+            conversationScrollRect = container.GetComponent<ScrollRect>();
+            conversationScrollRect.viewport = conversationViewport;
+            conversationScrollRect.content = conversationContent;
+            conversationScrollRect.horizontal = false;
+            conversationScrollRect.vertical = true;
+            conversationScrollRect.movementType = ScrollRect.MovementType.Clamped;
+            conversationScrollRect.scrollSensitivity = 24f;
+            conversationScrollRect.verticalNormalizedPosition = 0f;
+            conversationScrollRect.onValueChanged.AddListener(HandleConversationScrollChanged);
+
+            return label;
+        }
+
+        private void ScrollConversationToBottom()
+        {
+            if (conversationScrollRect == null)
+            {
+                return;
+            }
+
+            Canvas.ForceUpdateCanvases();
+            if (conversationContent != null)
+            {
+                LayoutRebuilder.ForceRebuildLayoutImmediate(conversationContent);
+            }
+            LayoutRebuilder.ForceRebuildLayoutImmediate(conversationScrollRect.viewport);
+            SetConversationScrollOffset(GetConversationMaxScrollOffset());
+        }
+
+        private void RestoreConversationScrollOffset(float offset)
+        {
+            if (conversationScrollRect == null)
+            {
+                return;
+            }
+
+            Canvas.ForceUpdateCanvases();
+            if (conversationContent != null)
+            {
+                LayoutRebuilder.ForceRebuildLayoutImmediate(conversationContent);
+            }
+
+            if (conversationScrollRect.viewport != null)
+            {
+                LayoutRebuilder.ForceRebuildLayoutImmediate(conversationScrollRect.viewport);
+            }
+
+            SetConversationScrollOffset(offset);
+        }
+
+        private float GetConversationScrollOffset()
+        {
+            if (conversationScrollRect == null)
+            {
+                return 0f;
+            }
+
+            float maxOffset = GetConversationMaxScrollOffset();
+            if (maxOffset <= 0.5f)
+            {
+                return 0f;
+            }
+
+            return Mathf.Clamp01(1f - conversationScrollRect.verticalNormalizedPosition) * maxOffset;
+        }
+
+        private bool IsConversationScrollable()
+        {
+            if (conversationScrollRect == null || conversationContent == null || conversationViewport == null)
+            {
+                return false;
+            }
+
+            return conversationContent.rect.height > conversationViewport.rect.height + 2f;
+        }
+
+        private bool IsConversationNearBottom()
+        {
+            if (!IsConversationScrollable() || conversationScrollRect == null)
+            {
+                return true;
+            }
+
+            float maxOffset = GetConversationMaxScrollOffset();
+            float remainingOffset = maxOffset - GetConversationScrollOffset();
+            return remainingOffset <= Mathf.Max(
+                ConversationAutoScrollBottomThresholdPixels,
+                maxOffset * ConversationAutoScrollBottomThreshold);
+        }
+
+        private void SetConversationScrollOffset(float offset)
+        {
+            if (conversationScrollRect == null)
+            {
+                return;
+            }
+
+            float maxOffset = GetConversationMaxScrollOffset();
+            float normalizedPosition = maxOffset <= 0.5f
+                ? 0f
+                : 1f - Mathf.Clamp(offset, 0f, maxOffset) / maxOffset;
+            suppressConversationScrollTracking = true;
+            conversationScrollRect.StopMovement();
+            conversationScrollRect.verticalNormalizedPosition = Mathf.Clamp01(normalizedPosition);
+            suppressConversationScrollTracking = false;
+            keepConversationPinnedToBottom = IsConversationNearBottom();
+        }
+
+        private float GetConversationMaxScrollOffset()
+        {
+            if (conversationContent == null || conversationViewport == null)
+            {
+                return 0f;
+            }
+
+            return Mathf.Max(0f, conversationContent.rect.height - conversationViewport.rect.height);
+        }
+
+        private void HandleConversationScrollChanged(Vector2 normalizedPosition)
+        {
+            if (suppressConversationScrollTracking)
+            {
+                return;
+            }
+
+            keepConversationPinnedToBottom = IsConversationNearBottom();
+        }
+
+        private static string FormatThreadId(string threadId)
+        {
+            string normalized = string.IsNullOrWhiteSpace(threadId) ? string.Empty : threadId.Trim();
+            if (normalized.Length <= 18)
+            {
+                return normalized;
+            }
+
+            return $"{normalized.Substring(0, 6)}...{normalized.Substring(normalized.Length - 6)}";
+        }
+
+        private float GetConversationLayoutWidth()
+        {
+            float availableWidth = 0f;
+            if (conversationViewport != null)
+            {
+                availableWidth = conversationViewport.rect.width;
+            }
+
+            if (availableWidth <= 1f && conversationScrollRect != null && conversationScrollRect.viewport != null)
+            {
+                availableWidth = conversationScrollRect.viewport.rect.width;
+            }
+
+            if (availableWidth <= 1f && panelRoot != null)
+            {
+                availableWidth = panelRoot.rect.width * 0.55f;
+            }
+
+            return Mathf.Max(220f, availableWidth - 4f);
+        }
+
+        private void UpdateConversationLayout(float availableWidth = -1f)
+        {
+            if (conversationText == null || conversationContent == null)
+            {
+                return;
+            }
+
+            Canvas.ForceUpdateCanvases();
+            if (availableWidth <= 1f)
+            {
+                availableWidth = GetConversationLayoutWidth();
+            }
+
+            Vector2 preferred = conversationText.GetPreferredValues(
+                string.IsNullOrWhiteSpace(conversationText.text) ? " " : conversationText.text,
+                availableWidth,
+                0f);
+            float resolvedHeight = Mathf.Max(24f, preferred.y + 8f);
+
+            conversationText.rectTransform.offsetMin = new Vector2(0f, -resolvedHeight);
+            conversationText.rectTransform.offsetMax = Vector2.zero;
+            conversationContent.offsetMin = new Vector2(0f, -resolvedHeight);
+            conversationContent.offsetMax = Vector2.zero;
+        }
+
+        private static bool RefreshDynamicLabelHeight(TextMeshProUGUI label, float minHeight)
+        {
+            if (label == null)
+            {
+                return false;
+            }
+
+            LayoutElement layoutElement = label.GetComponent<LayoutElement>();
+            if (layoutElement == null)
+            {
+                return false;
+            }
+
+            label.ForceMeshUpdate();
+            float availableWidth = label.rectTransform.rect.width;
+            if (availableWidth <= 1f && label.rectTransform.parent is RectTransform parentRect)
+            {
+                availableWidth = parentRect.rect.width - 12f;
+            }
+
+            Vector2 preferred = label.GetPreferredValues(label.text, Mathf.Max(220f, availableWidth), 0f);
+            float resolvedHeight = Mathf.Max(minHeight, preferred.y + 6f);
+            bool changed = Mathf.Abs(layoutElement.preferredHeight - resolvedHeight) > 0.5f ||
+                           Mathf.Abs(layoutElement.minHeight - minHeight) > 0.5f;
+            layoutElement.minHeight = minHeight;
+            layoutElement.preferredHeight = resolvedHeight;
+            return changed;
+        }
+
+        private static void CreateSpacer(Transform parent, float height)
+        {
+            RectTransform spacer = new GameObject("Spacer", typeof(RectTransform), typeof(LayoutElement)).GetComponent<RectTransform>();
+            spacer.SetParent(parent, false);
+            LayoutElement layout = spacer.GetComponent<LayoutElement>();
+            layout.minHeight = height;
+            layout.preferredHeight = height;
+        }
+
+        private static TMP_InputField CreateInputField(Transform parent, string placeholderText)
+        {
+            GameObject root = new GameObject("InputField", typeof(RectTransform), typeof(Image), typeof(TMP_InputField), typeof(LayoutElement));
+            root.transform.SetParent(parent, false);
+            Image background = root.GetComponent<Image>();
+            background.color = new Color(0.12f, 0.13f, 0.18f, 0.96f);
+            LayoutElement layoutElement = root.GetComponent<LayoutElement>();
+            layoutElement.preferredHeight = 68f;
+
+            RectTransform textArea = new GameObject("TextArea", typeof(RectTransform)).GetComponent<RectTransform>();
+            textArea.SetParent(root.transform, false);
+            textArea.anchorMin = Vector2.zero;
+            textArea.anchorMax = Vector2.one;
+            textArea.offsetMin = new Vector2(14f, 10f);
+            textArea.offsetMax = new Vector2(-14f, -10f);
+
+            TextMeshProUGUI placeholder = new GameObject("Placeholder", typeof(RectTransform), typeof(TextMeshProUGUI)).GetComponent<TextMeshProUGUI>();
+            placeholder.transform.SetParent(textArea, false);
+            placeholder.rectTransform.anchorMin = Vector2.zero;
+            placeholder.rectTransform.anchorMax = Vector2.one;
+            placeholder.rectTransform.offsetMin = Vector2.zero;
+            placeholder.rectTransform.offsetMax = Vector2.zero;
+            placeholder.text = placeholderText;
+            placeholder.fontSize = 20f;
+            placeholder.color = new Color(1f, 1f, 1f, 0.45f);
+            placeholder.raycastTarget = false;
+
+            TextMeshProUGUI text = new GameObject("Text", typeof(RectTransform), typeof(TextMeshProUGUI)).GetComponent<TextMeshProUGUI>();
+            text.transform.SetParent(textArea, false);
+            text.rectTransform.anchorMin = Vector2.zero;
+            text.rectTransform.anchorMax = Vector2.one;
+            text.rectTransform.offsetMin = Vector2.zero;
+            text.rectTransform.offsetMax = Vector2.zero;
+            text.fontSize = 20f;
+            text.color = Color.white;
+            text.raycastTarget = false;
+
+            TMP_InputField inputField = root.GetComponent<TMP_InputField>();
+            inputField.textViewport = textArea;
+            inputField.textComponent = text;
+            inputField.placeholder = placeholder;
+            inputField.lineType = TMP_InputField.LineType.MultiLineNewline;
+            inputField.characterLimit = 1200;
+            inputField.targetGraphic = background;
+            inputField.customCaretColor = true;
+            inputField.caretColor = Color.white;
+            inputField.selectionColor = new Color(0.93f, 0.55f, 0.72f, 0.35f);
+            ConversationInputFieldFocusProxy focusProxy = root.AddComponent<ConversationInputFieldFocusProxy>();
+            focusProxy.Bind(inputField);
+            return inputField;
+        }
+
+        private static Button CreateActionButton(Transform parent, string text, Func<Task> onClickAsync)
+        {
+            Button button = CreateSimpleButton(parent, text, 180f, 40f);
+            button.onClick.AddListener(() => _ = onClickAsync());
+            return button;
+        }
+
+        private static Button CreateSessionButton(Transform parent, string text)
+        {
+            return CreateSimpleButton(parent, text, 180f, 48f);
+        }
+
+        private static Button CreateSimpleButton(Transform parent, string text, float width, float height)
+        {
+            GameObject buttonObject = new GameObject("Button", typeof(RectTransform), typeof(Image), typeof(Button), typeof(LayoutElement));
+            buttonObject.transform.SetParent(parent, false);
+            Image image = buttonObject.GetComponent<Image>();
+            image.color = new Color(0.18f, 0.2f, 0.27f, 1f);
+            Button button = buttonObject.GetComponent<Button>();
+            ColorBlock colors = button.colors;
+            colors.normalColor = image.color;
+            colors.highlightedColor = new Color(0.24f, 0.27f, 0.36f, 1f);
+            colors.pressedColor = new Color(0.15f, 0.17f, 0.24f, 1f);
+            colors.selectedColor = colors.highlightedColor;
+            button.colors = colors;
+
+            LayoutElement layoutElement = buttonObject.GetComponent<LayoutElement>();
+            layoutElement.preferredWidth = width;
+            layoutElement.preferredHeight = height;
+
+            TextMeshProUGUI label = new GameObject("Label", typeof(RectTransform), typeof(TextMeshProUGUI)).GetComponent<TextMeshProUGUI>();
+            label.transform.SetParent(buttonObject.transform, false);
+            label.rectTransform.anchorMin = Vector2.zero;
+            label.rectTransform.anchorMax = Vector2.one;
+            label.rectTransform.offsetMin = new Vector2(8f, 6f);
+            label.rectTransform.offsetMax = new Vector2(-8f, -6f);
+            label.text = text;
+            label.alignment = TextAlignmentOptions.Center;
+            label.fontSize = 18f;
+            label.color = Color.white;
+            label.enableWordWrapping = true;
+            label.raycastTarget = false;
+            return button;
+        }
+
+    }
+}
