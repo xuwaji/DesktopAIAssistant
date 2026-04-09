@@ -46,6 +46,7 @@ namespace DesktopAI
         private TextMeshProUGUI preferredEditorSelectorBadge;
         private TextMeshProUGUI preferredEditorSelectorText;
         private TextMeshProUGUI preferredEditorSelectorChevron;
+        private RectTransform preferredEditorOverlayRoot;
         private RectTransform preferredEditorDropdownContainer;
         private bool preferredEditorDropdownExpanded;
         private string lastPreferredEditorSignature = string.Empty;
@@ -198,8 +199,9 @@ namespace DesktopAI
 
             BuildSidebar(sidebar.transform as RectTransform);
             BuildContent(content.transform as RectTransform);
-            preferredEditorDropdownBackdrop = CreatePreferredEditorDropdownBackdrop(panelRoot);
-            preferredEditorDropdownContainer = CreatePreferredEditorDropdown(panelRoot);
+            preferredEditorOverlayRoot = CreatePreferredEditorOverlayRoot(panelRoot);
+            preferredEditorDropdownBackdrop = CreatePreferredEditorDropdownBackdrop(preferredEditorOverlayRoot);
+            preferredEditorDropdownContainer = CreatePreferredEditorDropdown(preferredEditorOverlayRoot);
             RebuildPreferredEditorButtons(forceRebuild: true);
             ApplyFont(fontOverride);
             RefreshUi();
@@ -716,6 +718,26 @@ namespace DesktopAI
             return rect;
         }
 
+        private static RectTransform CreatePreferredEditorOverlayRoot(Transform parent)
+        {
+            GameObject root = new GameObject(
+                "PreferredEditorOverlay",
+                typeof(RectTransform),
+                typeof(LayoutElement));
+            root.transform.SetParent(parent, false);
+
+            RectTransform rect = root.GetComponent<RectTransform>();
+            rect.anchorMin = Vector2.zero;
+            rect.anchorMax = Vector2.one;
+            rect.offsetMin = Vector2.zero;
+            rect.offsetMax = Vector2.zero;
+
+            LayoutElement layout = root.GetComponent<LayoutElement>();
+            layout.ignoreLayout = true;
+
+            return rect;
+        }
+
         private Button CreatePreferredEditorDropdownBackdrop(Transform parent)
         {
             GameObject root = new GameObject(
@@ -940,19 +962,8 @@ namespace DesktopAI
 
             CreatePreferredEditorButton(preferredEditorDropdownContainer, "自动", PreferredCodeEditors.Auto);
 
-            CodeEditorOptionData[] editors = controller != null
-                ? controller.AvailableCodeEditors
-                : Array.Empty<CodeEditorOptionData>();
-            for (int index = 0; index < editors.Length; index++)
+            foreach (CodeEditorOptionData option in GetAvailableCodeEditorOptions())
             {
-                CodeEditorOptionData option = editors[index];
-                if (option == null ||
-                    string.IsNullOrWhiteSpace(option.display_name) ||
-                    string.IsNullOrWhiteSpace(option.target_path))
-                {
-                    continue;
-                }
-
                 CreatePreferredEditorButton(preferredEditorDropdownContainer, option.display_name, option.target_path);
             }
 
@@ -972,8 +983,8 @@ namespace DesktopAI
                 return string.Empty;
             }
 
-            CodeEditorOptionData[] editors = controller.AvailableCodeEditors;
-            if (editors == null || editors.Length == 0)
+            List<CodeEditorOptionData> editors = GetAvailableCodeEditorOptions().ToList();
+            if (editors.Count == 0)
             {
                 return "auto";
             }
@@ -981,13 +992,14 @@ namespace DesktopAI
             return "auto|" + string.Join(
                 "|",
                 editors
-                    .Where(option => option != null)
                     .Select(option => $"{option.display_name}>{option.target_path}"));
         }
 
         private void UpdatePreferredEditorContainerLayout()
         {
-            if (preferredEditorDropdownContainer == null || preferredEditorSelectorButton == null)
+            if (preferredEditorDropdownContainer == null ||
+                preferredEditorSelectorButton == null ||
+                preferredEditorOverlayRoot == null)
             {
                 return;
             }
@@ -1014,6 +1026,11 @@ namespace DesktopAI
 
         private void UpdatePreferredEditorDropdownState()
         {
+            if (preferredEditorOverlayRoot != null)
+            {
+                preferredEditorOverlayRoot.SetAsLastSibling();
+            }
+
             if (preferredEditorDropdownBackdrop != null)
             {
                 preferredEditorDropdownBackdrop.gameObject.SetActive(preferredEditorDropdownExpanded);
@@ -1036,6 +1053,37 @@ namespace DesktopAI
 
             preferredEditorDropdownContainer.SetAsLastSibling();
             UpdatePreferredEditorContainerLayout();
+        }
+
+        private IEnumerable<CodeEditorOptionData> GetAvailableCodeEditorOptions()
+        {
+            CodeEditorOptionData[] editors = controller != null
+                ? controller.AvailableCodeEditors
+                : Array.Empty<CodeEditorOptionData>();
+            if (editors == null || editors.Length == 0)
+            {
+                yield break;
+            }
+
+            HashSet<string> seenTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int index = 0; index < editors.Length; index++)
+            {
+                CodeEditorOptionData option = editors[index];
+                if (option == null ||
+                    string.IsNullOrWhiteSpace(option.display_name) ||
+                    string.IsNullOrWhiteSpace(option.target_path))
+                {
+                    continue;
+                }
+
+                string normalizedTarget = option.target_path.Trim();
+                if (!seenTargets.Add(normalizedTarget))
+                {
+                    continue;
+                }
+
+                yield return option;
+            }
         }
 
         private static string BuildPreferredEditorBadgeText(string displayName)
