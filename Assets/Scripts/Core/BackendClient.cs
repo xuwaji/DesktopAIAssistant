@@ -2325,7 +2325,9 @@ namespace DesktopAI
                    normalizedType == "folder" ||
                    normalizedType == "open_folder" ||
                    normalizedType == "search" ||
-                   normalizedType == "search_files";
+                   normalizedType == "search_files" ||
+                   normalizedType == "write_file" ||
+                   normalizedType == "writefile";
         }
 
         private static bool IsRemoteExecutionUnavailableOutput(string output)
@@ -2408,6 +2410,9 @@ namespace DesktopAI
                 case "search":
                 case "search_files":
                     return await SearchFilesLocallyAsync(value);
+                case "write_file":
+                case "writefile":
+                    return await WriteFileLocallyAsync(command);
                 default:
                     return (false, $"Unsupported local command type: {normalizedType}");
             }
@@ -2466,6 +2471,41 @@ namespace DesktopAI
                     FileName = target,
                     UseShellExecute = true
                 });
+                output = $"已打开: {target}";
+                return true;
+            }
+            catch (Exception exception)
+            {
+                output = exception.Message;
+                return false;
+            }
+        }
+
+        private static bool TryStartApplicationWithArguments(
+            string target,
+            string arguments,
+            string workingDirectory,
+            out string output)
+        {
+            try
+            {
+                var startInfo = new ProcessStartInfo
+                {
+                    FileName = target,
+                    UseShellExecute = true
+                };
+
+                if (!string.IsNullOrWhiteSpace(arguments))
+                {
+                    startInfo.Arguments = arguments;
+                }
+
+                if (!string.IsNullOrWhiteSpace(workingDirectory))
+                {
+                    startInfo.WorkingDirectory = workingDirectory;
+                }
+
+                Process.Start(startInfo);
                 output = $"已打开: {target}";
                 return true;
             }
@@ -2585,6 +2625,19 @@ namespace DesktopAI
                 AddToken("VSCode");
             }
 
+            if (lowered.Contains("cursor"))
+            {
+                AddToken("Cursor");
+                AddToken("Cursor.exe");
+            }
+
+            if (lowered.Contains("android studio") || lowered.Contains("androidstudio") || lowered.Contains("studio64"))
+            {
+                AddToken("Android Studio");
+                AddToken("studio64");
+                AddToken("studio");
+            }
+
             if (lowered.Contains("visual studio") && !lowered.Contains("code"))
             {
                 AddToken("VisualStudio");
@@ -2695,6 +2748,16 @@ namespace DesktopAI
             if (IsKnownTraeCnAlias(compact))
             {
                 return "Trae CN";
+            }
+
+            if (IsKnownCursorAlias(compact))
+            {
+                return "Cursor";
+            }
+
+            if (IsKnownAndroidStudioAlias(compact))
+            {
+                return "Android Studio";
             }
 
             return normalized;
@@ -2890,6 +2953,57 @@ namespace DesktopAI
             return compact.IndexOf("traecn", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    (compact.IndexOf("trae", StringComparison.OrdinalIgnoreCase) >= 0 &&
                     compact.IndexOf("cn", StringComparison.OrdinalIgnoreCase) >= 0);
+        }
+
+        private static bool IsKnownCursorAlias(string compact)
+        {
+            if (string.IsNullOrWhiteSpace(compact))
+            {
+                return false;
+            }
+
+            string[] exactAliases =
+            {
+                "cursor",
+                "cursoreditor"
+            };
+
+            for (int index = 0; index < exactAliases.Length; index++)
+            {
+                if (string.Equals(compact, exactAliases[index], StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return compact.Contains("cursor", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsKnownAndroidStudioAlias(string compact)
+        {
+            if (string.IsNullOrWhiteSpace(compact))
+            {
+                return false;
+            }
+
+            string[] exactAliases =
+            {
+                "androidstudio",
+                "androidstudioide",
+                "studio64",
+                "studio"
+            };
+
+            for (int index = 0; index < exactAliases.Length; index++)
+            {
+                if (string.Equals(compact, exactAliases[index], StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return compact.Contains("androidstudio", StringComparison.OrdinalIgnoreCase) ||
+                   compact.Contains("studio64", StringComparison.OrdinalIgnoreCase);
         }
 
         private static string ReplaceIgnoreCase(string source, string oldValue, string newValue)
@@ -3254,6 +3368,18 @@ namespace DesktopAI
                     "谷歌浏览器");
             }
 
+            bool requestedCursor = IsKnownCursorAlias(normalizedRequest);
+            if (requestedCursor)
+            {
+                return CandidateContainsKnownAlias(candidate, "Cursor", "Cursor.exe");
+            }
+
+            bool requestedAndroidStudio = IsKnownAndroidStudioAlias(normalizedRequest);
+            if (requestedAndroidStudio)
+            {
+                return CandidateContainsKnownAlias(candidate, "Android Studio", "studio64", "studio.exe", "AndroidStudio");
+            }
+
             return true;
         }
 
@@ -3461,6 +3587,281 @@ namespace DesktopAI
             {
                 return (false, $"无法打开文件夹: {exception.Message}");
             }
+        }
+
+        private static async Task<(bool success, string output)> WriteFileLocallyAsync(CommandInfo command)
+        {
+            if (command == null)
+            {
+                return (false, "写文件命令不能为空");
+            }
+
+            string requestedPath = string.IsNullOrWhiteSpace(command.path) ? command.value : command.path;
+            if (!TryResolveSafeWriteTargetPath(requestedPath, out string normalizedPath, out string error))
+            {
+                return (false, error);
+            }
+
+            if (File.Exists(normalizedPath) && !command.overwrite)
+            {
+                return (false, $"文件已存在，且 overwrite=false：{normalizedPath}");
+            }
+
+            string directoryPath = Path.GetDirectoryName(normalizedPath);
+            if (!string.IsNullOrWhiteSpace(directoryPath))
+            {
+                Directory.CreateDirectory(directoryPath);
+            }
+
+            string content = command.content ?? string.Empty;
+            await Task.Run(() => File.WriteAllText(normalizedPath, content, new UTF8Encoding(false)));
+
+            string savedOutput = $"已写入文件: {normalizedPath}";
+            if (!command.open_in_editor)
+            {
+                return (true, savedOutput);
+            }
+
+            (bool openSucceeded, string openOutput) = OpenWrittenFileInEditor(normalizedPath, command.editor, command.open_in_editor);
+            if (openSucceeded)
+            {
+                return (true, $"{savedOutput}；{openOutput}");
+            }
+
+            return (true, $"{savedOutput}；{openOutput}");
+        }
+
+        private static string GetWorkspaceRootPath()
+        {
+            string root = Directory.GetParent(Application.dataPath)?.FullName;
+            return string.IsNullOrWhiteSpace(root) ? Environment.CurrentDirectory : root;
+        }
+
+        private static string ExpandHomeDirectory(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path) || !path.StartsWith("~", StringComparison.Ordinal))
+            {
+                return path;
+            }
+
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (string.IsNullOrWhiteSpace(home))
+            {
+                return path;
+            }
+
+            if (path == "~")
+            {
+                return home;
+            }
+
+            if (path.StartsWith("~/", StringComparison.Ordinal) || path.StartsWith("~\\", StringComparison.Ordinal))
+            {
+                return Path.Combine(home, path.Substring(2));
+            }
+
+            return path;
+        }
+
+        private static string EnsureTrailingDirectorySeparator(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return string.Empty;
+            }
+
+            char separator = Path.DirectorySeparatorChar;
+            string normalized = Path.GetFullPath(path);
+            return normalized.EndsWith(separator.ToString(), StringComparison.Ordinal)
+                ? normalized
+                : normalized + separator;
+        }
+
+        private static bool IsPathWithinRoot(string candidatePath, string rootPath)
+        {
+            if (string.IsNullOrWhiteSpace(candidatePath) || string.IsNullOrWhiteSpace(rootPath))
+            {
+                return false;
+            }
+
+            try
+            {
+                string normalizedCandidate = Path.GetFullPath(candidatePath);
+                string normalizedRoot = EnsureTrailingDirectorySeparator(rootPath);
+                return normalizedCandidate.StartsWith(normalizedRoot, StringComparison.OrdinalIgnoreCase) ||
+                       string.Equals(
+                           normalizedCandidate.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                           normalizedRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                           StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool PathContainsSegment(string fullPath, string segment)
+        {
+            if (string.IsNullOrWhiteSpace(fullPath) || string.IsNullOrWhiteSpace(segment))
+            {
+                return false;
+            }
+
+            string[] parts = fullPath.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            for (int index = 0; index < parts.Length; index++)
+            {
+                if (string.Equals(parts[index], segment, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool TryResolveSafeWriteTargetPath(string rawPath, out string normalizedPath, out string error)
+        {
+            normalizedPath = string.Empty;
+            error = string.Empty;
+
+            string trimmed = string.IsNullOrWhiteSpace(rawPath)
+                ? string.Empty
+                : rawPath.Trim().Trim('"');
+            if (string.IsNullOrWhiteSpace(trimmed))
+            {
+                error = "写入路径不能为空";
+                return false;
+            }
+
+            try
+            {
+                string expanded = ExpandHomeDirectory(Environment.ExpandEnvironmentVariables(trimmed));
+                string fullPath = Path.IsPathRooted(expanded)
+                    ? Path.GetFullPath(expanded)
+                    : Path.GetFullPath(Path.Combine(GetWorkspaceRootPath(), expanded));
+                if (string.IsNullOrWhiteSpace(Path.GetFileName(fullPath)))
+                {
+                    error = $"写入目标必须包含文件名：{fullPath}";
+                    return false;
+                }
+
+                if (PathContainsSegment(fullPath, ".git"))
+                {
+                    error = $"为避免修改 Git 元数据，已拦截该路径：{fullPath}";
+                    return false;
+                }
+
+                string[] protectedRoots =
+                {
+                    Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                    Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                    Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+                    Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData)
+                };
+
+                for (int index = 0; index < protectedRoots.Length; index++)
+                {
+                    if (IsPathWithinRoot(fullPath, protectedRoots[index]))
+                    {
+                        error = $"为避免写入系统目录，已拦截：{fullPath}";
+                        return false;
+                    }
+                }
+
+                normalizedPath = fullPath;
+                return true;
+            }
+            catch (Exception exception)
+            {
+                error = $"无法解析写入路径：{exception.Message}";
+                return false;
+            }
+        }
+
+        private static string NormalizeEditorHint(string editorHint)
+        {
+            string lowered = string.IsNullOrWhiteSpace(editorHint)
+                ? string.Empty
+                : editorHint.Trim().ToLowerInvariant();
+            if (string.IsNullOrWhiteSpace(lowered) || lowered == "auto")
+            {
+                return "auto";
+            }
+
+            if (lowered.Contains("cursor"))
+            {
+                return "Cursor";
+            }
+
+            if (lowered.Contains("vscode") ||
+                lowered.Contains("vs code") ||
+                lowered.Contains("visual studio code") ||
+                lowered == "code")
+            {
+                return "VS Code";
+            }
+
+            if (lowered.Contains("android studio") ||
+                lowered.Contains("androidstudio") ||
+                lowered.Contains("studio64"))
+            {
+                return "Android Studio";
+            }
+
+            return editorHint.Trim();
+        }
+
+        private static string[] BuildEditorPreferenceOrder(string editorHint, string normalizedPath)
+        {
+            string normalizedEditorHint = NormalizeEditorHint(editorHint);
+            if (!string.Equals(normalizedEditorHint, "auto", StringComparison.OrdinalIgnoreCase))
+            {
+                return new[] { normalizedEditorHint };
+            }
+
+            string loweredPath = string.IsNullOrWhiteSpace(normalizedPath)
+                ? string.Empty
+                : normalizedPath.ToLowerInvariant();
+            bool looksLikeAndroidFile =
+                loweredPath.EndsWith(".kt", StringComparison.OrdinalIgnoreCase) ||
+                loweredPath.EndsWith(".kts", StringComparison.OrdinalIgnoreCase) ||
+                loweredPath.EndsWith(".java", StringComparison.OrdinalIgnoreCase) ||
+                loweredPath.EndsWith(".gradle", StringComparison.OrdinalIgnoreCase) ||
+                loweredPath.Contains("\\app\\src\\", StringComparison.OrdinalIgnoreCase) ||
+                loweredPath.Contains("/app/src/", StringComparison.OrdinalIgnoreCase);
+
+            return looksLikeAndroidFile
+                ? new[] { "Android Studio", "Cursor", "VS Code" }
+                : new[] { "Cursor", "VS Code", "Android Studio" };
+        }
+
+        private static (bool success, string output) OpenWrittenFileInEditor(string normalizedPath, string editorHint, bool openInEditor)
+        {
+            if (!openInEditor && string.IsNullOrWhiteSpace(editorHint))
+            {
+                return (false, "未请求打开编辑器");
+            }
+
+            string[] preferredEditors = BuildEditorPreferenceOrder(editorHint, normalizedPath);
+            string arguments = $"\"{normalizedPath}\"";
+            string workingDirectory = Path.GetDirectoryName(normalizedPath);
+            for (int index = 0; index < preferredEditors.Length; index++)
+            {
+                string editorName = preferredEditors[index];
+                string resolvedTarget = TryResolveLocalApplicationTarget(editorName);
+                if (!string.IsNullOrWhiteSpace(resolvedTarget) &&
+                    TryStartApplicationWithArguments(resolvedTarget, arguments, workingDirectory, out string _))
+                {
+                    return (true, $"已在 {editorName} 中打开: {normalizedPath}");
+                }
+            }
+
+            if (TryStartApplicationWithArguments(normalizedPath, string.Empty, workingDirectory, out string _))
+            {
+                return (true, $"已使用默认程序打开文件: {normalizedPath}");
+            }
+
+            return (false, $"文件已保存，但未能自动在编辑器中打开：{normalizedPath}");
         }
 
         private static async Task<(bool success, string output)> SearchFilesLocallyAsync(string query)
@@ -4487,7 +4888,8 @@ namespace DesktopAI
                 Debug.Log(
                     $"[Backend] {operationName} command[{index}] type={command.type}, value={command.value}, " +
                     $"success={command.success}, blocked={command.blocked}, requiresConfirmation={command.requires_confirmation}, " +
-                    $"approved={command.approved}, executed={command.executed}, queued={command.queued}, output={command.output}");
+                    $"approved={command.approved}, executed={command.executed}, queued={command.queued}, output={command.output}, " +
+                    $"path={command.path}, editor={command.editor}, contentLength={(command.content == null ? 0 : command.content.Length)}");
             }
         }
 
@@ -5733,6 +6135,11 @@ namespace DesktopAI
         {
             public string type;
             public string value;
+            public string path;
+            public string content;
+            public string editor;
+            public bool open_in_editor;
+            public bool overwrite;
             public bool success;
             public string output;
             public bool blocked;

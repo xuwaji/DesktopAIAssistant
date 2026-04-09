@@ -1,6 +1,8 @@
 import unittest
 
+from backend_server import parse_commands
 from mode_skills import (
+    build_mode_system_messages,
     classify_tool_action,
     infer_chat_light_actions,
     normalize_mode,
@@ -49,6 +51,11 @@ class ModeSkillsTests(unittest.TestCase):
         strategy = resolve_route_strategy("帮我打开QQ音乐", "coding", skills)
         self.assertEqual(strategy, "coding_safe_action_workflow")
 
+    def test_route_strategy_keeps_file_materialization_in_augmented_chat(self) -> None:
+        skills = select_active_skill_ids("请在 Cursor 里帮我创建一个 MainActivity.kt 文件", "coding")
+        strategy = resolve_route_strategy("请在 Cursor 里帮我创建一个 MainActivity.kt 文件", "coding", skills)
+        self.assertEqual(strategy, "coding_augmented_chat")
+
     def test_route_strategy_keeps_chat_requests_out_of_light_action_workflow(self) -> None:
         skills = select_active_skill_ids("帮我打开QQ音乐", "chat")
         strategy = resolve_route_strategy("帮我打开QQ音乐", "chat", skills)
@@ -73,6 +80,63 @@ class ModeSkillsTests(unittest.TestCase):
         coding_open = classify_tool_action("open", "QQ音乐", "coding")
         self.assertEqual(coding_open["strategy"], "direct")
         self.assertTrue(coding_open["allow_direct"])
+
+        chat_write = classify_tool_action("write_file", "src/MainActivity.kt", "chat")
+        self.assertEqual(chat_write["strategy"], "blocked")
+        self.assertFalse(chat_write["allow_direct"])
+
+        coding_write = classify_tool_action("write_file", "src/MainActivity.kt", "coding")
+        self.assertEqual(coding_write["strategy"], "direct")
+        self.assertTrue(coding_write["allow_direct"])
+
+    def test_coding_mode_file_request_adds_writefile_instruction(self) -> None:
+        messages = build_mode_system_messages(
+            "请在 VS Code 里帮我创建一个 hello.py 文件",
+            "coding",
+            ["editor-ready-code"],
+        )
+        self.assertTrue(any("WRITEFILE" in message for message in messages))
+
+    def test_chat_mode_never_adds_writefile_instruction(self) -> None:
+        messages = build_mode_system_messages(
+            "请在 VS Code 里帮我创建一个 hello.py 文件",
+            "chat",
+            ["general-assistant", "editor-ready-code"],
+        )
+        self.assertFalse(any("WRITEFILE" in message for message in messages))
+
+    def test_parse_commands_extracts_writefile_block(self) -> None:
+        response = (
+            "我已经准备好了这个文件。\n"
+            "[WRITEFILE:app/src/main/java/com/example/MainActivity.kt|editor=androidstudio|open=true|overwrite=true]\n"
+            "package com.example\n\n"
+            "class MainActivity\n"
+            "[/WRITEFILE]"
+        )
+        clean_response, commands = parse_commands(response)
+
+        self.assertEqual(clean_response, "我已经准备好了这个文件。")
+        self.assertEqual(len(commands), 1)
+        self.assertEqual(commands[0][0], "write_file")
+        self.assertEqual(commands[0][1], "app/src/main/java/com/example/MainActivity.kt")
+        self.assertEqual(commands[0][3]["editor"], "androidstudio")
+        self.assertTrue(commands[0][3]["open_in_editor"])
+        self.assertTrue(commands[0][3]["overwrite"])
+        self.assertIn("package com.example", commands[0][3]["content"])
+
+    def test_parse_commands_does_not_extract_tags_inside_writefile_content(self) -> None:
+        response = (
+            "这里是文件。\n"
+            "[WRITEFILE:Scripts/sample.py|editor=cursor]\n"
+            "print('[OPEN:Notepad] should stay as plain text')\n"
+            "[/WRITEFILE]"
+        )
+        clean_response, commands = parse_commands(response)
+
+        self.assertEqual(clean_response, "这里是文件。")
+        self.assertEqual(len(commands), 1)
+        self.assertEqual(commands[0][0], "write_file")
+        self.assertIn("[OPEN:Notepad]", commands[0][3]["content"])
 
     def test_infer_chat_light_actions_extracts_open_and_search(self) -> None:
         actions = infer_chat_light_actions("帮我打开 VS Code 并搜索 error 日志")

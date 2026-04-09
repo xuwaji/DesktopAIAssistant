@@ -375,6 +375,46 @@ CODE_CONTEXT_KEYWORDS = (
     ".py",
 )
 
+CODE_FILE_REQUEST_KEYWORDS = (
+    "保存",
+    "存成",
+    "存为",
+    "写成文件",
+    "写入文件",
+    "生成文件",
+    "创建文件",
+    "落成文件",
+    "成为一个文件",
+    "新建文件",
+    "保存到",
+    "写到",
+    "直接生成文件",
+    "create file",
+    "generate file",
+    "save file",
+    "save to",
+    "write file",
+    "write this to",
+    "materialize file",
+)
+
+EDITOR_HINT_KEYWORDS = (
+    "vscode",
+    "vs code",
+    "visual studio code",
+    "cursor",
+    "android studio",
+    "androidstudio",
+    "editor",
+    "编辑器",
+    "编译器",
+)
+
+CODE_FILE_EXTENSION_PATTERN = re.compile(
+    r"\.(?:py|cs|java|kt|kts|xml|json|yaml|yml|md|txt|tsx|ts|jsx|js|html|css|scss|sql|gradle|properties|swift|go|rs|cpp|c|h|hpp)\b",
+    re.IGNORECASE,
+)
+
 DANGEROUS_OPEN_KEYWORDS = (
     "powershell",
     "cmd",
@@ -545,6 +585,23 @@ def looks_like_code_request(user_message: str) -> bool:
     return _count_keyword_hits(text, CODE_CONTEXT_KEYWORDS) > 0
 
 
+def looks_like_code_file_request(user_message: str) -> bool:
+    text = str(user_message or "").strip().lower()
+    if not text:
+        return False
+
+    has_file_action = _count_keyword_hits(text, CODE_FILE_REQUEST_KEYWORDS) > 0 or (
+        any(keyword in text for keyword in ("创建", "新建", "生成", "保存", "写入", "write", "save", "create", "generate"))
+        and any(keyword in text for keyword in ("文件", "file"))
+    )
+    if not has_file_action:
+        return False
+
+    has_editor_hint = _count_keyword_hits(text, EDITOR_HINT_KEYWORDS) > 0
+    has_code_extension = bool(CODE_FILE_EXTENSION_PATTERN.search(text))
+    return looks_like_code_request(text) or has_editor_hint or has_code_extension
+
+
 def select_active_skill_ids(user_message: str, mode: Optional[str]) -> List[str]:
     normalized_mode = normalize_mode(mode)
     if normalized_mode == "companion":
@@ -556,7 +613,9 @@ def select_active_skill_ids(user_message: str, mode: Optional[str]) -> List[str]
 
     text = str(user_message or "").strip().lower()
     selected: List[str] = []
-    required_skill_ids = tuple(CODE_REQUEST_REQUIRED_SKILLS.get(normalized_mode, ())) if looks_like_code_request(text) else ()
+    is_code_request = looks_like_code_request(text)
+    is_code_file_request = looks_like_code_file_request(text)
+    required_skill_ids = tuple(CODE_REQUEST_REQUIRED_SKILLS.get(normalized_mode, ())) if (is_code_request or is_code_file_request) else ()
 
     base_skill_id = BASE_SKILL_BY_MODE.get(normalized_mode)
     if base_skill_id and base_skill_id in allowed_skill_ids:
@@ -602,7 +661,7 @@ def select_active_skill_ids(user_message: str, mode: Optional[str]) -> List[str]
         if special_count >= max_special_skills:
             break
 
-    if normalized_mode == "coding" and len(selected) == 0 and looks_like_code_request(text):
+    if normalized_mode == "coding" and len(selected) == 0 and (is_code_request or is_code_file_request):
         selected.append("code-explain")
 
     return selected
@@ -629,6 +688,12 @@ def build_mode_system_messages(user_message: str, mode: Optional[str], active_sk
         messages.append(
             "In coding mode, summarize key conclusions briefly for the pet bubble, but keep enough structure in the main answer for planning, review, or implementation work."
         )
+        if looks_like_code_file_request(user_message):
+            messages.append(
+                "The user wants code to become a real local file. In coding mode, when you are confident about the target file, emit a WRITEFILE block with an exact path and raw file content. "
+                "Prefer relative paths inside the current workspace when the user did not specify a location. If the user mentions Cursor, VS Code, or Android Studio, set the editor option accordingly; otherwise use editor=auto. "
+                "Keep any explanation outside the WRITEFILE block short and accurate."
+            )
 
     for skill_id in active_skill_ids:
         skill_prompt = str(SKILL_LIBRARY.get(skill_id, {}).get("system_prompt", "") or "").strip()
@@ -645,6 +710,9 @@ def should_use_coding_agent_runtime(user_message: str, mode: Optional[str], acti
 
     text = str(user_message or "").strip().lower()
     if not text:
+        return False
+
+    if looks_like_code_file_request(text):
         return False
 
     if "desktop-execute-safe" in active_skill_ids and infer_chat_light_actions(user_message) and not looks_like_code_request(user_message):
@@ -705,6 +773,17 @@ def classify_tool_action(command_type: str, value: str, mode: Optional[str]) -> 
     normalized_value = str(value or "").strip()
     lowered_value = normalized_value.lower()
 
+    if normalized_type in {"open_application"}:
+        normalized_type = "open"
+    elif normalized_type in {"open_url"}:
+        normalized_type = "url"
+    elif normalized_type in {"open_folder"}:
+        normalized_type = "folder"
+    elif normalized_type in {"search_files"}:
+        normalized_type = "search"
+    elif normalized_type in {"writefile"}:
+        normalized_type = "write_file"
+
     if normalized_mode == "companion":
         return {
             "mode": normalized_mode,
@@ -726,7 +805,7 @@ def classify_tool_action(command_type: str, value: str, mode: Optional[str]) -> 
             "reason": "shell commands always require confirmation in chat/coding modes",
         }
 
-    if normalized_mode == "chat" and normalized_type in {"open", "url", "folder", "search"}:
+    if normalized_mode == "chat" and normalized_type in {"open", "url", "folder", "search", "write_file"}:
         return {
             "mode": normalized_mode,
             "risk": "blocked",
@@ -734,6 +813,44 @@ def classify_tool_action(command_type: str, value: str, mode: Optional[str]) -> 
             "allow_direct": False,
             "requires_confirmation": False,
             "reason": "desktop/system actions are only available in coding mode",
+        }
+
+    if normalized_type == "write_file":
+        blocked_write_path = any(
+            keyword in lowered_value
+            for keyword in (
+                "\\windows\\",
+                "/windows/",
+                "\\program files",
+                "/program files",
+                "\\programdata\\",
+                "/programdata/",
+                "\\system32\\",
+                "/system32/",
+                "\\.git\\",
+                "/.git/",
+                "/etc/",
+                "/usr/",
+                "/bin/",
+            )
+        )
+        if blocked_write_path:
+            return {
+                "mode": normalized_mode,
+                "risk": "blocked",
+                "strategy": "blocked",
+                "allow_direct": False,
+                "requires_confirmation": False,
+                "reason": "writing to protected system or git metadata paths is blocked",
+            }
+
+        return {
+            "mode": normalized_mode,
+            "risk": "low",
+            "strategy": "direct",
+            "allow_direct": True,
+            "requires_confirmation": False,
+            "reason": "writing a code/text file inside coding mode is allowed for explicit editor/file requests",
         }
 
     if normalized_type == "url":

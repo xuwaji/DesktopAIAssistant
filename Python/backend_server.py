@@ -3889,6 +3889,174 @@ async def _search_files_local(query: str) -> Tuple[bool, str]:
     return True, f"Found {len(matches)} result(s) for '{normalized_query}':\n" + "\n".join(matches)
 
 
+def _is_path_within(candidate_path: str, root_path: str) -> bool:
+    try:
+        normalized_candidate = os.path.abspath(candidate_path)
+        normalized_root = os.path.abspath(root_path)
+        return os.path.commonpath([normalized_candidate, normalized_root]) == normalized_root
+    except (ValueError, OSError):
+        return False
+
+
+def _expand_user_path(path_value: str) -> str:
+    expanded = os.path.expandvars(str(path_value or "").strip())
+    if expanded == "~":
+        return os.path.expanduser("~")
+    if expanded.startswith("~/") or expanded.startswith("~\\"):
+        return os.path.join(os.path.expanduser("~"), expanded[2:])
+    return os.path.expanduser(expanded)
+
+
+def _resolve_safe_local_write_target_path(path_value: str) -> Tuple[Optional[str], Optional[str]]:
+    normalized_input = str(path_value or "").strip().strip("\"'")
+    if not normalized_input:
+        return None, "Write file path is required."
+
+    expanded_path = _expand_user_path(normalized_input)
+    if not os.path.isabs(expanded_path):
+        expanded_path = os.path.join(str(ROOT_DIR.parent), expanded_path)
+
+    try:
+        normalized_path = os.path.abspath(expanded_path)
+    except OSError as exception:
+        return None, f"Invalid write target path: {exception}"
+
+    if not os.path.basename(normalized_path):
+        return None, f"Write target must include a file name: {normalized_path}"
+
+    blocked_roots: List[str] = []
+    if sys.platform.startswith("win"):
+        for env_name in ("WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
+            env_value = os.environ.get(env_name, "").strip()
+            if env_value:
+                blocked_roots.append(env_value)
+    else:
+        blocked_roots.extend(("/etc", "/usr", "/bin", "/sbin", "/var/lib"))
+
+    for blocked_root in blocked_roots:
+        if blocked_root and _is_path_within(normalized_path, blocked_root):
+            return None, f"Refusing to write under protected system path: {normalized_path}"
+
+    path_parts = {part.lower() for part in Path(normalized_path).parts if part}
+    if ".git" in path_parts:
+        return None, f"Refusing to write inside git metadata: {normalized_path}"
+
+    return normalized_path, None
+
+
+def _normalize_editor_hint(editor_hint: str) -> str:
+    lowered = str(editor_hint or "").strip().lower()
+    if not lowered or lowered == "auto":
+        return "auto"
+    if lowered in {"vscode", "vs code", "visual studio code"}:
+        return "vscode"
+    if lowered in {"cursor", "cursor editor"}:
+        return "cursor"
+    if lowered in {"androidstudio", "android studio", "studio"}:
+        return "androidstudio"
+    return lowered
+
+
+def _build_editor_command_candidates(path_value: str, editor_hint: str) -> List[List[str]]:
+    normalized_hint = _normalize_editor_hint(editor_hint)
+    normalized_path = str(path_value or "").strip()
+    lowered_path = normalized_path.lower()
+    looks_like_android_project_file = lowered_path.endswith((".kt", ".kts", ".java", ".gradle")) or "app\\src\\" in lowered_path or "app/src/" in lowered_path
+
+    preferred_editors: List[str]
+    if normalized_hint != "auto":
+        preferred_editors = [normalized_hint]
+    elif looks_like_android_project_file:
+        preferred_editors = ["androidstudio", "cursor", "vscode"]
+    else:
+        preferred_editors = ["cursor", "vscode", "androidstudio"]
+
+    candidates: List[List[str]] = []
+    for editor_name in preferred_editors:
+        if editor_name == "cursor":
+            candidates.extend(
+                [
+                    ["cursor", normalized_path],
+                    ["cursor.exe", normalized_path],
+                    ["Cursor.exe", normalized_path],
+                ]
+            )
+        elif editor_name == "vscode":
+            candidates.extend(
+                [
+                    ["code", normalized_path],
+                    ["code.cmd", normalized_path],
+                    ["Code.exe", normalized_path],
+                ]
+            )
+        elif editor_name == "androidstudio":
+            candidates.extend(
+                [
+                    ["studio64.exe", normalized_path],
+                    ["studio.exe", normalized_path],
+                    ["android-studio", normalized_path],
+                ]
+            )
+        else:
+            candidates.append([editor_name, normalized_path])
+
+    return candidates
+
+
+def _open_file_with_default_editor(path_value: str) -> Tuple[bool, str]:
+    try:
+        normalized_path = str(path_value or "").strip()
+        if sys.platform.startswith("win"):
+            os.startfile(normalized_path)  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", normalized_path], shell=False)
+        else:
+            subprocess.Popen(["xdg-open", normalized_path], shell=False)
+        return True, f"Saved file and opened it with the default editor: {normalized_path}"
+    except Exception as exception:
+        logging.exception("[WriteFile] Failed to open saved file with default editor")
+        return False, str(exception)
+
+
+async def _write_file_local(payload: Dict[str, Any]) -> Tuple[bool, str]:
+    requested_path = str(payload.get("path", "") or "").strip()
+    normalized_path, path_error = _resolve_safe_local_write_target_path(requested_path)
+    if path_error or not normalized_path:
+        return False, path_error or "Write target path is invalid."
+
+    overwrite = bool(payload.get("overwrite", True))
+    if os.path.exists(normalized_path) and not overwrite:
+        return False, f"File already exists and overwrite=false: {normalized_path}"
+
+    try:
+        os.makedirs(os.path.dirname(normalized_path) or ".", exist_ok=True)
+        with open(normalized_path, "w", encoding="utf-8", newline="") as handle:
+            handle.write(str(payload.get("content", "") or ""))
+    except Exception as exception:
+        logging.exception("[WriteFile] Failed to save file")
+        return False, str(exception)
+
+    saved_message = f"Saved file: {normalized_path}"
+    if not bool(payload.get("open_in_editor", True)):
+        return True, saved_message
+
+    for editor_command in _build_editor_command_candidates(normalized_path, str(payload.get("editor", "auto") or "auto")):
+        try:
+            subprocess.Popen(editor_command, shell=False)
+            return True, f"{saved_message}; opened in editor via: {editor_command[0]}"
+        except FileNotFoundError:
+            continue
+        except Exception:
+            logging.exception("[WriteFile] Failed to open saved file in requested editor candidate")
+            continue
+
+    opened, open_output = _open_file_with_default_editor(normalized_path)
+    if opened:
+        return True, open_output
+
+    return True, f"{saved_message}; editor auto-open failed: {open_output}"
+
+
 async def queue_or_execute_action(
     action_type: str,
     value: str,
@@ -4002,6 +4170,35 @@ async def search_files(
     )
 
 
+async def write_file(
+    payload: Dict[str, Any],
+    device_id: Optional[str] = None,
+    requested_by: Optional[str] = None,
+    thread_id: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Write a code/text file locally or queue the action for the configured remote executor."""
+    normalized_payload = {
+        "path": str(payload.get("path", "") or "").strip(),
+        "content": str(payload.get("content", "") or ""),
+        "editor": str(payload.get("editor", "auto") or "auto").strip() or "auto",
+        "open_in_editor": bool(payload.get("open_in_editor", True)),
+        "overwrite": bool(payload.get("overwrite", True)),
+    }
+
+    async def _local_handler(_ignored_path: str) -> Tuple[bool, str]:
+        return await _write_file_local(normalized_payload)
+
+    return await queue_or_execute_action(
+        "write_file",
+        normalized_payload["path"],
+        _local_handler,
+        payload=normalized_payload,
+        device_id=device_id,
+        requested_by=requested_by,
+        thread_id=thread_id,
+    )
+
+
 def extract_tagged_commands(text: str, tag: str, handler):
     pattern = re.compile(rf"\[{tag}:(.*?)\]", re.IGNORECASE | re.DOTALL)
     results = []
@@ -4019,11 +4216,117 @@ def extract_tagged_commands(text: str, tag: str, handler):
     return cleaned_text, results
 
 
+def _parse_write_file_boolean(value: Optional[str], default: bool) -> bool:
+    if value is None:
+        return default
+
+    lowered = str(value or "").strip().lower()
+    if not lowered:
+        return default
+    if lowered in {"1", "true", "yes", "y", "on"}:
+        return True
+    if lowered in {"0", "false", "no", "n", "off"}:
+        return False
+    return default
+
+
+def _normalize_write_file_content(content: str) -> str:
+    normalized_content = str(content or "")
+    if normalized_content.startswith("\r\n"):
+        normalized_content = normalized_content[2:]
+    elif normalized_content.startswith("\n"):
+        normalized_content = normalized_content[1:]
+
+    stripped = normalized_content.strip()
+    fenced_match = re.fullmatch(r"```[^\n]*\n(.*)\n```", stripped, re.DOTALL)
+    if fenced_match:
+        return fenced_match.group(1)
+
+    return normalized_content
+
+
+def _parse_write_file_header(header_text: str) -> Optional[Dict[str, Any]]:
+    header = str(header_text or "").strip()
+    if not header:
+        return None
+
+    segments = [segment.strip() for segment in header.split("|") if segment.strip()]
+    if not segments:
+        return None
+
+    path_value = segments[0]
+    options: Dict[str, str] = {}
+    for segment in segments[1:]:
+        if "=" in segment:
+            key, raw_value = segment.split("=", 1)
+            options[key.strip().lower()] = raw_value.strip()
+        else:
+            options[segment.strip().lower()] = "true"
+
+    editor_hint = str(options.get("editor", "auto") or "auto").strip() or "auto"
+    open_in_editor = _parse_write_file_boolean(options.get("open"), True)
+    overwrite = _parse_write_file_boolean(options.get("overwrite"), True)
+    return {
+        "path": path_value,
+        "editor": editor_hint,
+        "open_in_editor": open_in_editor,
+        "overwrite": overwrite,
+    }
+
+
+def extract_write_file_commands(text: str):
+    pattern = re.compile(r"\[WRITEFILE:(.*?)\](.*?)\[/WRITEFILE\]", re.IGNORECASE | re.DOTALL)
+    results = []
+    source_text = text or ""
+    cleaned_parts: List[str] = []
+    last_end = 0
+
+    for match in pattern.finditer(source_text):
+        cleaned_parts.append(source_text[last_end : match.start()])
+        header_payload = _parse_write_file_header(match.group(1))
+        if not header_payload:
+            cleaned_parts.append(match.group(0))
+            last_end = match.end()
+            continue
+
+        content = _normalize_write_file_content(match.group(2))
+        command_payload = {
+            "path": header_payload["path"],
+            "content": content,
+            "editor": header_payload["editor"],
+            "open_in_editor": header_payload["open_in_editor"],
+            "overwrite": header_payload["overwrite"],
+        }
+
+        async def write_file_handler(
+            _value: str,
+            device_id: Optional[str] = None,
+            requested_by: Optional[str] = None,
+            thread_id: Optional[str] = None,
+            *,
+            _payload: Dict[str, Any] = command_payload,
+        ) -> Tuple[bool, str]:
+            return await write_file(
+                _payload,
+                device_id=device_id,
+                requested_by=requested_by,
+                thread_id=thread_id,
+            )
+
+        results.append(("write_file", command_payload["path"], write_file_handler, command_payload))
+        last_end = match.end()
+
+    cleaned_parts.append(source_text[last_end:])
+    return "".join(cleaned_parts), results
+
+
 def parse_commands(text: str):
-    """解析模型回复中的 [CMD:...]、[OPEN:...] 等标签；返回净文本与待执行协程列表。"""
+    """解析模型回复中的 [CMD:...]、[OPEN:...]、[WRITEFILE:...] 等标签；返回净文本与待执行协程列表。"""
     remaining = text or ""
     results = []
 
+    remaining, parsed = extract_write_file_commands(remaining)
+    results.extend(parsed)
     remaining, parsed = extract_tagged_commands(remaining, "CMD", execute_command)
     results.extend(parsed)
     remaining, parsed = extract_tagged_commands(remaining, "OPEN", open_application)
@@ -4047,7 +4350,13 @@ async def execute_parsed_commands(results, mode: Optional[str] = None, thread_id
     command_results = []
     normalized_mode = normalize_session_mode(mode)
 
-    for cmd_type, cmd_value, handler in results:
+    for item in results:
+        if len(item) >= 4:
+            cmd_type, cmd_value, handler, command_meta = item[0], item[1], item[2], item[3]
+        else:
+            cmd_type, cmd_value, handler = item
+            command_meta = {}
+
         policy = classify_tool_action(cmd_type, cmd_value, normalized_mode)
         result_payload: Dict[str, Any] = {
             "type": cmd_type,
@@ -4059,6 +4368,10 @@ async def execute_parsed_commands(results, mode: Optional[str] = None, thread_id
             "queued": False,
             "executed": False,
         }
+        if isinstance(command_meta, dict):
+            for field_name in ("path", "content", "editor", "open_in_editor", "overwrite"):
+                if field_name in command_meta:
+                    result_payload[field_name] = command_meta.get(field_name)
 
         if not policy.get("allow_direct", False):
             if result_payload["requires_confirmation"] and str(cmd_type or "").strip().lower() == "cmd":
