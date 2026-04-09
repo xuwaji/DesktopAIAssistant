@@ -42,6 +42,7 @@ namespace DesktopAI
         private readonly List<TextMeshProUGUI> preferredEditorButtonCheckmarks = new List<TextMeshProUGUI>();
         private readonly List<string> preferredEditorButtonValues = new List<string>();
         private Button preferredEditorSelectorButton;
+        private Button preferredEditorDropdownBackdrop;
         private TextMeshProUGUI preferredEditorSelectorBadge;
         private TextMeshProUGUI preferredEditorSelectorText;
         private TextMeshProUGUI preferredEditorSelectorChevron;
@@ -197,6 +198,9 @@ namespace DesktopAI
 
             BuildSidebar(sidebar.transform as RectTransform);
             BuildContent(content.transform as RectTransform);
+            preferredEditorDropdownBackdrop = CreatePreferredEditorDropdownBackdrop(panelRoot);
+            preferredEditorDropdownContainer = CreatePreferredEditorDropdown(panelRoot);
+            RebuildPreferredEditorButtons(forceRebuild: true);
             ApplyFont(fontOverride);
             RefreshUi();
             LayoutRebuilder.ForceRebuildLayoutImmediate(panelRoot);
@@ -280,8 +284,6 @@ namespace DesktopAI
 
             preferredEditorLabel = CreateAutoHeightLabel(parent, "代码编辑器：自动", 16f, FontStyles.Normal, 26f);
             preferredEditorSelectorButton = CreatePreferredEditorSelector(parent);
-            preferredEditorDropdownContainer = CreatePreferredEditorDropdown(parent);
-            RebuildPreferredEditorButtons(forceRebuild: true);
 
             RectTransform actions = CreateButtonRow(parent, "ActionButtons", 1);
             newConversationButton = CreateActionButton(actions, "新建对话", async () => await controller.StartNewConversationAsync());
@@ -405,6 +407,11 @@ namespace DesktopAI
                 colors.highlightedColor = new Color(1f, 1f, 1f, 1f);
                 colors.pressedColor = new Color(0.86f, 0.87f, 0.91f, 1f);
                 preferredEditorSelectorButton.colors = colors;
+            }
+
+            if (preferredEditorDropdownExpanded)
+            {
+                UpdatePreferredEditorDropdownState();
             }
 
             if (conversationText != null)
@@ -679,8 +686,15 @@ namespace DesktopAI
                 typeof(RectTransform),
                 typeof(Image),
                 typeof(VerticalLayoutGroup),
-                typeof(LayoutElement));
+                typeof(ContentSizeFitter));
             root.transform.SetParent(parent, false);
+
+            RectTransform rect = root.GetComponent<RectTransform>();
+            rect.anchorMin = new Vector2(0f, 1f);
+            rect.anchorMax = new Vector2(0f, 1f);
+            rect.pivot = new Vector2(0f, 1f);
+            rect.anchoredPosition = Vector2.zero;
+            rect.sizeDelta = new Vector2(180f, 0f);
 
             Image background = root.GetComponent<Image>();
             background.color = new Color(0.09f, 0.1f, 0.14f, 0.96f);
@@ -694,13 +708,43 @@ namespace DesktopAI
             layout.childForceExpandWidth = true;
             layout.childForceExpandHeight = false;
 
-            LayoutElement element = root.GetComponent<LayoutElement>();
-            element.preferredHeight = 0f;
-            element.minHeight = 0f;
-            element.ignoreLayout = true;
+            ContentSizeFitter fitter = root.GetComponent<ContentSizeFitter>();
+            fitter.horizontalFit = ContentSizeFitter.FitMode.Unconstrained;
+            fitter.verticalFit = ContentSizeFitter.FitMode.PreferredSize;
 
             root.SetActive(false);
-            return root.GetComponent<RectTransform>();
+            return rect;
+        }
+
+        private Button CreatePreferredEditorDropdownBackdrop(Transform parent)
+        {
+            GameObject root = new GameObject(
+                "PreferredEditorDropdownBackdrop",
+                typeof(RectTransform),
+                typeof(Image),
+                typeof(Button));
+            root.transform.SetParent(parent, false);
+
+            RectTransform rect = root.GetComponent<RectTransform>();
+            rect.anchorMin = Vector2.zero;
+            rect.anchorMax = Vector2.one;
+            rect.offsetMin = Vector2.zero;
+            rect.offsetMax = Vector2.zero;
+
+            Image background = root.GetComponent<Image>();
+            background.color = new Color(0f, 0f, 0f, 0.001f);
+
+            Button button = root.GetComponent<Button>();
+            ColorBlock colors = button.colors;
+            colors.normalColor = background.color;
+            colors.highlightedColor = background.color;
+            colors.pressedColor = background.color;
+            colors.selectedColor = background.color;
+            button.colors = colors;
+            button.onClick.AddListener(CollapsePreferredEditorDropdown);
+
+            root.SetActive(false);
+            return button;
         }
 
         private TextMeshProUGUI CreateSelectorBadge(Transform parent)
@@ -790,10 +834,21 @@ namespace DesktopAI
             RefreshNow();
         }
 
-        private void SetPreferredEditorAndCollapse(string editor)
+        private void CollapsePreferredEditorDropdown()
         {
+            if (!preferredEditorDropdownExpanded)
+            {
+                return;
+            }
+
             preferredEditorDropdownExpanded = false;
             UpdatePreferredEditorDropdownState();
+            RefreshNow();
+        }
+
+        private void SetPreferredEditorAndCollapse(string editor)
+        {
+            CollapsePreferredEditorDropdown();
             _ = controller.SetPreferredCodeEditorAsync(editor);
         }
 
@@ -932,35 +987,54 @@ namespace DesktopAI
 
         private void UpdatePreferredEditorContainerLayout()
         {
-            if (preferredEditorDropdownContainer == null)
+            if (preferredEditorDropdownContainer == null || preferredEditorSelectorButton == null)
             {
                 return;
             }
 
-            LayoutElement element = preferredEditorDropdownContainer.GetComponent<LayoutElement>();
-            VerticalLayoutGroup layout = preferredEditorDropdownContainer.GetComponent<VerticalLayoutGroup>();
-            if (layout == null || element == null)
+            RectTransform selectorRect = preferredEditorSelectorButton.GetComponent<RectTransform>();
+            if (selectorRect == null)
             {
                 return;
             }
 
-            int buttonCount = Mathf.Max(1, preferredEditorButtons.Count);
-            float height = layout.padding.top + layout.padding.bottom +
-                           buttonCount * 36f +
-                           Mathf.Max(0, buttonCount - 1) * layout.spacing;
-            element.preferredHeight = preferredEditorDropdownExpanded ? Mathf.Max(44f, height) : 0f;
-            element.minHeight = preferredEditorDropdownExpanded ? 44f : 0f;
-            element.ignoreLayout = !preferredEditorDropdownExpanded;
+            Vector3[] corners = new Vector3[4];
+            selectorRect.GetWorldCorners(corners);
+
+            preferredEditorDropdownContainer.position = corners[0] + new Vector3(0f, -6f, 0f);
+            preferredEditorDropdownContainer.SetSizeWithCurrentAnchors(RectTransform.Axis.Horizontal, selectorRect.rect.width);
+
+            Canvas.ForceUpdateCanvases();
+            LayoutRebuilder.ForceRebuildLayoutImmediate(preferredEditorDropdownContainer);
+            float preferredHeight = LayoutUtility.GetPreferredHeight(preferredEditorDropdownContainer);
+            preferredEditorDropdownContainer.SetSizeWithCurrentAnchors(
+                RectTransform.Axis.Vertical,
+                Mathf.Max(44f, preferredHeight));
         }
 
         private void UpdatePreferredEditorDropdownState()
         {
+            if (preferredEditorDropdownBackdrop != null)
+            {
+                preferredEditorDropdownBackdrop.gameObject.SetActive(preferredEditorDropdownExpanded);
+                if (preferredEditorDropdownExpanded)
+                {
+                    preferredEditorDropdownBackdrop.transform.SetAsLastSibling();
+                }
+            }
+
             if (preferredEditorDropdownContainer == null)
             {
                 return;
             }
 
             preferredEditorDropdownContainer.gameObject.SetActive(preferredEditorDropdownExpanded);
+            if (!preferredEditorDropdownExpanded)
+            {
+                return;
+            }
+
+            preferredEditorDropdownContainer.SetAsLastSibling();
             UpdatePreferredEditorContainerLayout();
         }
 
