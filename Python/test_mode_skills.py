@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from backend_server import (
     _build_editor_command_candidates,
+    build_turn_context,
     _write_file_local,
     parse_commands,
 )
@@ -14,9 +15,11 @@ from mode_skills import (
     build_mode_system_messages,
     classify_tool_action,
     infer_chat_light_actions,
+    looks_like_program_creation_request,
     normalize_mode,
     resolve_route_strategy,
     select_active_skill_ids,
+    should_auto_switch_to_coding_mode,
 )
 
 
@@ -69,6 +72,18 @@ class ModeSkillsTests(unittest.TestCase):
         skills = select_active_skill_ids("帮我打开QQ音乐", "chat")
         strategy = resolve_route_strategy("帮我打开QQ音乐", "chat", skills)
         self.assertEqual(strategy, "chat_augmented")
+
+    def test_program_creation_request_auto_switches_to_coding(self) -> None:
+        self.assertTrue(looks_like_program_creation_request("请帮我做一个登录页面项目"))
+        self.assertTrue(should_auto_switch_to_coding_mode("请帮我做一个登录页面项目", "chat"))
+
+        turn_context = build_turn_context("请帮我做一个登录页面项目", "chat")
+        self.assertEqual(turn_context["mode"], "coding")
+        self.assertTrue(str(turn_context["route_strategy"]).startswith("coding_"))
+
+    def test_code_explanation_request_does_not_auto_switch_to_coding(self) -> None:
+        self.assertFalse(looks_like_program_creation_request("请解释一下这段 Python 代码为什么报错"))
+        self.assertFalse(should_auto_switch_to_coding_mode("请解释一下这段 Python 代码为什么报错", "chat"))
 
     def test_tool_policy_blocks_companion_and_confirms_commands(self) -> None:
         blocked = classify_tool_action("open", "notepad", "companion")

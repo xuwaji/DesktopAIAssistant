@@ -62,6 +62,7 @@ from mode_skills import (
     normalize_mode as normalize_skill_mode,
     resolve_route_strategy,
     select_active_skill_ids,
+    should_auto_switch_to_coding_mode,
 )
 from runtime_context import DesktopRuntimeContext
 from starlette.datastructures import FormData, UploadFile
@@ -3744,6 +3745,8 @@ async def chat_with_ai(
 
 def build_turn_context(user_message: str, requested_mode: Optional[str]) -> Dict[str, Any]:
     normalized_mode = normalize_session_mode(requested_mode)
+    if should_auto_switch_to_coding_mode(user_message, normalized_mode):
+        normalized_mode = "coding"
     active_skills = select_active_skill_ids(user_message, normalized_mode)
     extra_system_messages = build_mode_system_messages(user_message, normalized_mode, active_skills)
     route_strategy = resolve_route_strategy(user_message, normalized_mode, active_skills)
@@ -4715,6 +4718,15 @@ async def process_text_turn(
     source_label: str,
 ) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any], Optional[str], int, Optional[str]]:
     turn_context = build_turn_context(user_message, requested_mode)
+    normalized_requested_mode = normalize_session_mode(requested_mode)
+    if turn_context["mode"] != normalized_requested_mode:
+        logging.info(
+            "[Turn] Auto-switched session mode from %s to %s for message: %s",
+            normalized_requested_mode,
+            turn_context["mode"],
+            str(user_message or "")[:120],
+        )
+        update_control_panel_state({"current_mode": turn_context["mode"]})
     mark_turn_session(thread_id, turn_context["mode"])
 
     if turn_context["route_strategy"] == "coding_runtime":

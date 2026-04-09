@@ -2577,9 +2577,9 @@ namespace DesktopAI
                 }
                 else
                 {
-                    if (!await EnsureCodingModeForDesktopActionTurnAsync(turn))
+                    if (!await EnsurePreferredModeForConversationTurnAsync(turn))
                     {
-                        CompleteConversationTurn(turn, null, "切换到编程模式失败，这次桌面动作没有执行成功。");
+                        CompleteConversationTurn(turn, null, "自动切换到编程模式失败，这次请求没有执行成功。");
                         return;
                     }
 
@@ -2980,11 +2980,19 @@ namespace DesktopAI
             return $"我尝试打开{appName}了，但这次没有成功。{reason}";
         }
 
-        private async Task<bool> EnsureCodingModeForDesktopActionTurnAsync(ConversationTurnRequest turn)
+        private async Task<bool> EnsurePreferredModeForConversationTurnAsync(ConversationTurnRequest turn)
         {
             if (turn == null || backendClient == null)
             {
                 return false;
+            }
+
+            if (ShouldAutoSwitchToCodingForProgramCreation(turn.Command))
+            {
+                return await AutoSwitchConversationTurnToCodingAsync(
+                    "检测到程序创建请求，正在自动切换到编程模式...",
+                    "已自动切换到编程模式，准备开始制作程序。",
+                    "已自动切换到编程模式，正在准备程序生成...");
             }
 
             if (!ShouldAutoSwitchToCodingForDesktopAction(turn.Command))
@@ -2992,7 +3000,23 @@ namespace DesktopAI
                 return true;
             }
 
-            UpdateStatus("检测到桌面动作，正在自动切换到编程模式...");
+            return await AutoSwitchConversationTurnToCodingAsync(
+                "检测到桌面动作，正在自动切换到编程模式...",
+                "已自动切换到编程模式，准备执行桌面动作。",
+                "已自动切换到编程模式，正在执行桌面动作...");
+        }
+
+        private async Task<bool> AutoSwitchConversationTurnToCodingAsync(
+            string switchingStatus,
+            string conversationMessage,
+            string successStatus)
+        {
+            if (backendClient == null)
+            {
+                return false;
+            }
+
+            UpdateStatus(switchingStatus);
             PanelBootstrapResult result = await backendClient.SendPanelCommandAsync(
                 "set_mode",
                 mode: SessionModes.Coding,
@@ -3006,11 +3030,136 @@ namespace DesktopAI
 
             ApplyPanelBootstrapToScene(result, false, false);
             AddToConversation(
-                $"<color=#888>{DateTime.Now:HH:mm:ss}</color> <color=#90EE90>[系统]</color> " +
-                $"已自动切换到编程模式，准备执行桌面动作。");
-            UpdateStatus("已自动切换到编程模式，正在执行桌面动作...");
+                $"<color=#888>{DateTime.Now:HH:mm:ss}</color> <color=#90EE90>[系统]</color> {conversationMessage}");
+            UpdateStatus(successStatus);
             RefreshShellPanelNow();
             return true;
+        }
+
+        private bool ShouldAutoSwitchToCodingForProgramCreation(string commandText)
+        {
+            if (string.Equals(CurrentSessionMode, SessionModes.Coding, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            string normalizedText = NormalizeWakeWordCommand(commandText);
+            if (string.IsNullOrWhiteSpace(normalizedText))
+            {
+                return false;
+            }
+
+            if (TryNormalizeWakeWordSessionModeCommand(normalizedText, out _))
+            {
+                return false;
+            }
+
+            string loweredText = normalizedText.ToLowerInvariant();
+            bool hasCreationCue = ContainsAnyConversationCue(
+                loweredText,
+                "制作",
+                "开发",
+                "实现",
+                "搭建",
+                "做个",
+                "做一个",
+                "创建",
+                "新建",
+                "生成",
+                "编写",
+                "写个",
+                "写一个",
+                "写一份",
+                "保存",
+                "写入",
+                "build",
+                "create",
+                "generate",
+                "make",
+                "implement",
+                "develop",
+                "scaffold",
+                "bootstrap",
+                "save",
+                "write");
+            if (!hasCreationCue)
+            {
+                return false;
+            }
+
+            bool hasProgramTargetCue = ContainsAnyConversationCue(
+                loweredText,
+                "程序",
+                "软件",
+                "应用",
+                "app",
+                "项目",
+                "project",
+                "工程",
+                "脚本",
+                "script",
+                "插件",
+                "plugin",
+                "工具",
+                "tool",
+                "页面",
+                "网页",
+                "网站",
+                "game",
+                "游戏",
+                "activity",
+                "界面",
+                "ui",
+                "组件",
+                "component",
+                "服务",
+                "service",
+                "后端",
+                "backend",
+                "前端",
+                "frontend",
+                "接口",
+                "api",
+                "文件",
+                "file");
+            bool hasEditorCue = ContainsAnyConversationCue(
+                loweredText,
+                "cursor",
+                "vscode",
+                "vs code",
+                "visual studio code",
+                "android studio",
+                "editor",
+                "编辑器",
+                "编译器");
+            bool hasCodeContextCue = ContainsAnyConversationCue(
+                loweredText,
+                "unity",
+                "android",
+                "kotlin",
+                "java",
+                "python",
+                "c#",
+                "cpp",
+                "rust",
+                "go",
+                "typescript",
+                "javascript",
+                ".py",
+                ".cs",
+                ".kt",
+                ".java",
+                ".ts",
+                ".tsx",
+                ".js",
+                ".jsx",
+                ".xml",
+                ".json",
+                ".yaml",
+                ".yml",
+                ".html",
+                ".css");
+            return hasProgramTargetCue || (hasEditorCue && hasCodeContextCue);
         }
 
         private bool ShouldAutoSwitchToCodingForDesktopAction(string commandText)

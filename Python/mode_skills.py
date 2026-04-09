@@ -398,6 +398,71 @@ CODE_FILE_REQUEST_KEYWORDS = (
     "materialize file",
 )
 
+PROGRAM_CREATION_ACTION_KEYWORDS = (
+    "制作",
+    "开发",
+    "实现",
+    "搭建",
+    "做个",
+    "做一个",
+    "创建",
+    "新建",
+    "生成",
+    "编写",
+    "写个",
+    "写一个",
+    "写一份",
+    "写",
+    "保存",
+    "写入",
+    "build",
+    "create",
+    "generate",
+    "make",
+    "implement",
+    "develop",
+    "scaffold",
+    "bootstrap",
+    "save",
+    "write",
+)
+
+PROGRAM_CREATION_TARGET_KEYWORDS = (
+    "程序",
+    "软件",
+    "应用",
+    "app",
+    "项目",
+    "project",
+    "工程",
+    "脚本",
+    "script",
+    "插件",
+    "plugin",
+    "工具",
+    "tool",
+    "页面",
+    "网页",
+    "网站",
+    "game",
+    "游戏",
+    "activity",
+    "界面",
+    "ui",
+    "组件",
+    "component",
+    "服务",
+    "service",
+    "后端",
+    "backend",
+    "前端",
+    "frontend",
+    "接口",
+    "api",
+    "文件",
+    "file",
+)
+
 EDITOR_HINT_KEYWORDS = (
     "vscode",
     "vs code",
@@ -600,6 +665,32 @@ def looks_like_code_file_request(user_message: str) -> bool:
     has_editor_hint = _count_keyword_hits(text, EDITOR_HINT_KEYWORDS) > 0
     has_code_extension = bool(CODE_FILE_EXTENSION_PATTERN.search(text))
     return looks_like_code_request(text) or has_editor_hint or has_code_extension
+
+
+def looks_like_program_creation_request(user_message: str) -> bool:
+    text = str(user_message or "").strip().lower()
+    if not text:
+        return False
+
+    if looks_like_code_file_request(text):
+        return True
+
+    has_creation_action = _count_keyword_hits(text, PROGRAM_CREATION_ACTION_KEYWORDS) > 0
+    if not has_creation_action:
+        return False
+
+    has_program_target = _count_keyword_hits(text, PROGRAM_CREATION_TARGET_KEYWORDS) > 0
+    has_editor_hint = _count_keyword_hits(text, EDITOR_HINT_KEYWORDS) > 0
+    has_code_context = _count_keyword_hits(text, CODE_CONTEXT_KEYWORDS) > 0 or bool(CODE_FILE_EXTENSION_PATTERN.search(text))
+    return has_program_target or (has_editor_hint and has_code_context)
+
+
+def should_auto_switch_to_coding_mode(user_message: str, mode: Optional[str]) -> bool:
+    normalized_mode = normalize_mode(mode)
+    if normalized_mode == "coding":
+        return False
+
+    return looks_like_program_creation_request(user_message)
 
 
 def select_active_skill_ids(user_message: str, mode: Optional[str]) -> List[str]:
