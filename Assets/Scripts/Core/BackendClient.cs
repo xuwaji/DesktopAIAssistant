@@ -67,6 +67,7 @@ namespace DesktopAI
         private string selectedChatModelId;
         private string selectedAgentModelId;
         private string backendClientToken;
+        private string preferredCodeEditor = PreferredCodeEditors.Auto;
         private string conversationThreadId;
         private string currentSessionMode = SessionModes.Chat;
         private string pendingSessionMode = string.Empty;
@@ -97,6 +98,8 @@ namespace DesktopAI
         public string SelectedAgentModelId => selectedAgentModelId;
         public ChatModelOptionData[] AvailableChatModels => chatModelCatalog?.models ?? Array.Empty<ChatModelOptionData>();
         public string SelectedChatModelName => ResolveSelectedChatModelName();
+        public string PreferredCodeEditor => PreferredCodeEditors.Normalize(preferredCodeEditor);
+        public string PreferredCodeEditorDisplayName => PreferredCodeEditors.ToDisplayName(PreferredCodeEditor);
         public bool UseExperimentalAgentChat => useExperimentalAgentChat;
         public string ConversationThreadId => EnsureConversationThreadId();
         public string CurrentSessionMode => GetEffectiveSessionMode();
@@ -3778,45 +3781,29 @@ namespace DesktopAI
             }
         }
 
+        private static string ResolveConfiguredCodeEditorHint()
+        {
+            return instance != null
+                ? instance.PreferredCodeEditor
+                : PreferredCodeEditors.Auto;
+        }
+
         private static string NormalizeEditorHint(string editorHint)
         {
-            string lowered = string.IsNullOrWhiteSpace(editorHint)
-                ? string.Empty
-                : editorHint.Trim().ToLowerInvariant();
-            if (string.IsNullOrWhiteSpace(lowered) || lowered == "auto")
-            {
-                return "auto";
-            }
-
-            if (lowered.Contains("cursor"))
-            {
-                return "Cursor";
-            }
-
-            if (lowered.Contains("vscode") ||
-                lowered.Contains("vs code") ||
-                lowered.Contains("visual studio code") ||
-                lowered == "code")
-            {
-                return "VS Code";
-            }
-
-            if (lowered.Contains("android studio") ||
-                lowered.Contains("androidstudio") ||
-                lowered.Contains("studio64"))
-            {
-                return "Android Studio";
-            }
-
-            return editorHint.Trim();
+            return PreferredCodeEditors.Normalize(editorHint);
         }
 
         private static string[] BuildEditorPreferenceOrder(string editorHint, string normalizedPath)
         {
             string normalizedEditorHint = NormalizeEditorHint(editorHint);
-            if (!string.Equals(normalizedEditorHint, "auto", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(normalizedEditorHint, PreferredCodeEditors.Auto, StringComparison.OrdinalIgnoreCase))
             {
-                return new[] { normalizedEditorHint };
+                normalizedEditorHint = ResolveConfiguredCodeEditorHint();
+            }
+
+            if (!string.Equals(normalizedEditorHint, PreferredCodeEditors.Auto, StringComparison.OrdinalIgnoreCase))
+            {
+                return new[] { PreferredCodeEditors.ToDisplayName(normalizedEditorHint) };
             }
 
             string loweredPath = string.IsNullOrWhiteSpace(normalizedPath)
@@ -3837,10 +3824,20 @@ namespace DesktopAI
 
         private static (bool success, string output) OpenWrittenFileInEditor(string normalizedPath, string editorHint, bool openInEditor)
         {
-            if (!openInEditor && string.IsNullOrWhiteSpace(editorHint))
+            if (!openInEditor)
             {
                 return (false, "未请求打开编辑器");
             }
+
+            string requestedEditor = NormalizeEditorHint(editorHint);
+            string configuredEditor = ResolveConfiguredCodeEditorHint();
+            bool hasPinnedEditorSelection =
+                !string.Equals(requestedEditor, PreferredCodeEditors.Auto, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(configuredEditor, PreferredCodeEditors.Auto, StringComparison.OrdinalIgnoreCase);
+            string pinnedEditorDisplayName = PreferredCodeEditors.ToDisplayName(
+                !string.Equals(requestedEditor, PreferredCodeEditors.Auto, StringComparison.OrdinalIgnoreCase)
+                    ? requestedEditor
+                    : configuredEditor);
 
             string[] preferredEditors = BuildEditorPreferenceOrder(editorHint, normalizedPath);
             string arguments = $"\"{normalizedPath}\"";
@@ -3854,6 +3851,11 @@ namespace DesktopAI
                 {
                     return (true, $"已在 {editorName} 中打开: {normalizedPath}");
                 }
+            }
+
+            if (hasPinnedEditorSelection)
+            {
+                return (false, $"文件已保存，但未能自动在 {pinnedEditorDisplayName} 中打开：{normalizedPath}");
             }
 
             if (TryStartApplicationWithArguments(normalizedPath, string.Empty, workingDirectory, out string _))
@@ -4529,6 +4531,9 @@ namespace DesktopAI
             preferredMicrophoneDevice = settings != null && !string.IsNullOrWhiteSpace(settings.preferredMicrophoneDevice)
                 ? settings.preferredMicrophoneDevice.Trim()
                 : preferredMicrophoneDevice;
+            preferredCodeEditor = settings != null
+                ? PreferredCodeEditors.Normalize(settings.preferredCodeEditor)
+                : PreferredCodeEditors.Auto;
             currentSessionMode = useExperimentalAgentChat ? SessionModes.Coding : SessionModes.Chat;
         }
 
@@ -4558,6 +4563,21 @@ namespace DesktopAI
                 ? "[Backend] Preferred microphone updated, but no microphone is currently available."
                 : $"[Backend] Preferred microphone set to {FormatDeviceName(resolvedDeviceName)}.";
             Debug.Log(appliedMessage);
+            return true;
+        }
+
+        public bool SetPreferredCodeEditor(string editorName, bool persist = false)
+        {
+            string normalizedEditor = PreferredCodeEditors.Normalize(editorName);
+            preferredCodeEditor = normalizedEditor;
+            if (persist)
+            {
+                settings ??= AppSettingsLoader.Load();
+                settings.preferredCodeEditor = normalizedEditor;
+                AppSettingsLoader.Save(settings);
+            }
+
+            Debug.Log($"[Backend] Preferred code editor set to {PreferredCodeEditors.ToDisplayName(normalizedEditor)}.");
             return true;
         }
 

@@ -4914,6 +4914,21 @@ namespace DesktopAI
             RefreshShellPanelNow();
         }
 
+        public Task SetPreferredCodeEditorAsync(string editor)
+        {
+            if (backendClient == null)
+            {
+                UpdateStatus("后端客户端未就绪。");
+                return Task.CompletedTask;
+            }
+
+            string normalizedEditor = PreferredCodeEditors.Normalize(editor);
+            backendClient.SetPreferredCodeEditor(normalizedEditor, persist: true);
+            UpdateStatus($"代码编辑器已切换为{PreferredCodeEditors.ToDisplayName(normalizedEditor)}。");
+            RefreshShellPanelNow();
+            return Task.CompletedTask;
+        }
+
         public async Task StartNewConversationAsync()
         {
             if (backendClient == null)
@@ -5040,6 +5055,12 @@ namespace DesktopAI
         public string CurrentChatModelDisplayName =>
             backendClient != null ? backendClient.SelectedChatModelName : string.Empty;
 
+        public string PreferredCodeEditor =>
+            backendClient != null ? backendClient.PreferredCodeEditor : PreferredCodeEditors.Auto;
+
+        public string PreferredCodeEditorDisplayName =>
+            backendClient != null ? backendClient.PreferredCodeEditorDisplayName : PreferredCodeEditors.ToDisplayName(PreferredCodeEditors.Auto);
+
         public string RuntimeDiagnosticLogPath => RuntimeDiagnosticLog.LogFilePath;
 
         private void RefreshShellPanelNow()
@@ -5102,6 +5123,8 @@ namespace DesktopAI
         public bool IsBackendInitialized => backendClient != null && backendClient.IsInitialized;
 
         public bool CanSwitchMicrophones => backendClient != null && !backendClient.IsRecording;
+
+        public bool CanSwitchPreferredCodeEditor => backendClient != null;
 
         public bool CanBrowseConversationHistory => backendClient != null && backendClient.IsInitialized;
 

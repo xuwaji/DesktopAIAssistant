@@ -73,6 +73,7 @@ import uvicorn  # 导入模块 uvicorn
 ROOT_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT_DIR / "backend_config.json"
 AVATAR_PRESETS_PATH = ROOT_DIR / "avatar_presets.json"
+APP_SETTINGS_PATH = ROOT_DIR.parent / "settings.json"
 MAX_REQUEST_SIZE_BYTES = 25 * 1024 * 1024
 VALID_SESSION_MODES = set(MODE_SKILL_VALID_SESSION_MODES)
 
@@ -3957,8 +3958,21 @@ def _normalize_editor_hint(editor_hint: str) -> str:
     return lowered
 
 
+def _load_preferred_code_editor_hint() -> str:
+    try:
+        if not APP_SETTINGS_PATH.exists():
+            return "auto"
+        data = json.loads(APP_SETTINGS_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return "auto"
+
+    return _normalize_editor_hint(str(data.get("preferredCodeEditor", "auto") or "auto"))
+
+
 def _build_editor_command_candidates(path_value: str, editor_hint: str) -> List[List[str]]:
     normalized_hint = _normalize_editor_hint(editor_hint)
+    if normalized_hint == "auto":
+        normalized_hint = _load_preferred_code_editor_hint()
     normalized_path = str(path_value or "").strip()
     lowered_path = normalized_path.lower()
     looks_like_android_project_file = lowered_path.endswith((".kt", ".kts", ".java", ".gradle")) or "app\\src\\" in lowered_path or "app/src/" in lowered_path
@@ -4040,6 +4054,10 @@ async def _write_file_local(payload: Dict[str, Any]) -> Tuple[bool, str]:
     if not bool(payload.get("open_in_editor", True)):
         return True, saved_message
 
+    requested_editor = _normalize_editor_hint(str(payload.get("editor", "auto") or "auto"))
+    configured_editor = _load_preferred_code_editor_hint() if requested_editor == "auto" else requested_editor
+    has_pinned_editor_selection = configured_editor != "auto"
+
     for editor_command in _build_editor_command_candidates(normalized_path, str(payload.get("editor", "auto") or "auto")):
         try:
             subprocess.Popen(editor_command, shell=False)
@@ -4049,6 +4067,9 @@ async def _write_file_local(payload: Dict[str, Any]) -> Tuple[bool, str]:
         except Exception:
             logging.exception("[WriteFile] Failed to open saved file in requested editor candidate")
             continue
+
+    if has_pinned_editor_selection:
+        return True, f"{saved_message}; preferred editor '{configured_editor}' was not available for auto-open"
 
     opened, open_output = _open_file_with_default_editor(normalized_path)
     if opened:

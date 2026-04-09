@@ -1,6 +1,15 @@
+import asyncio
+import json
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
-from backend_server import parse_commands
+from backend_server import (
+    _build_editor_command_candidates,
+    _write_file_local,
+    parse_commands,
+)
 from mode_skills import (
     build_mode_system_messages,
     classify_tool_action,
@@ -137,6 +146,50 @@ class ModeSkillsTests(unittest.TestCase):
         self.assertEqual(len(commands), 1)
         self.assertEqual(commands[0][0], "write_file")
         self.assertIn("[OPEN:Notepad]", commands[0][3]["content"])
+
+    def test_auto_editor_candidates_follow_saved_preference(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            settings_path = Path(temp_dir) / "settings.json"
+            settings_path.write_text(
+                json.dumps({"preferredCodeEditor": "VS Code"}),
+                encoding="utf-8",
+            )
+
+            with patch("backend_server.APP_SETTINGS_PATH", settings_path):
+                candidates = _build_editor_command_candidates("src/sample.py", "auto")
+
+        self.assertGreaterEqual(len(candidates), 1)
+        self.assertEqual(candidates[0][0], "code")
+
+    def test_write_file_local_does_not_fallback_when_pinned_editor_is_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            settings_path = Path(temp_dir) / "settings.json"
+            settings_path.write_text(
+                json.dumps({"preferredCodeEditor": "cursor"}),
+                encoding="utf-8",
+            )
+            target_path = Path(temp_dir) / "Generated" / "Sample.cs"
+
+            with patch("backend_server.APP_SETTINGS_PATH", settings_path), \
+                 patch("backend_server._resolve_safe_local_write_target_path", return_value=(str(target_path), "")), \
+                 patch("backend_server.subprocess.Popen", side_effect=FileNotFoundError), \
+                 patch("backend_server._open_file_with_default_editor") as fallback_open:
+                success, output = asyncio.run(
+                    _write_file_local(
+                        {
+                            "path": "Generated/Sample.cs",
+                            "content": "class Sample {}\n",
+                            "editor": "auto",
+                            "open_in_editor": True,
+                            "overwrite": True,
+                        }
+                    )
+                )
+
+            self.assertTrue(success)
+            self.assertTrue(target_path.exists())
+            self.assertIn("preferred editor 'cursor' was not available", output)
+            fallback_open.assert_not_called()
 
     def test_infer_chat_light_actions_extracts_open_and_search(self) -> None:
         actions = infer_chat_light_actions("帮我打开 VS Code 并搜索 error 日志")
