@@ -5210,6 +5210,9 @@ namespace DesktopAI
         public string PreferredCodeEditorDisplayName =>
             backendClient != null ? backendClient.PreferredCodeEditorDisplayName : PreferredCodeEditors.ToDisplayName(PreferredCodeEditors.Auto);
 
+        public CodeEditorOptionData[] AvailableCodeEditors =>
+            backendClient != null ? backendClient.AvailableCodeEditors : Array.Empty<CodeEditorOptionData>();
+
         public string RuntimeDiagnosticLogPath => RuntimeDiagnosticLog.LogFilePath;
 
         private void RefreshShellPanelNow()
