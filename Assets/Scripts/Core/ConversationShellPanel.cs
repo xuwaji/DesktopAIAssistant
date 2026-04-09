@@ -35,6 +35,10 @@ namespace DesktopAI
         private GridLayoutGroup modeButtonGrid;
         private GridLayoutGroup actionsButtonGrid;
         private GridLayoutGroup composerButtonGrid;
+        private TextMeshProUGUI modeCardTitle;
+        private TextMeshProUGUI editorCardTitle;
+        private TextMeshProUGUI actionsCardTitle;
+        private TextMeshProUGUI historyCardTitle;
         private TextMeshProUGUI statusLabel;
         private TextMeshProUGUI threadLabel;
         private TextMeshProUGUI modeLabel;
@@ -63,6 +67,8 @@ namespace DesktopAI
         private TextMeshProUGUI preferredEditorSelectorChevron;
         private RectTransform preferredEditorOverlayRoot;
         private RectTransform preferredEditorDropdownContainer;
+        private RectTransform preferredEditorDropdownContent;
+        private ScrollRect preferredEditorDropdownScrollRect;
         private bool preferredEditorDropdownExpanded;
         private string lastPreferredEditorSignature = string.Empty;
         private readonly List<Button> sessionButtons = new List<Button>();
@@ -72,6 +78,7 @@ namespace DesktopAI
         private float nextRefreshAt;
         private float nextSessionRefreshAt;
         private bool isRefreshingSessions;
+        private bool compactSidebarLayout;
         private string lastObservedThreadId = string.Empty;
         private string lastRenderedConversationThreadId = string.Empty;
         private string lastRenderedConversationText = string.Empty;
@@ -374,20 +381,6 @@ namespace DesktopAI
             threadLabel.overflowMode = TextOverflowModes.Overflow;
             modelLabel = CreateAutoHeightLabel(overviewCard, "模型：-", 16f, FontStyles.Normal, 26f);
 
-            modeCard = CreateSectionCard(
-                parent,
-                "ModeCard",
-                new Color(0.09f, 0.11f, 0.18f, 0.94f),
-                16,
-                16,
-                10f);
-            CreateLabel(modeCard, "模式切换", 20f, FontStyles.Bold);
-            RectTransform modeContainer = CreateGridButtonRow(modeCard, "ModeButtons", 3, 76f, 42f, 1);
-            modeButtonGrid = modeContainer.GetComponent<GridLayoutGroup>();
-            CreateModeButton(modeContainer, "陪伴", SessionModes.Companion);
-            CreateModeButton(modeContainer, "聊天", SessionModes.Chat);
-            CreateModeButton(modeContainer, "编程", SessionModes.Coding);
-
             editorCard = CreateSectionCard(
                 parent,
                 "EditorCard",
@@ -395,9 +388,23 @@ namespace DesktopAI
                 16,
                 16,
                 10f);
-            CreateLabel(editorCard, "代码编辑器", 20f, FontStyles.Bold);
+            editorCardTitle = CreateLabel(editorCard, "代码编辑器", 20f, FontStyles.Bold);
             preferredEditorLabel = CreateAutoHeightLabel(editorCard, "代码编辑器：自动", 16f, FontStyles.Normal, 26f);
             preferredEditorSelectorButton = CreatePreferredEditorSelector(editorCard);
+
+            modeCard = CreateSectionCard(
+                parent,
+                "ModeCard",
+                new Color(0.09f, 0.11f, 0.18f, 0.94f),
+                16,
+                16,
+                10f);
+            modeCardTitle = CreateLabel(modeCard, "模式切换", 20f, FontStyles.Bold);
+            RectTransform modeContainer = CreateGridButtonRow(modeCard, "ModeButtons", 3, 76f, 42f, 1);
+            modeButtonGrid = modeContainer.GetComponent<GridLayoutGroup>();
+            CreateModeButton(modeContainer, "陪伴", SessionModes.Companion);
+            CreateModeButton(modeContainer, "聊天", SessionModes.Chat);
+            CreateModeButton(modeContainer, "编程", SessionModes.Coding);
 
             actionsCard = CreateSectionCard(
                 parent,
@@ -406,7 +413,7 @@ namespace DesktopAI
                 16,
                 16,
                 10f);
-            CreateLabel(actionsCard, "快捷操作", 20f, FontStyles.Bold);
+            actionsCardTitle = CreateLabel(actionsCard, "快捷操作", 20f, FontStyles.Bold);
             RectTransform actions = CreateGridButtonRow(actionsCard, "ActionButtons", 2, 122f, 40f, 3);
             actionsButtonGrid = actions.GetComponent<GridLayoutGroup>();
             newConversationButton = CreateActionButton(actions, "新建对话", async () => await controller.StartNewConversationAsync());
@@ -424,7 +431,7 @@ namespace DesktopAI
                 10f,
                 minHeight: 120f,
                 flexibleHeight: 1f);
-            CreateLabel(historyCard, "最近会话", 20f, FontStyles.Bold);
+            historyCardTitle = CreateLabel(historyCard, "最近会话", 20f, FontStyles.Bold);
             sessionListContainer = CreateScrollableVerticalList(historyCard, "RecentSessions");
             emptySessionsLabel = CreateLabel(sessionListContainer, "暂无会话。", 18f, FontStyles.Italic);
         }
@@ -823,8 +830,7 @@ namespace DesktopAI
                 "PreferredEditorDropdown",
                 typeof(RectTransform),
                 typeof(Image),
-                typeof(VerticalLayoutGroup),
-                typeof(ContentSizeFitter));
+                typeof(ScrollRect));
             root.transform.SetParent(parent, false);
 
             RectTransform rect = root.GetComponent<RectTransform>();
@@ -837,8 +843,31 @@ namespace DesktopAI
             Image background = root.GetComponent<Image>();
             background.color = new Color(0.09f, 0.1f, 0.14f, 0.96f);
 
-            VerticalLayoutGroup layout = root.GetComponent<VerticalLayoutGroup>();
-            layout.padding = new RectOffset(8, 8, 8, 8);
+            RectTransform viewport = new GameObject(
+                "Viewport",
+                typeof(RectTransform),
+                typeof(Image),
+                typeof(Mask)).GetComponent<RectTransform>();
+            viewport.SetParent(root.transform, false);
+            viewport.anchorMin = Vector2.zero;
+            viewport.anchorMax = Vector2.one;
+            viewport.offsetMin = new Vector2(8f, 8f);
+            viewport.offsetMax = new Vector2(-8f, -8f);
+            viewport.GetComponent<Image>().color = new Color(1f, 1f, 1f, 0.001f);
+            viewport.GetComponent<Mask>().showMaskGraphic = false;
+
+            preferredEditorDropdownContent = new GameObject(
+                "Content",
+                typeof(RectTransform),
+                typeof(VerticalLayoutGroup),
+                typeof(ContentSizeFitter)).GetComponent<RectTransform>();
+            preferredEditorDropdownContent.SetParent(viewport, false);
+            preferredEditorDropdownContent.anchorMin = new Vector2(0f, 1f);
+            preferredEditorDropdownContent.anchorMax = new Vector2(1f, 1f);
+            preferredEditorDropdownContent.pivot = new Vector2(0.5f, 1f);
+            preferredEditorDropdownContent.anchoredPosition = Vector2.zero;
+
+            VerticalLayoutGroup layout = preferredEditorDropdownContent.GetComponent<VerticalLayoutGroup>();
             layout.spacing = 6f;
             layout.childAlignment = TextAnchor.UpperLeft;
             layout.childControlWidth = true;
@@ -846,9 +875,17 @@ namespace DesktopAI
             layout.childForceExpandWidth = true;
             layout.childForceExpandHeight = false;
 
-            ContentSizeFitter fitter = root.GetComponent<ContentSizeFitter>();
+            ContentSizeFitter fitter = preferredEditorDropdownContent.GetComponent<ContentSizeFitter>();
             fitter.horizontalFit = ContentSizeFitter.FitMode.Unconstrained;
             fitter.verticalFit = ContentSizeFitter.FitMode.PreferredSize;
+
+            preferredEditorDropdownScrollRect = root.GetComponent<ScrollRect>();
+            preferredEditorDropdownScrollRect.viewport = viewport;
+            preferredEditorDropdownScrollRect.content = preferredEditorDropdownContent;
+            preferredEditorDropdownScrollRect.horizontal = false;
+            preferredEditorDropdownScrollRect.vertical = true;
+            preferredEditorDropdownScrollRect.movementType = ScrollRect.MovementType.Clamped;
+            preferredEditorDropdownScrollRect.scrollSensitivity = 24f;
 
             root.SetActive(false);
             return rect;
@@ -1058,7 +1095,7 @@ namespace DesktopAI
 
         private void RebuildPreferredEditorButtons(bool forceRebuild = false)
         {
-            if (preferredEditorDropdownContainer == null)
+            if (preferredEditorDropdownContainer == null || preferredEditorDropdownContent == null)
             {
                 return;
             }
@@ -1072,9 +1109,9 @@ namespace DesktopAI
 
             lastPreferredEditorSignature = nextSignature;
 
-            for (int index = preferredEditorDropdownContainer.childCount - 1; index >= 0; index--)
+            for (int index = preferredEditorDropdownContent.childCount - 1; index >= 0; index--)
             {
-                Transform child = preferredEditorDropdownContainer.GetChild(index);
+                Transform child = preferredEditorDropdownContent.GetChild(index);
                 if (child == null)
                 {
                     continue;
@@ -1096,11 +1133,11 @@ namespace DesktopAI
             preferredEditorButtonCheckmarks.Clear();
             preferredEditorButtonValues.Clear();
 
-            CreatePreferredEditorButton(preferredEditorDropdownContainer, "自动", PreferredCodeEditors.Auto);
+            CreatePreferredEditorButton(preferredEditorDropdownContent, "自动", PreferredCodeEditors.Auto);
 
             foreach (CodeEditorOptionData option in GetAvailableCodeEditorOptions())
             {
-                CreatePreferredEditorButton(preferredEditorDropdownContainer, option.display_name, option.target_path);
+                CreatePreferredEditorButton(preferredEditorDropdownContent, option.display_name, option.target_path);
             }
 
             UpdatePreferredEditorContainerLayout();
@@ -1135,7 +1172,8 @@ namespace DesktopAI
         {
             if (preferredEditorDropdownContainer == null ||
                 preferredEditorSelectorButton == null ||
-                preferredEditorOverlayRoot == null)
+                preferredEditorOverlayRoot == null ||
+                preferredEditorDropdownContent == null)
             {
                 return;
             }
@@ -1149,15 +1187,27 @@ namespace DesktopAI
             Vector3[] corners = new Vector3[4];
             selectorRect.GetWorldCorners(corners);
 
-            preferredEditorDropdownContainer.position = corners[0] + new Vector3(0f, -6f, 0f);
             preferredEditorDropdownContainer.SetSizeWithCurrentAnchors(RectTransform.Axis.Horizontal, selectorRect.rect.width);
 
             Canvas.ForceUpdateCanvases();
+            LayoutRebuilder.ForceRebuildLayoutImmediate(preferredEditorDropdownContent);
             LayoutRebuilder.ForceRebuildLayoutImmediate(preferredEditorDropdownContainer);
-            float preferredHeight = LayoutUtility.GetPreferredHeight(preferredEditorDropdownContainer);
+            float preferredHeight = LayoutUtility.GetPreferredHeight(preferredEditorDropdownContent) + 16f;
+            Vector3[] overlayCorners = new Vector3[4];
+            preferredEditorOverlayRoot.GetWorldCorners(overlayCorners);
+            float availableBelow = Mathf.Max(0f, corners[0].y - overlayCorners[0].y - 14f);
+            float availableAbove = Mathf.Max(0f, overlayCorners[1].y - corners[1].y - 14f);
+            bool openDownward = availableBelow >= Mathf.Min(preferredHeight, 220f) || availableBelow >= availableAbove;
+            float availableHeight = openDownward ? availableBelow : availableAbove;
+            float resolvedHeight = Mathf.Clamp(preferredHeight, 52f, Mathf.Max(52f, availableHeight));
+
+            preferredEditorDropdownContainer.pivot = openDownward ? new Vector2(0f, 1f) : new Vector2(0f, 0f);
+            preferredEditorDropdownContainer.position = openDownward
+                ? corners[0] + new Vector3(0f, -6f, 0f)
+                : corners[1] + new Vector3(0f, 6f, 0f);
             preferredEditorDropdownContainer.SetSizeWithCurrentAnchors(
                 RectTransform.Axis.Vertical,
-                Mathf.Max(44f, preferredHeight));
+                resolvedHeight);
         }
 
         private void UpdatePreferredEditorDropdownState()
@@ -1189,6 +1239,10 @@ namespace DesktopAI
 
             preferredEditorDropdownContainer.SetAsLastSibling();
             UpdatePreferredEditorContainerLayout();
+            if (preferredEditorDropdownScrollRect != null)
+            {
+                preferredEditorDropdownScrollRect.verticalNormalizedPosition = 1f;
+            }
         }
 
         private IEnumerable<CodeEditorOptionData> GetAvailableCodeEditorOptions()
@@ -1874,14 +1928,18 @@ namespace DesktopAI
             if (sidebarLayout != null && overviewCard != null && modeCard != null && editorCard != null && actionsCard != null && historyCard != null)
             {
                 float sidebarHeight = GetInnerHeight(sidebarViewport != null ? sidebarViewport : sidebarSection);
-                float fixedSidebarHeight =
-                    GetPreferredOrCurrentHeight(overviewCard) +
-                    GetPreferredOrCurrentHeight(modeCard) +
-                    GetPreferredOrCurrentHeight(editorCard) +
-                    GetPreferredOrCurrentHeight(actionsCard) +
-                    sidebarLayout.spacing * 4f;
-                float historyHeight = Mathf.Clamp(sidebarHeight - fixedSidebarHeight, 108f, 320f);
-                changed |= SetAdaptiveHeight(historyCard, historyHeight, 108f, 1f);
+                changed |= ApplyCompactSidebarLayout(sidebarHeight);
+                if (historyCard.gameObject.activeSelf)
+                {
+                    float fixedSidebarHeight =
+                        GetVisiblePreferredHeight(overviewCard) +
+                        GetVisiblePreferredHeight(editorCard) +
+                        GetVisiblePreferredHeight(modeCard) +
+                        GetVisiblePreferredHeight(actionsCard) +
+                        sidebarLayout.spacing * 4f;
+                    float historyHeight = Mathf.Clamp(sidebarHeight - fixedSidebarHeight, 108f, 320f);
+                    changed |= SetAdaptiveHeight(historyCard, historyHeight, 108f, 1f);
+                }
             }
 
             VerticalLayoutGroup contentLayout = contentSection != null ? contentSection.GetComponent<VerticalLayoutGroup>() : null;
@@ -1893,6 +1951,36 @@ namespace DesktopAI
                     contentLayout.spacing;
                 float conversationHeight = Mathf.Clamp(contentHeight - fixedContentHeight, 180f, 1200f);
                 changed |= SetAdaptiveHeight(conversationCard, conversationHeight, 180f, 1f);
+            }
+
+            return changed;
+        }
+
+        private bool ApplyCompactSidebarLayout(float sidebarHeight)
+        {
+            float compactThreshold = compactSidebarLayout ? 760f : 720f;
+            bool nextCompactLayout = sidebarHeight > 0f && sidebarHeight < compactThreshold;
+            bool changed = compactSidebarLayout != nextCompactLayout;
+            compactSidebarLayout = nextCompactLayout;
+
+            changed |= EnsureSidebarCardOrder();
+            changed |= SetGameObjectActive(historyCard != null ? historyCard.gameObject : null, !compactSidebarLayout);
+            changed |= SetGameObjectActive(modeCardTitle != null ? modeCardTitle.gameObject : null, !compactSidebarLayout);
+            changed |= SetGameObjectActive(actionsCardTitle != null ? actionsCardTitle.gameObject : null, !compactSidebarLayout);
+            changed |= SetGameObjectActive(historyCardTitle != null ? historyCardTitle.gameObject : null, !compactSidebarLayout);
+            changed |= SetGameObjectActive(preferredEditorLabel != null ? preferredEditorLabel.gameObject : null, !compactSidebarLayout);
+
+            changed |= SetVerticalLayoutDensity(sidebarContentRoot, compactSidebarLayout ? 12 : 18, compactSidebarLayout ? 12f : 16f);
+            changed |= SetVerticalLayoutDensity(overviewCard, compactSidebarLayout ? 14 : 16, compactSidebarLayout ? 8f : 10f);
+            changed |= SetVerticalLayoutDensity(editorCard, compactSidebarLayout ? 12 : 16, compactSidebarLayout ? 8f : 10f);
+            changed |= SetVerticalLayoutDensity(modeCard, compactSidebarLayout ? 12 : 16, compactSidebarLayout ? 8f : 10f);
+            changed |= SetVerticalLayoutDensity(actionsCard, compactSidebarLayout ? 12 : 16, compactSidebarLayout ? 8f : 10f);
+            changed |= SetVerticalLayoutDensity(historyCard, compactSidebarLayout ? 12 : 16, compactSidebarLayout ? 8f : 10f);
+
+            if (changed && sidebarScrollRect != null)
+            {
+                Canvas.ForceUpdateCanvases();
+                sidebarScrollRect.verticalNormalizedPosition = 1f;
             }
 
             return changed;
@@ -2010,6 +2098,16 @@ namespace DesktopAI
             return Mathf.Max(0f, rect.rect.height);
         }
 
+        private static float GetVisiblePreferredHeight(RectTransform rect)
+        {
+            if (rect == null || !rect.gameObject.activeSelf)
+            {
+                return 0f;
+            }
+
+            return GetPreferredOrCurrentHeight(rect);
+        }
+
         private static float GetHorizontalOverlap(RectTransform left, RectTransform right, float desiredGap)
         {
             if (left == null || right == null)
@@ -2025,6 +2123,67 @@ namespace DesktopAI
             float leftRight = leftCorners[3].x;
             float rightLeft = rightCorners[0].x;
             return Mathf.Max(0f, leftRight + desiredGap - rightLeft);
+        }
+
+        private static bool SetGameObjectActive(GameObject gameObject, bool active)
+        {
+            if (gameObject == null || gameObject.activeSelf == active)
+            {
+                return false;
+            }
+
+            gameObject.SetActive(active);
+            return true;
+        }
+
+        private bool EnsureSidebarCardOrder()
+        {
+            bool changed = false;
+            changed |= SetSiblingIndex(overviewCard, 0);
+            changed |= SetSiblingIndex(editorCard, 1);
+            changed |= SetSiblingIndex(modeCard, 2);
+            changed |= SetSiblingIndex(actionsCard, 3);
+            changed |= SetSiblingIndex(historyCard, 4);
+            return changed;
+        }
+
+        private static bool SetSiblingIndex(RectTransform rect, int index)
+        {
+            if (rect == null || rect.GetSiblingIndex() == index)
+            {
+                return false;
+            }
+
+            rect.SetSiblingIndex(index);
+            return true;
+        }
+
+        private static bool SetVerticalLayoutDensity(RectTransform rect, int padding, float spacing)
+        {
+            if (rect == null)
+            {
+                return false;
+            }
+
+            VerticalLayoutGroup layout = rect.GetComponent<VerticalLayoutGroup>();
+            if (layout == null)
+            {
+                return false;
+            }
+
+            bool changed = layout.padding.left != padding ||
+                           layout.padding.right != padding ||
+                           layout.padding.top != padding ||
+                           layout.padding.bottom != padding ||
+                           Mathf.Abs(layout.spacing - spacing) > 0.01f;
+            if (!changed)
+            {
+                return false;
+            }
+
+            layout.padding = new RectOffset(padding, padding, padding, padding);
+            layout.spacing = spacing;
+            return true;
         }
 
         private static bool SetFixedWidth(RectTransform rect, float width)
