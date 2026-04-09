@@ -1751,16 +1751,31 @@ namespace DesktopAI
             }
 
             float availablePanelWidth = Mathf.Max(
-                640f,
+                520f,
                 panelRoot.rect.width - rootLayout.padding.left - rootLayout.padding.right);
-            float sidebarWidth = Mathf.Clamp(availablePanelWidth * 0.28f, 272f, 336f);
+            float sidebarWidth = Mathf.Clamp(availablePanelWidth * 0.285f, 228f, 320f);
+            float contentWidth = Mathf.Max(0f, availablePanelWidth - sidebarWidth - rootLayout.spacing);
+            float contentMinimumWidth = Mathf.Clamp(contentWidth, 0f, 320f);
 
             changed |= SetFixedWidth(sidebarSection, sidebarWidth);
-            changed |= SetMinimumWidth(contentSection, Mathf.Max(380f, availablePanelWidth - sidebarWidth - rootLayout.spacing));
+            changed |= SetMinimumWidth(contentSection, contentMinimumWidth);
+            Canvas.ForceUpdateCanvases();
+            LayoutRebuilder.ForceRebuildLayoutImmediate(panelRoot);
+
+            float overlap = GetHorizontalOverlap(sidebarSection, contentSection, rootLayout.spacing);
+            if (overlap > 0.5f)
+            {
+                float resolvedSidebarWidth = Mathf.Max(220f, sidebarWidth - overlap - 6f);
+                changed |= SetFixedWidth(sidebarSection, resolvedSidebarWidth);
+                float resolvedContentWidth = Mathf.Max(0f, availablePanelWidth - resolvedSidebarWidth - rootLayout.spacing);
+                changed |= SetMinimumWidth(contentSection, Mathf.Clamp(resolvedContentWidth, 0f, 320f));
+                Canvas.ForceUpdateCanvases();
+                LayoutRebuilder.ForceRebuildLayoutImmediate(panelRoot);
+            }
 
             changed |= UpdateResponsiveGrid(modeButtonGrid, modeCard, 3, 42f, 64f, 96f);
             changed |= UpdateResponsiveGrid(actionsButtonGrid, actionsCard, 2, 40f, 108f, 160f);
-            changed |= UpdateResponsiveGrid(composerButtonGrid, composerCard, 3, 44f, 112f, 168f);
+            changed |= UpdateResponsiveGrid(composerButtonGrid, composerCard, 3, 44f, 96f, 168f);
 
             if (!changed)
             {
@@ -1849,6 +1864,23 @@ namespace DesktopAI
             }
 
             return Mathf.Max(0f, width);
+        }
+
+        private static float GetHorizontalOverlap(RectTransform left, RectTransform right, float desiredGap)
+        {
+            if (left == null || right == null)
+            {
+                return 0f;
+            }
+
+            Vector3[] leftCorners = new Vector3[4];
+            Vector3[] rightCorners = new Vector3[4];
+            left.GetWorldCorners(leftCorners);
+            right.GetWorldCorners(rightCorners);
+
+            float leftRight = leftCorners[3].x;
+            float rightLeft = rightCorners[0].x;
+            return Mathf.Max(0f, leftRight + desiredGap - rightLeft);
         }
 
         private static bool SetFixedWidth(RectTransform rect, float width)
