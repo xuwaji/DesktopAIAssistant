@@ -184,18 +184,18 @@ namespace DesktopAI
             canvasGroup = root.GetComponent<CanvasGroup>();
 
             Image background = root.GetComponent<Image>();
-            background.color = new Color(0.06f, 0.08f, 0.12f, 0.66f);
+            background.color = new Color(0.05f, 0.07f, 0.1f, 0.78f);
 
             HorizontalLayoutGroup horizontalLayout = root.AddComponent<HorizontalLayoutGroup>();
-            horizontalLayout.spacing = 14f;
-            horizontalLayout.padding = new RectOffset(18, 18, 18, 18);
+            horizontalLayout.spacing = 18f;
+            horizontalLayout.padding = new RectOffset(22, 22, 22, 22);
             horizontalLayout.childForceExpandWidth = true;
             horizontalLayout.childForceExpandHeight = true;
             horizontalLayout.childControlWidth = true;
             horizontalLayout.childControlHeight = true;
 
-            GameObject sidebar = CreatePanelSection(root.transform, "Sidebar", new Color(0.1f, 0.12f, 0.18f, 0.88f), 280f);
-            GameObject content = CreatePanelSection(root.transform, "Content", new Color(0.09f, 0.1f, 0.16f, 0.9f), 0f);
+            GameObject sidebar = CreatePanelSection(root.transform, "Sidebar", new Color(0.08f, 0.1f, 0.16f, 0.94f), 352f);
+            GameObject content = CreatePanelSection(root.transform, "Content", new Color(0.08f, 0.09f, 0.14f, 0.94f), 0f);
 
             BuildSidebar(sidebar.transform as RectTransform);
             BuildContent(content.transform as RectTransform);
@@ -256,9 +256,11 @@ namespace DesktopAI
                 layoutElement.flexibleWidth = 1f;
             }
 
+            layoutElement.minWidth = preferredWidth > 0f ? preferredWidth : 0f;
+
             VerticalLayoutGroup verticalLayout = section.AddComponent<VerticalLayoutGroup>();
-            verticalLayout.padding = new RectOffset(16, 16, 16, 16);
-            verticalLayout.spacing = 12f;
+            verticalLayout.padding = new RectOffset(18, 18, 18, 18);
+            verticalLayout.spacing = 16f;
             verticalLayout.childControlWidth = true;
             verticalLayout.childControlHeight = true;
             verticalLayout.childForceExpandWidth = true;
@@ -268,59 +270,101 @@ namespace DesktopAI
 
         private void BuildSidebar(RectTransform parent)
         {
-            CreateLabel(parent, "当前会话", 28f, FontStyles.Bold);
-            CreateSpacer(parent, 4f);
-            statusLabel = CreateAutoHeightLabel(parent, "正在初始化...", 18f, FontStyles.Normal, 72f);
-            modeLabel = CreateAutoHeightLabel(parent, "模式：聊天", 18f, FontStyles.Normal, 26f);
-            threadLabel = CreateAutoHeightLabel(parent, "线程：-", 16f, FontStyles.Normal, 42f);
+            RectTransform overviewCard = CreateSectionCard(
+                parent,
+                "SessionOverviewCard",
+                new Color(0.1f, 0.12f, 0.19f, 0.96f),
+                16,
+                16,
+                10f);
+            CreateLabel(overviewCard, "当前会话", 28f, FontStyles.Bold);
+            statusLabel = CreateAutoHeightLabel(overviewCard, "正在初始化...", 17f, FontStyles.Normal, 52f);
+            modeLabel = CreateAutoHeightLabel(overviewCard, "模式：聊天", 18f, FontStyles.Normal, 26f);
+            threadLabel = CreateAutoHeightLabel(overviewCard, "线程：-", 16f, FontStyles.Normal, 42f);
             threadLabel.enableAutoSizing = true;
             threadLabel.fontSizeMin = 11f;
             threadLabel.fontSizeMax = 16f;
             threadLabel.overflowMode = TextOverflowModes.Overflow;
-            modelLabel = CreateAutoHeightLabel(parent, "模型：-", 16f, FontStyles.Normal, 26f);
+            modelLabel = CreateAutoHeightLabel(overviewCard, "模型：-", 16f, FontStyles.Normal, 26f);
 
-            RectTransform modeContainer = CreateButtonRow(parent, "ModeButtons", 3);
+            RectTransform modeCard = CreateSectionCard(
+                parent,
+                "ModeCard",
+                new Color(0.09f, 0.11f, 0.18f, 0.94f),
+                16,
+                16,
+                10f);
+            CreateLabel(modeCard, "模式切换", 20f, FontStyles.Bold);
+            RectTransform modeContainer = CreateGridButtonRow(modeCard, "ModeButtons", 3, 96f, 42f, 1);
             CreateModeButton(modeContainer, "陪伴", SessionModes.Companion);
             CreateModeButton(modeContainer, "聊天", SessionModes.Chat);
             CreateModeButton(modeContainer, "编程", SessionModes.Coding);
 
-            preferredEditorLabel = CreateAutoHeightLabel(parent, "代码编辑器：自动", 16f, FontStyles.Normal, 26f);
-            preferredEditorSelectorButton = CreatePreferredEditorSelector(parent);
+            RectTransform editorCard = CreateSectionCard(
+                parent,
+                "EditorCard",
+                new Color(0.09f, 0.11f, 0.18f, 0.94f),
+                16,
+                16,
+                10f);
+            CreateLabel(editorCard, "代码编辑器", 20f, FontStyles.Bold);
+            preferredEditorLabel = CreateAutoHeightLabel(editorCard, "代码编辑器：自动", 16f, FontStyles.Normal, 26f);
+            preferredEditorSelectorButton = CreatePreferredEditorSelector(editorCard);
 
-            RectTransform actions = CreateButtonRow(parent, "ActionButtons", 1);
+            RectTransform actionsCard = CreateSectionCard(
+                parent,
+                "ActionsCard",
+                new Color(0.09f, 0.11f, 0.18f, 0.94f),
+                16,
+                16,
+                10f);
+            CreateLabel(actionsCard, "快捷操作", 20f, FontStyles.Bold);
+            RectTransform actions = CreateGridButtonRow(actionsCard, "ActionButtons", 2, 148f, 40f, 3);
             newConversationButton = CreateActionButton(actions, "新建对话", async () => await controller.StartNewConversationAsync());
             returnCurrentButton = CreateActionButton(actions, "回到当前", async () => await controller.ReturnToCurrentConversationAsync());
             CreateActionButton(actions, "完整历史", async () => await controller.OpenControlSurfaceAsync("history"));
             CreateActionButton(actions, "设置", async () => await controller.OpenControlSurfaceAsync("settings"));
             CreateActionButton(actions, "任务", async () => await controller.OpenControlSurfaceAsync("tasks"));
 
-            CreateLabel(parent, "最近会话", 22f, FontStyles.Bold);
-            sessionListContainer = CreateScrollableVerticalList(parent, "RecentSessions");
+            RectTransform historyCard = CreateSectionCard(
+                parent,
+                "RecentSessionsCard",
+                new Color(0.09f, 0.11f, 0.18f, 0.94f),
+                16,
+                16,
+                10f,
+                minHeight: 220f,
+                flexibleHeight: 1f);
+            CreateLabel(historyCard, "最近会话", 20f, FontStyles.Bold);
+            sessionListContainer = CreateScrollableVerticalList(historyCard, "RecentSessions");
             emptySessionsLabel = CreateLabel(sessionListContainer, "暂无会话。", 18f, FontStyles.Italic);
         }
 
         private void BuildContent(RectTransform parent)
         {
-            CreateLabel(parent, "当前对话", 28f, FontStyles.Bold);
-            conversationText = CreateConversationDisplay(parent);
+            RectTransform conversationCard = CreateSectionCard(
+                parent,
+                "ConversationCard",
+                new Color(0.09f, 0.1f, 0.16f, 0.96f),
+                18,
+                18,
+                14f,
+                minHeight: 360f,
+                flexibleHeight: 1f);
+            CreateLabel(conversationCard, "当前对话", 28f, FontStyles.Bold);
+            conversationText = CreateConversationDisplay(conversationCard);
 
-            RectTransform inputArea = new GameObject(
-                "InputArea",
-                typeof(RectTransform),
-                typeof(VerticalLayoutGroup),
-                typeof(LayoutElement)).GetComponent<RectTransform>();
-            inputArea.SetParent(parent, false);
-            VerticalLayoutGroup layout = inputArea.GetComponent<VerticalLayoutGroup>();
-            layout.spacing = 10f;
-            layout.childControlHeight = true;
-            layout.childControlWidth = true;
-            layout.childForceExpandHeight = false;
-            LayoutElement inputLayout = inputArea.GetComponent<LayoutElement>();
-            inputLayout.preferredHeight = 132f;
+            RectTransform composerCard = CreateSectionCard(
+                parent,
+                "ComposerCard",
+                new Color(0.09f, 0.1f, 0.16f, 0.96f),
+                18,
+                18,
+                12f);
+            CreateLabel(composerCard, "输入与操作", 20f, FontStyles.Bold);
+            inputField = CreateInputField(composerCard, "和爱莉聊聊，或说“打开历史 / 切到编程模式”");
 
-            inputField = CreateInputField(inputArea, "和爱莉聊聊，或说“打开历史 / 切到编程模式”");
-
-            RectTransform buttonRow = CreateCompactButtonRow(inputArea, "InputButtons", 3, 148f, 40f);
+            RectTransform buttonRow = CreateGridButtonRow(composerCard, "InputButtons", 3, 160f, 44f, 1);
             recordButton = CreateActionButton(buttonRow, "开始录音", async () => await controller.ToggleRecordingFromShellAsync());
             sendButton = CreateActionButton(buttonRow, "发送", async () =>
             {
@@ -1229,6 +1273,76 @@ namespace DesktopAI
             return row;
         }
 
+        private static RectTransform CreateGridButtonRow(
+            Transform parent,
+            string name,
+            int columns,
+            float cellWidth,
+            float cellHeight,
+            int rows)
+        {
+            RectTransform row = new GameObject(name, typeof(RectTransform), typeof(GridLayoutGroup), typeof(LayoutElement)).GetComponent<RectTransform>();
+            row.SetParent(parent, false);
+
+            GridLayoutGroup grid = row.GetComponent<GridLayoutGroup>();
+            grid.cellSize = new Vector2(cellWidth, cellHeight);
+            grid.spacing = new Vector2(8f, 8f);
+            grid.constraint = GridLayoutGroup.Constraint.FixedColumnCount;
+            grid.constraintCount = Mathf.Max(1, columns);
+
+            LayoutElement element = row.GetComponent<LayoutElement>();
+            int resolvedRows = Mathf.Max(1, rows);
+            float resolvedHeight = resolvedRows * cellHeight + Mathf.Max(0, resolvedRows - 1) * grid.spacing.y;
+            element.preferredHeight = resolvedHeight;
+            element.minHeight = resolvedHeight;
+            return row;
+        }
+
+        private static RectTransform CreateSectionCard(
+            Transform parent,
+            string name,
+            Color color,
+            int paddingLeft,
+            int paddingTop,
+            float spacing,
+            float preferredHeight = 0f,
+            float minHeight = 0f,
+            float flexibleHeight = 0f)
+        {
+            RectTransform root = new GameObject(
+                name,
+                typeof(RectTransform),
+                typeof(Image),
+                typeof(VerticalLayoutGroup),
+                typeof(LayoutElement)).GetComponent<RectTransform>();
+            root.SetParent(parent, false);
+
+            Image background = root.GetComponent<Image>();
+            background.color = color;
+
+            VerticalLayoutGroup layout = root.GetComponent<VerticalLayoutGroup>();
+            layout.padding = new RectOffset(paddingLeft, paddingLeft, paddingTop, paddingTop);
+            layout.spacing = spacing;
+            layout.childControlWidth = true;
+            layout.childControlHeight = true;
+            layout.childForceExpandWidth = true;
+            layout.childForceExpandHeight = false;
+
+            LayoutElement element = root.GetComponent<LayoutElement>();
+            if (preferredHeight > 0f)
+            {
+                element.preferredHeight = preferredHeight;
+            }
+
+            if (minHeight > 0f)
+            {
+                element.minHeight = minHeight;
+            }
+
+            element.flexibleHeight = flexibleHeight;
+            return root;
+        }
+
         private static RectTransform CreateVerticalList(Transform parent, string name)
         {
             RectTransform root = new GameObject(name, typeof(RectTransform), typeof(VerticalLayoutGroup), typeof(LayoutElement)).GetComponent<RectTransform>();
@@ -1673,7 +1787,15 @@ namespace DesktopAI
 
         private static Button CreateSessionButton(Transform parent, string text)
         {
-            return CreateSimpleButton(parent, text, 180f, 48f);
+            Button button = CreateSimpleButton(parent, text, 180f, 48f);
+            TextMeshProUGUI label = button.GetComponentInChildren<TextMeshProUGUI>();
+            if (label != null)
+            {
+                label.alignment = TextAlignmentOptions.MidlineLeft;
+                label.fontSize = 16f;
+            }
+
+            return button;
         }
 
         private static Button CreateSimpleButton(Transform parent, string text, float width, float height)
