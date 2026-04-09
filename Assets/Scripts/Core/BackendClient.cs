@@ -3167,7 +3167,8 @@ namespace DesktopAI
             bool requestedQqMusic = normalizedRequest.Contains("qq音乐") || normalizedRequest.Contains("qqmusic");
             if (requestedQqMusic)
             {
-                return candidate.Contains("qqmusic");
+                return candidate.Contains("qqmusic") ||
+                       candidate.Contains("qq音乐");
             }
 
             bool requestedQq = string.Equals(normalizedRequest, "qq", StringComparison.OrdinalIgnoreCase) ||
