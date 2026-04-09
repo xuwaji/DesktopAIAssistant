@@ -194,7 +194,7 @@ namespace DesktopAI
             horizontalLayout.childControlWidth = true;
             horizontalLayout.childControlHeight = true;
 
-            GameObject sidebar = CreatePanelSection(root.transform, "Sidebar", new Color(0.08f, 0.1f, 0.16f, 0.94f), 352f);
+            GameObject sidebar = CreatePanelSection(root.transform, "Sidebar", new Color(0.08f, 0.1f, 0.16f, 0.94f), 320f);
             GameObject content = CreatePanelSection(root.transform, "Content", new Color(0.08f, 0.09f, 0.14f, 0.94f), 0f);
 
             BuildSidebar(sidebar.transform as RectTransform);
@@ -295,7 +295,7 @@ namespace DesktopAI
                 16,
                 10f);
             CreateLabel(modeCard, "模式切换", 20f, FontStyles.Bold);
-            RectTransform modeContainer = CreateGridButtonRow(modeCard, "ModeButtons", 3, 96f, 42f, 1);
+            RectTransform modeContainer = CreateGridButtonRow(modeCard, "ModeButtons", 3, 76f, 42f, 1);
             CreateModeButton(modeContainer, "陪伴", SessionModes.Companion);
             CreateModeButton(modeContainer, "聊天", SessionModes.Chat);
             CreateModeButton(modeContainer, "编程", SessionModes.Coding);
@@ -319,7 +319,7 @@ namespace DesktopAI
                 16,
                 10f);
             CreateLabel(actionsCard, "快捷操作", 20f, FontStyles.Bold);
-            RectTransform actions = CreateGridButtonRow(actionsCard, "ActionButtons", 2, 148f, 40f, 3);
+            RectTransform actions = CreateGridButtonRow(actionsCard, "ActionButtons", 2, 122f, 40f, 3);
             newConversationButton = CreateActionButton(actions, "新建对话", async () => await controller.StartNewConversationAsync());
             returnCurrentButton = CreateActionButton(actions, "回到当前", async () => await controller.ReturnToCurrentConversationAsync());
             CreateActionButton(actions, "完整历史", async () => await controller.OpenControlSurfaceAsync("history"));
@@ -364,7 +364,7 @@ namespace DesktopAI
             CreateLabel(composerCard, "输入与操作", 20f, FontStyles.Bold);
             inputField = CreateInputField(composerCard, "和爱莉聊聊，或说“打开历史 / 切到编程模式”");
 
-            RectTransform buttonRow = CreateGridButtonRow(composerCard, "InputButtons", 3, 160f, 44f, 1);
+            RectTransform buttonRow = CreateGridButtonRow(composerCard, "InputButtons", 3, 128f, 44f, 1);
             recordButton = CreateActionButton(buttonRow, "开始录音", async () => await controller.ToggleRecordingFromShellAsync());
             sendButton = CreateActionButton(buttonRow, "发送", async () =>
             {
@@ -1413,10 +1413,14 @@ namespace DesktopAI
             label.fontSize = fontSize;
             label.color = Color.white;
             label.fontStyle = fontStyle;
-            label.enableWordWrapping = true;
+            label.enableWordWrapping = false;
+            label.overflowMode = TextOverflowModes.Ellipsis;
+            label.alignment = TextAlignmentOptions.Left;
             label.raycastTarget = false;
             LayoutElement layoutElement = labelObject.GetComponent<LayoutElement>();
-            layoutElement.preferredHeight = fontSize >= 24f ? 36f : 28f;
+            float resolvedHeight = Mathf.Ceil(Mathf.Max(fontSize * 1.8f, fontSize + 16f));
+            layoutElement.minHeight = resolvedHeight;
+            layoutElement.preferredHeight = resolvedHeight;
             return label;
         }
 
