@@ -3167,8 +3167,7 @@ namespace DesktopAI
             bool requestedQqMusic = normalizedRequest.Contains("qq音乐") || normalizedRequest.Contains("qqmusic");
             if (requestedQqMusic)
             {
-                return candidate.Contains("qqmusic") ||
-                       candidate.Contains("qq音乐");
+                return CandidateContainsKnownAlias(candidate, "QQMusic", "QQ音乐", "腾讯音乐", "QQ Music");
             }
 
             bool requestedQq = string.Equals(normalizedRequest, "qq", StringComparison.OrdinalIgnoreCase) ||
@@ -3183,10 +3182,37 @@ namespace DesktopAI
                                        normalizedRequest.Contains("neteasecloudmusic");
             if (requestedCloudMusic)
             {
-                return candidate.Contains("cloudmusic") || candidate.Contains("netease");
+                return CandidateContainsKnownAlias(
+                    candidate,
+                    "CloudMusic",
+                    "NetEase Cloud Music",
+                    "NeteaseCloudMusic",
+                    "网易云音乐",
+                    "网易云",
+                    "云音乐");
             }
 
             return true;
+        }
+
+        private static bool CandidateContainsKnownAlias(string candidate, params string[] aliases)
+        {
+            if (string.IsNullOrWhiteSpace(candidate) || aliases == null || aliases.Length == 0)
+            {
+                return false;
+            }
+
+            for (int index = 0; index < aliases.Length; index++)
+            {
+                string compactAlias = CompactApplicationToken(aliases[index]);
+                if (!string.IsNullOrWhiteSpace(compactAlias) &&
+                    candidate.Contains(compactAlias, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         private static bool LooksLikeExplicitShellTarget(string target)
