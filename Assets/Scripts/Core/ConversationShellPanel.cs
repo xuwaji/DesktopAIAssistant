@@ -19,7 +19,15 @@ namespace DesktopAI
 
         private MainSceneController controller;
         private RectTransform panelRoot;
+        private RectTransform sidebarSection;
+        private RectTransform contentSection;
+        private RectTransform modeCard;
+        private RectTransform actionsCard;
+        private RectTransform composerCard;
         private CanvasGroup canvasGroup;
+        private GridLayoutGroup modeButtonGrid;
+        private GridLayoutGroup actionsButtonGrid;
+        private GridLayoutGroup composerButtonGrid;
         private TextMeshProUGUI statusLabel;
         private TextMeshProUGUI threadLabel;
         private TextMeshProUGUI modeLabel;
@@ -196,9 +204,11 @@ namespace DesktopAI
 
             GameObject sidebar = CreatePanelSection(root.transform, "Sidebar", new Color(0.08f, 0.1f, 0.16f, 0.94f), 320f);
             GameObject content = CreatePanelSection(root.transform, "Content", new Color(0.08f, 0.09f, 0.14f, 0.94f), 0f);
+            sidebarSection = sidebar.GetComponent<RectTransform>();
+            contentSection = content.GetComponent<RectTransform>();
 
-            BuildSidebar(sidebar.transform as RectTransform);
-            BuildContent(content.transform as RectTransform);
+            BuildSidebar(sidebarSection);
+            BuildContent(contentSection);
             preferredEditorOverlayRoot = CreatePreferredEditorOverlayRoot(panelRoot);
             preferredEditorDropdownBackdrop = CreatePreferredEditorDropdownBackdrop(preferredEditorOverlayRoot);
             preferredEditorDropdownContainer = CreatePreferredEditorDropdown(preferredEditorOverlayRoot);
@@ -287,7 +297,7 @@ namespace DesktopAI
             threadLabel.overflowMode = TextOverflowModes.Overflow;
             modelLabel = CreateAutoHeightLabel(overviewCard, "模型：-", 16f, FontStyles.Normal, 26f);
 
-            RectTransform modeCard = CreateSectionCard(
+            modeCard = CreateSectionCard(
                 parent,
                 "ModeCard",
                 new Color(0.09f, 0.11f, 0.18f, 0.94f),
@@ -296,6 +306,7 @@ namespace DesktopAI
                 10f);
             CreateLabel(modeCard, "模式切换", 20f, FontStyles.Bold);
             RectTransform modeContainer = CreateGridButtonRow(modeCard, "ModeButtons", 3, 76f, 42f, 1);
+            modeButtonGrid = modeContainer.GetComponent<GridLayoutGroup>();
             CreateModeButton(modeContainer, "陪伴", SessionModes.Companion);
             CreateModeButton(modeContainer, "聊天", SessionModes.Chat);
             CreateModeButton(modeContainer, "编程", SessionModes.Coding);
@@ -311,7 +322,7 @@ namespace DesktopAI
             preferredEditorLabel = CreateAutoHeightLabel(editorCard, "代码编辑器：自动", 16f, FontStyles.Normal, 26f);
             preferredEditorSelectorButton = CreatePreferredEditorSelector(editorCard);
 
-            RectTransform actionsCard = CreateSectionCard(
+            actionsCard = CreateSectionCard(
                 parent,
                 "ActionsCard",
                 new Color(0.09f, 0.11f, 0.18f, 0.94f),
@@ -320,6 +331,7 @@ namespace DesktopAI
                 10f);
             CreateLabel(actionsCard, "快捷操作", 20f, FontStyles.Bold);
             RectTransform actions = CreateGridButtonRow(actionsCard, "ActionButtons", 2, 122f, 40f, 3);
+            actionsButtonGrid = actions.GetComponent<GridLayoutGroup>();
             newConversationButton = CreateActionButton(actions, "新建对话", async () => await controller.StartNewConversationAsync());
             returnCurrentButton = CreateActionButton(actions, "回到当前", async () => await controller.ReturnToCurrentConversationAsync());
             CreateActionButton(actions, "完整历史", async () => await controller.OpenControlSurfaceAsync("history"));
@@ -354,7 +366,7 @@ namespace DesktopAI
             CreateLabel(conversationCard, "当前对话", 28f, FontStyles.Bold);
             conversationText = CreateConversationDisplay(conversationCard);
 
-            RectTransform composerCard = CreateSectionCard(
+            composerCard = CreateSectionCard(
                 parent,
                 "ComposerCard",
                 new Color(0.09f, 0.1f, 0.16f, 0.96f),
@@ -365,6 +377,7 @@ namespace DesktopAI
             inputField = CreateInputField(composerCard, "和爱莉聊聊，或说“打开历史 / 切到编程模式”");
 
             RectTransform buttonRow = CreateGridButtonRow(composerCard, "InputButtons", 3, 128f, 44f, 1);
+            composerButtonGrid = buttonRow.GetComponent<GridLayoutGroup>();
             recordButton = CreateActionButton(buttonRow, "开始录音", async () => await controller.ToggleRecordingFromShellAsync());
             sendButton = CreateActionButton(buttonRow, "发送", async () =>
             {
@@ -454,6 +467,8 @@ namespace DesktopAI
                 colors.pressedColor = new Color(0.86f, 0.87f, 0.91f, 1f);
                 preferredEditorSelectorButton.colors = colors;
             }
+
+            layoutDirty |= ApplyResponsiveLayout();
 
             if (preferredEditorDropdownExpanded)
             {
@@ -1721,6 +1736,162 @@ namespace DesktopAI
             return changed;
         }
 
+        private bool ApplyResponsiveLayout()
+        {
+            if (panelRoot == null)
+            {
+                return false;
+            }
+
+            bool changed = false;
+            HorizontalLayoutGroup rootLayout = panelRoot.GetComponent<HorizontalLayoutGroup>();
+            if (rootLayout == null)
+            {
+                return false;
+            }
+
+            float availablePanelWidth = Mathf.Max(
+                640f,
+                panelRoot.rect.width - rootLayout.padding.left - rootLayout.padding.right);
+            float sidebarWidth = Mathf.Clamp(availablePanelWidth * 0.28f, 272f, 336f);
+
+            changed |= SetFixedWidth(sidebarSection, sidebarWidth);
+            changed |= SetMinimumWidth(contentSection, Mathf.Max(380f, availablePanelWidth - sidebarWidth - rootLayout.spacing));
+
+            changed |= UpdateResponsiveGrid(modeButtonGrid, modeCard, 3, 42f, 64f, 96f);
+            changed |= UpdateResponsiveGrid(actionsButtonGrid, actionsCard, 2, 40f, 108f, 160f);
+            changed |= UpdateResponsiveGrid(composerButtonGrid, composerCard, 3, 44f, 112f, 168f);
+
+            if (!changed)
+            {
+                return false;
+            }
+
+            Canvas.ForceUpdateCanvases();
+            LayoutRebuilder.ForceRebuildLayoutImmediate(panelRoot);
+            return true;
+        }
+
+        private static bool UpdateResponsiveGrid(
+            GridLayoutGroup grid,
+            RectTransform card,
+            int maxColumns,
+            float cellHeight,
+            float minCellWidth,
+            float maxCellWidth)
+        {
+            if (grid == null || card == null)
+            {
+                return false;
+            }
+
+            float availableWidth = GetInnerWidth(card);
+            if (availableWidth <= 1f)
+            {
+                return false;
+            }
+
+            int itemCount = grid.transform.childCount;
+            if (itemCount <= 0)
+            {
+                return false;
+            }
+
+            int columns = Mathf.Max(1, Mathf.Min(maxColumns, itemCount));
+            float cellWidth = availableWidth;
+            for (int candidate = columns; candidate >= 1; candidate--)
+            {
+                float candidateWidth = (availableWidth - grid.spacing.x * Mathf.Max(0, candidate - 1)) / candidate;
+                if (candidateWidth >= minCellWidth || candidate == 1)
+                {
+                    columns = candidate;
+                    cellWidth = candidateWidth;
+                    break;
+                }
+            }
+
+            cellWidth = Mathf.Clamp(Mathf.Floor(cellWidth), minCellWidth, maxCellWidth);
+            int rows = Mathf.CeilToInt(itemCount / (float)columns);
+            float preferredHeight = rows * cellHeight + Mathf.Max(0, rows - 1) * grid.spacing.y;
+
+            bool changed = grid.constraintCount != columns ||
+                           Mathf.Abs(grid.cellSize.x - cellWidth) > 0.5f ||
+                           Mathf.Abs(grid.cellSize.y - cellHeight) > 0.5f;
+
+            grid.constraint = GridLayoutGroup.Constraint.FixedColumnCount;
+            grid.constraintCount = columns;
+            grid.cellSize = new Vector2(cellWidth, cellHeight);
+
+            LayoutElement element = grid.GetComponent<LayoutElement>();
+            if (element != null)
+            {
+                changed |= Mathf.Abs(element.preferredHeight - preferredHeight) > 0.5f ||
+                           Mathf.Abs(element.minHeight - preferredHeight) > 0.5f;
+                element.preferredHeight = preferredHeight;
+                element.minHeight = preferredHeight;
+            }
+
+            return changed;
+        }
+
+        private static float GetInnerWidth(RectTransform rect)
+        {
+            if (rect == null)
+            {
+                return 0f;
+            }
+
+            float width = rect.rect.width;
+            HorizontalOrVerticalLayoutGroup layout = rect.GetComponent<HorizontalOrVerticalLayoutGroup>();
+            if (layout != null)
+            {
+                width -= layout.padding.left + layout.padding.right;
+            }
+
+            return Mathf.Max(0f, width);
+        }
+
+        private static bool SetFixedWidth(RectTransform rect, float width)
+        {
+            if (rect == null)
+            {
+                return false;
+            }
+
+            LayoutElement element = rect.GetComponent<LayoutElement>();
+            if (element == null)
+            {
+                return false;
+            }
+
+            bool changed = Mathf.Abs(element.preferredWidth - width) > 0.5f ||
+                           Mathf.Abs(element.minWidth - width) > 0.5f ||
+                           Mathf.Abs(element.flexibleWidth) > 0.01f;
+            element.preferredWidth = width;
+            element.minWidth = width;
+            element.flexibleWidth = 0f;
+            return changed;
+        }
+
+        private static bool SetMinimumWidth(RectTransform rect, float width)
+        {
+            if (rect == null)
+            {
+                return false;
+            }
+
+            LayoutElement element = rect.GetComponent<LayoutElement>();
+            if (element == null)
+            {
+                return false;
+            }
+
+            bool changed = Mathf.Abs(element.minWidth - width) > 0.5f || Mathf.Abs(element.flexibleWidth - 1f) > 0.01f;
+            element.minWidth = width;
+            element.flexibleWidth = 1f;
+            return changed;
+        }
+
         private static void CreateSpacer(Transform parent, float height)
         {
             RectTransform spacer = new GameObject("Spacer", typeof(RectTransform), typeof(LayoutElement)).GetComponent<RectTransform>();
@@ -1829,8 +2000,12 @@ namespace DesktopAI
             label.text = text;
             label.alignment = TextAlignmentOptions.Center;
             label.fontSize = 18f;
+            label.enableAutoSizing = true;
+            label.fontSizeMin = 12f;
+            label.fontSizeMax = 18f;
             label.color = Color.white;
             label.enableWordWrapping = true;
+            label.overflowMode = TextOverflowModes.Ellipsis;
             label.raycastTarget = false;
             return button;
         }
