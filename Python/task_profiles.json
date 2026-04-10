@@ -1,0 +1,20 @@
+{
+  "current_task_profile_id": "balanced",
+  "profiles": [
+    {
+      "id": "balanced",
+      "name": "默认任务",
+      "description": "通用聊天、陪伴和编程协作的默认任务路由。",
+      "default_chat_model_id": "qwen-flash",
+      "default_agent_model_id": "qwen-plus",
+      "default_coding_model_id": "qwen-plus",
+      "routing_overrides": {
+        "companion": "qwen-flash",
+        "chat": "qwen-flash",
+        "agent": "qwen-plus",
+        "coding": "qwen-plus"
+      },
+      "tool_policy": "open/search/folder/url 可直接执行，command 必须走确认队列。"
+    }
+  ]
+}

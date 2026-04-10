@@ -214,6 +214,11 @@ class ConversationSessionSummary:
     mode: str = "chat"
     is_current: bool = False
     avatar_preset_id: str = ""
+    character_profile_id: str = ""
+    task_profile_id: str = ""
+    bundle_id: str = ""
+    voice_profile_id: str = ""
+    session_model_overrides: Dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -228,6 +233,11 @@ class ConversationSessionSummary:
             "mode": self.mode,
             "is_current": self.is_current,
             "avatar_preset_id": self.avatar_preset_id,
+            "character_profile_id": self.character_profile_id,
+            "task_profile_id": self.task_profile_id,
+            "bundle_id": self.bundle_id,
+            "voice_profile_id": self.voice_profile_id,
+            "session_model_overrides": dict(self.session_model_overrides),
         }
 
 
@@ -1531,6 +1541,13 @@ class RuntimeStore:
         display_title = str(metadata.get("display_title", "") or "").strip()
         mode = str(metadata.get("mode", "chat") or "chat").strip().lower() or "chat"
         avatar_preset_id = str(metadata.get("avatar_preset_id", "") or "").strip()
+        character_profile_id = str(metadata.get("character_profile_id", "") or "").strip()
+        task_profile_id = str(metadata.get("task_profile_id", "") or "").strip()
+        bundle_id = str(metadata.get("bundle_id", "") or "").strip()
+        voice_profile_id = str(metadata.get("voice_profile_id", "") or "").strip()
+        session_model_overrides = metadata.get("session_model_overrides")
+        if not isinstance(session_model_overrides, dict):
+            session_model_overrides = {}
         is_current = bool(metadata.get("is_current", False))
         last_preview = build_message_preview(row["last_message_content"])
         if not display_title:
@@ -1548,6 +1565,15 @@ class RuntimeStore:
             mode=mode,
             is_current=is_current,
             avatar_preset_id=avatar_preset_id,
+            character_profile_id=character_profile_id,
+            task_profile_id=task_profile_id,
+            bundle_id=bundle_id,
+            voice_profile_id=voice_profile_id,
+            session_model_overrides={
+                str(key or "").strip(): str(value or "").strip()
+                for key, value in session_model_overrides.items()
+                if str(key or "").strip()
+            },
         )
 
     def _conversation_history_message_from_row(self, row: sqlite3.Row) -> ConversationHistoryMessage:

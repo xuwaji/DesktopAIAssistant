@@ -1,0 +1,16 @@
+{
+  "current_bundle_id": "elysia-balanced",
+  "bundles": [
+    {
+      "id": "elysia-balanced",
+      "name": "爱莉希雅默认配套",
+      "character_profile_id": "elysia-main",
+      "task_profile_id": "balanced",
+      "description": "默认人物与默认任务的组合。",
+      "tags": [
+        "default",
+        "starter"
+      ]
+    }
+  ]
+}

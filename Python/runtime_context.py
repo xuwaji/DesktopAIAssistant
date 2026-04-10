@@ -147,6 +147,10 @@ class DesktopRuntimeContext:
             "current_thread_id": "",
             "current_mode": "chat",
             "current_avatar_preset_id": "",
+            "current_character_profile_id": "",
+            "current_task_profile_id": "",
+            "current_bundle_id": "",
+            "current_voice_profile_id": "",
             "active_panel": "conversation",
             "selected_settings_section": "",
             "expanded_task_id": "",
@@ -187,6 +191,11 @@ class DesktopRuntimeContext:
         mode: Optional[str] = None,
         avatar_preset_id: Optional[str] = None,
         display_title: Optional[str] = None,
+        character_profile_id: Optional[str] = None,
+        task_profile_id: Optional[str] = None,
+        bundle_id: Optional[str] = None,
+        voice_profile_id: Optional[str] = None,
+        session_model_overrides: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         normalized_thread_id = str(thread_id or "").strip()
         if not normalized_thread_id:
@@ -201,6 +210,20 @@ class DesktopRuntimeContext:
                 metadata_updates["avatar_preset_id"] = str(avatar_preset_id or "").strip()
             if display_title is not None:
                 metadata_updates["display_title"] = str(display_title or "").strip()
+            if character_profile_id is not None:
+                metadata_updates["character_profile_id"] = str(character_profile_id or "").strip()
+            if task_profile_id is not None:
+                metadata_updates["task_profile_id"] = str(task_profile_id or "").strip()
+            if bundle_id is not None:
+                metadata_updates["bundle_id"] = str(bundle_id or "").strip()
+            if voice_profile_id is not None:
+                metadata_updates["voice_profile_id"] = str(voice_profile_id or "").strip()
+            if session_model_overrides is not None:
+                metadata_updates["session_model_overrides"] = {
+                    str(key or "").strip(): str(value or "").strip()
+                    for key, value in dict(session_model_overrides).items()
+                    if str(key or "").strip()
+                }
 
             self.store.ensure_session(normalized_thread_id, metadata=metadata_updates)
             self.store.update_session_metadata(normalized_thread_id, metadata_updates)
@@ -210,6 +233,14 @@ class DesktopRuntimeContext:
                 state_updates["current_mode"] = metadata_updates["mode"]
             if avatar_preset_id is not None:
                 state_updates["current_avatar_preset_id"] = metadata_updates["avatar_preset_id"]
+            if character_profile_id is not None:
+                state_updates["current_character_profile_id"] = metadata_updates["character_profile_id"]
+            if task_profile_id is not None:
+                state_updates["current_task_profile_id"] = metadata_updates["task_profile_id"]
+            if bundle_id is not None:
+                state_updates["current_bundle_id"] = metadata_updates["bundle_id"]
+            if voice_profile_id is not None:
+                state_updates["current_voice_profile_id"] = metadata_updates["voice_profile_id"]
             self.update_control_panel_state(state_updates)
             return self.get_conversation_session(normalized_thread_id)
         except Exception:

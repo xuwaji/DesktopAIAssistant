@@ -140,6 +140,7 @@ dotnet build .\ControlHost\DesktopAIAssistant.ControlHost.csproj
 
 - `ControlHost` 目标框架为 `net8.0-windows`
 - 单独运行 `ControlHost` 时，请确认它的 Runtime API 地址与实际后端端口一致
+- 远端后端优先推荐通过 `--base-url`、`DESKTOP_AI_CONTROLHOST_BASE_URL` 或 `ControlHost/runtime_client.json` 配置连接地址
 
 ## Python Runtime 说明
 

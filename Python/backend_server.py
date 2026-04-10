@@ -74,6 +74,9 @@ import uvicorn  # 导入模块 uvicorn
 ROOT_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT_DIR / "backend_config.json"
 AVATAR_PRESETS_PATH = ROOT_DIR / "avatar_presets.json"
+CHARACTER_PROFILES_PATH = ROOT_DIR / "character_profiles.json"
+TASK_PROFILES_PATH = ROOT_DIR / "task_profiles.json"
+BUNDLES_PATH = ROOT_DIR / "bundles.json"
 APP_SETTINGS_PATH = ROOT_DIR.parent / "settings.json"
 MAX_REQUEST_SIZE_BYTES = 25 * 1024 * 1024
 VALID_SESSION_MODES = set(MODE_SKILL_VALID_SESSION_MODES)
@@ -914,6 +917,413 @@ def resolve_default_profile_id(requested_profile_id: str, fallback_profile_id: s
     return next(iter(CHAT_PROFILES.keys())) if CHAT_PROFILES else ""
 
 
+def _save_json_state(path: Path, payload: Dict[str, Any]) -> Dict[str, Any]:
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return payload
+
+
+def _normalize_text_list(value: Any) -> List[str]:
+    if isinstance(value, list):
+        candidates = value
+    elif isinstance(value, str):
+        candidates = value.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    else:
+        candidates = []
+
+    resolved: List[str] = []
+    for item in candidates:
+        normalized = str(item or "").strip()
+        if normalized:
+            resolved.append(normalized)
+    return resolved
+
+
+def _normalize_string_dict(value: Any) -> Dict[str, str]:
+    if not isinstance(value, dict):
+        return {}
+    return {
+        str(key or "").strip(): str(item or "").strip()
+        for key, item in value.items()
+        if str(key or "").strip()
+    }
+
+
+def ensure_character_profiles_file_exists() -> None:
+    if CHARACTER_PROFILES_PATH.exists():
+        return
+
+    default_avatar_preset_id = ""
+    if isinstance(globals().get("AVATAR_PRESET_STATE"), dict):
+        presets = globals()["AVATAR_PRESET_STATE"].get("presets") or []
+        if isinstance(presets, list) and presets:
+            default_avatar_preset_id = str(presets[0].get("id", "") or "").strip()
+
+    template = {
+        "current_character_profile_id": "elysia-main",
+        "profiles": [
+            {
+                "id": "elysia-main",
+                "name": "爱莉希雅",
+                "identity_prompt": "你是用户的桌面人物助手，名字是爱莉希雅。",
+                "relationship_prompt": "你和用户是长期协作、也会陪伴聊天的搭档关系。",
+                "speech_style_rules": [
+                    "语气自然、温柔、可靠，但不要为了可爱牺牲准确度。",
+                    "先直接回答当前问题，再补充少量关键背景。",
+                ],
+                "forbidden_patterns": [
+                    "不要编造事实。",
+                    "不要输出内部思考或 <think> 标签。",
+                ],
+                "example_dialogues": [
+                    "用户：今天有点乱。助手：那我们先把最急的一件事拎出来，我陪你一点点理顺。",
+                    "用户：帮我看代码。助手：可以，我先抓主问题，再把改动方案给你补齐。",
+                ],
+                "voice_profile_id": str(CONFIG.get('tts_voice', 'aili-main') or 'aili-main').strip() or "aili-main",
+                "avatar_preset_id": default_avatar_preset_id,
+            }
+        ],
+    }
+
+    try:
+        _save_json_state(CHARACTER_PROFILES_PATH, template)
+        logging.warning("Created missing character profile template at %s", CHARACTER_PROFILES_PATH)
+    except Exception as exception:
+        logging.warning("Failed to create character profile template at %s: %s", CHARACTER_PROFILES_PATH, exception)
+
+
+def ensure_task_profiles_file_exists() -> None:
+    if TASK_PROFILES_PATH.exists():
+        return
+
+    default_chat_model_id = str(DEFAULT_CHAT_PROFILE_ID or "").strip()
+    default_agent_model_id = str(DEFAULT_AGENT_CHAT_PROFILE_ID or default_chat_model_id).strip()
+    default_coding_model_id = default_agent_model_id or default_chat_model_id
+    template = {
+        "current_task_profile_id": "balanced",
+        "profiles": [
+            {
+                "id": "balanced",
+                "name": "默认任务",
+                "description": "通用聊天、陪伴和编程协作的默认任务路由。",
+                "default_chat_model_id": default_chat_model_id,
+                "default_agent_model_id": default_agent_model_id,
+                "default_coding_model_id": default_coding_model_id,
+                "routing_overrides": {
+                    "companion": default_chat_model_id,
+                    "chat": default_chat_model_id,
+                    "agent": default_agent_model_id,
+                    "coding": default_coding_model_id,
+                },
+                "tool_policy": "open/search/folder/url 可直接执行，command 必须走确认队列。",
+            }
+        ],
+    }
+
+    try:
+        _save_json_state(TASK_PROFILES_PATH, template)
+        logging.warning("Created missing task profile template at %s", TASK_PROFILES_PATH)
+    except Exception as exception:
+        logging.warning("Failed to create task profile template at %s: %s", TASK_PROFILES_PATH, exception)
+
+
+def ensure_bundle_profiles_file_exists() -> None:
+    if BUNDLES_PATH.exists():
+        return
+
+    default_character_profile_id = ""
+    if isinstance(globals().get("CHARACTER_PROFILE_STATE"), dict):
+        default_character_profile_id = str(globals()["CHARACTER_PROFILE_STATE"].get("current_character_profile_id", "") or "").strip()
+    default_task_profile_id = ""
+    if isinstance(globals().get("TASK_PROFILE_STATE"), dict):
+        default_task_profile_id = str(globals()["TASK_PROFILE_STATE"].get("current_task_profile_id", "") or "").strip()
+
+    template = {
+        "current_bundle_id": "elysia-balanced",
+        "bundles": [
+            {
+                "id": "elysia-balanced",
+                "name": "爱莉希雅默认配套",
+                "character_profile_id": default_character_profile_id or "elysia-main",
+                "task_profile_id": default_task_profile_id or "balanced",
+                "description": "默认人物与默认任务的组合。",
+                "tags": ["default", "starter"],
+            }
+        ],
+    }
+
+    try:
+        _save_json_state(BUNDLES_PATH, template)
+        logging.warning("Created missing bundle template at %s", BUNDLES_PATH)
+    except Exception as exception:
+        logging.warning("Failed to create bundle template at %s: %s", BUNDLES_PATH, exception)
+
+
+def load_character_profiles() -> Dict[str, Any]:
+    ensure_character_profiles_file_exists()
+    try:
+        payload = json.loads(CHARACTER_PROFILES_PATH.read_text(encoding="utf-8"))
+    except Exception as exception:
+        logging.warning("Failed to parse character_profiles.json: %s", exception)
+        payload = {}
+
+    if isinstance(payload, list):
+        raw_profiles = payload
+        current_character_profile_id = ""
+    elif isinstance(payload, dict):
+        raw_profiles = payload.get("profiles")
+        current_character_profile_id = str(payload.get("current_character_profile_id", "") or "").strip()
+    else:
+        raw_profiles = []
+        current_character_profile_id = ""
+
+    profiles: List[Dict[str, Any]] = []
+    seen_ids = set()
+    fallback_voice_profile_id = str(CONFIG.get("tts_voice", "aili-main") or "aili-main").strip() or "aili-main"
+    for index, raw_item in enumerate(raw_profiles or [], start=1):
+        if not isinstance(raw_item, dict):
+            continue
+
+        profile_id = sanitize_identifier(raw_item.get("id") or raw_item.get("name"), f"character-{index}")
+        if profile_id in seen_ids:
+            continue
+        seen_ids.add(profile_id)
+        profiles.append(
+            {
+                "id": profile_id,
+                "name": str(raw_item.get("name", profile_id) or profile_id).strip() or profile_id,
+                "identity_prompt": str(raw_item.get("identity_prompt", "") or "").strip(),
+                "relationship_prompt": str(raw_item.get("relationship_prompt", "") or "").strip(),
+                "speech_style_rules": _normalize_text_list(raw_item.get("speech_style_rules")),
+                "forbidden_patterns": _normalize_text_list(raw_item.get("forbidden_patterns")),
+                "example_dialogues": _normalize_text_list(raw_item.get("example_dialogues")),
+                "voice_profile_id": str(
+                    raw_item.get("voice_profile_id", raw_item.get("tts_voice", fallback_voice_profile_id)) or fallback_voice_profile_id
+                ).strip()
+                or fallback_voice_profile_id,
+                "avatar_preset_id": sanitize_identifier(raw_item.get("avatar_preset_id"), "") if raw_item.get("avatar_preset_id") else "",
+            }
+        )
+
+    if profiles and current_character_profile_id not in {item["id"] for item in profiles}:
+        current_character_profile_id = profiles[0]["id"]
+
+    return {
+        "current_character_profile_id": current_character_profile_id,
+        "profiles": profiles,
+    }
+
+
+def load_task_profiles() -> Dict[str, Any]:
+    ensure_task_profiles_file_exists()
+    try:
+        payload = json.loads(TASK_PROFILES_PATH.read_text(encoding="utf-8"))
+    except Exception as exception:
+        logging.warning("Failed to parse task_profiles.json: %s", exception)
+        payload = {}
+
+    if isinstance(payload, list):
+        raw_profiles = payload
+        current_task_profile_id = ""
+    elif isinstance(payload, dict):
+        raw_profiles = payload.get("profiles")
+        current_task_profile_id = str(payload.get("current_task_profile_id", "") or "").strip()
+    else:
+        raw_profiles = []
+        current_task_profile_id = ""
+
+    default_chat_model_id = str(DEFAULT_CHAT_PROFILE_ID or "").strip()
+    default_agent_model_id = str(DEFAULT_AGENT_CHAT_PROFILE_ID or default_chat_model_id).strip()
+    profiles: List[Dict[str, Any]] = []
+    seen_ids = set()
+    for index, raw_item in enumerate(raw_profiles or [], start=1):
+        if not isinstance(raw_item, dict):
+            continue
+
+        profile_id = sanitize_identifier(raw_item.get("id") or raw_item.get("name"), f"task-{index}")
+        if profile_id in seen_ids:
+            continue
+        seen_ids.add(profile_id)
+        default_coding_model_id = str(
+            raw_item.get("default_coding_model_id", raw_item.get("default_agent_model_id", default_agent_model_id)) or default_agent_model_id
+        ).strip() or default_agent_model_id
+        profiles.append(
+            {
+                "id": profile_id,
+                "name": str(raw_item.get("name", profile_id) or profile_id).strip() or profile_id,
+                "description": str(raw_item.get("description", "") or "").strip(),
+                "default_chat_model_id": sanitize_identifier(raw_item.get("default_chat_model_id"), default_chat_model_id)
+                if raw_item.get("default_chat_model_id")
+                else default_chat_model_id,
+                "default_agent_model_id": sanitize_identifier(raw_item.get("default_agent_model_id"), default_agent_model_id)
+                if raw_item.get("default_agent_model_id")
+                else default_agent_model_id,
+                "default_coding_model_id": sanitize_identifier(default_coding_model_id, default_agent_model_id)
+                if default_coding_model_id
+                else default_agent_model_id,
+                "routing_overrides": _normalize_string_dict(raw_item.get("routing_overrides")),
+                "tool_policy": str(raw_item.get("tool_policy", "") or "").strip(),
+            }
+        )
+
+    if profiles and current_task_profile_id not in {item["id"] for item in profiles}:
+        current_task_profile_id = profiles[0]["id"]
+
+    return {
+        "current_task_profile_id": current_task_profile_id,
+        "profiles": profiles,
+    }
+
+
+def load_bundle_profiles() -> Dict[str, Any]:
+    ensure_bundle_profiles_file_exists()
+    try:
+        payload = json.loads(BUNDLES_PATH.read_text(encoding="utf-8"))
+    except Exception as exception:
+        logging.warning("Failed to parse bundles.json: %s", exception)
+        payload = {}
+
+    if isinstance(payload, list):
+        raw_bundles = payload
+        current_bundle_id = ""
+    elif isinstance(payload, dict):
+        raw_bundles = payload.get("bundles")
+        current_bundle_id = str(payload.get("current_bundle_id", "") or "").strip()
+    else:
+        raw_bundles = []
+        current_bundle_id = ""
+
+    bundles: List[Dict[str, Any]] = []
+    seen_ids = set()
+    for index, raw_item in enumerate(raw_bundles or [], start=1):
+        if not isinstance(raw_item, dict):
+            continue
+
+        bundle_id = sanitize_identifier(raw_item.get("id") or raw_item.get("name"), f"bundle-{index}")
+        if bundle_id in seen_ids:
+            continue
+        seen_ids.add(bundle_id)
+        bundles.append(
+            {
+                "id": bundle_id,
+                "name": str(raw_item.get("name", bundle_id) or bundle_id).strip() or bundle_id,
+                "character_profile_id": sanitize_identifier(raw_item.get("character_profile_id"), "")
+                if raw_item.get("character_profile_id")
+                else "",
+                "task_profile_id": sanitize_identifier(raw_item.get("task_profile_id"), "")
+                if raw_item.get("task_profile_id")
+                else "",
+                "description": str(raw_item.get("description", "") or "").strip(),
+                "tags": _normalize_text_list(raw_item.get("tags")),
+            }
+        )
+
+    if bundles and current_bundle_id not in {item["id"] for item in bundles}:
+        current_bundle_id = bundles[0]["id"]
+
+    return {
+        "current_bundle_id": current_bundle_id,
+        "bundles": bundles,
+    }
+
+
+def save_character_profiles_state(state: Dict[str, Any]) -> Dict[str, Any]:
+    payload = {
+        "current_character_profile_id": str(state.get("current_character_profile_id", "") or "").strip(),
+        "profiles": list(state.get("profiles", []) or []),
+    }
+    return _save_json_state(CHARACTER_PROFILES_PATH, payload)
+
+
+def save_task_profiles_state(state: Dict[str, Any]) -> Dict[str, Any]:
+    payload = {
+        "current_task_profile_id": str(state.get("current_task_profile_id", "") or "").strip(),
+        "profiles": list(state.get("profiles", []) or []),
+    }
+    return _save_json_state(TASK_PROFILES_PATH, payload)
+
+
+def save_bundle_profiles_state(state: Dict[str, Any]) -> Dict[str, Any]:
+    payload = {
+        "current_bundle_id": str(state.get("current_bundle_id", "") or "").strip(),
+        "bundles": list(state.get("bundles", []) or []),
+    }
+    return _save_json_state(BUNDLES_PATH, payload)
+
+
+def serialize_character_profile(profile: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "id": str(profile.get("id", "") or "").strip(),
+        "name": str(profile.get("name", "") or "").strip(),
+        "identity_prompt": str(profile.get("identity_prompt", "") or "").strip(),
+        "relationship_prompt": str(profile.get("relationship_prompt", "") or "").strip(),
+        "speech_style_rules": _normalize_text_list(profile.get("speech_style_rules")),
+        "forbidden_patterns": _normalize_text_list(profile.get("forbidden_patterns")),
+        "example_dialogues": _normalize_text_list(profile.get("example_dialogues")),
+        "voice_profile_id": str(profile.get("voice_profile_id", "") or "").strip(),
+        "avatar_preset_id": str(profile.get("avatar_preset_id", "") or "").strip(),
+    }
+
+
+def serialize_task_profile(profile: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "id": str(profile.get("id", "") or "").strip(),
+        "name": str(profile.get("name", "") or "").strip(),
+        "description": str(profile.get("description", "") or "").strip(),
+        "default_chat_model_id": str(profile.get("default_chat_model_id", "") or "").strip(),
+        "default_agent_model_id": str(profile.get("default_agent_model_id", "") or "").strip(),
+        "default_coding_model_id": str(profile.get("default_coding_model_id", "") or "").strip(),
+        "routing_overrides": _normalize_string_dict(profile.get("routing_overrides")),
+        "tool_policy": str(profile.get("tool_policy", "") or "").strip(),
+    }
+
+
+def serialize_bundle_profile(bundle: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "id": str(bundle.get("id", "") or "").strip(),
+        "name": str(bundle.get("name", "") or "").strip(),
+        "character_profile_id": str(bundle.get("character_profile_id", "") or "").strip(),
+        "task_profile_id": str(bundle.get("task_profile_id", "") or "").strip(),
+        "description": str(bundle.get("description", "") or "").strip(),
+        "tags": _normalize_text_list(bundle.get("tags")),
+    }
+
+
+def list_character_profiles() -> List[Dict[str, Any]]:
+    return [serialize_character_profile(item) for item in CHARACTER_PROFILE_STATE.get("profiles", [])]
+
+
+def find_character_profile(profile_id: Optional[str]) -> Optional[Dict[str, Any]]:
+    normalized_profile_id = sanitize_identifier(profile_id, "") if profile_id else ""
+    for profile in CHARACTER_PROFILE_STATE.get("profiles", []):
+        if str(profile.get("id", "") or "").strip() == normalized_profile_id:
+            return profile
+    return None
+
+
+def list_task_profiles() -> List[Dict[str, Any]]:
+    return [serialize_task_profile(item) for item in TASK_PROFILE_STATE.get("profiles", [])]
+
+
+def find_task_profile(profile_id: Optional[str]) -> Optional[Dict[str, Any]]:
+    normalized_profile_id = sanitize_identifier(profile_id, "") if profile_id else ""
+    for profile in TASK_PROFILE_STATE.get("profiles", []):
+        if str(profile.get("id", "") or "").strip() == normalized_profile_id:
+            return profile
+    return None
+
+
+def list_bundle_profiles() -> List[Dict[str, Any]]:
+    return [serialize_bundle_profile(item) for item in BUNDLE_STATE.get("bundles", [])]
+
+
+def find_bundle_profile(bundle_id: Optional[str]) -> Optional[Dict[str, Any]]:
+    normalized_bundle_id = sanitize_identifier(bundle_id, "") if bundle_id else ""
+    for bundle in BUNDLE_STATE.get("bundles", []):
+        if str(bundle.get("id", "") or "").strip() == normalized_bundle_id:
+            return bundle
+    return None
+
+
 CHAT_PROFILES, DEFAULT_CHAT_PROFILE_ID = load_chat_profiles(CONFIG)
 DEFAULT_AGENT_CHAT_PROFILE_ID = resolve_default_profile_id(
     CONFIG.get("default_agent_chat_profile", ""),
@@ -921,6 +1331,9 @@ DEFAULT_AGENT_CHAT_PROFILE_ID = resolve_default_profile_id(
 )
 AGENT_RUNTIME = DesktopAgentRuntime(CONFIG, CHAT_PROFILES, DEFAULT_AGENT_CHAT_PROFILE_ID)
 AVATAR_PRESET_STATE = load_avatar_presets()
+CHARACTER_PROFILE_STATE = load_character_profiles()
+TASK_PROFILE_STATE = load_task_profiles()
+BUNDLE_STATE = load_bundle_profiles()
 EVENT_HUB = RealtimeEventHub()
 
 
@@ -931,6 +1344,9 @@ def reload_runtime_configuration() -> None:
     global DEFAULT_AGENT_CHAT_PROFILE_ID
     global AGENT_RUNTIME
     global AVATAR_PRESET_STATE
+    global CHARACTER_PROFILE_STATE
+    global TASK_PROFILE_STATE
+    global BUNDLE_STATE
 
     CONFIG = load_config()
     CHAT_PROFILES, DEFAULT_CHAT_PROFILE_ID = load_chat_profiles(CONFIG)
@@ -940,6 +1356,9 @@ def reload_runtime_configuration() -> None:
     )
     AGENT_RUNTIME = DesktopAgentRuntime(CONFIG, CHAT_PROFILES, DEFAULT_AGENT_CHAT_PROFILE_ID)
     AVATAR_PRESET_STATE = load_avatar_presets()
+    CHARACTER_PROFILE_STATE = load_character_profiles()
+    TASK_PROFILE_STATE = load_task_profiles()
+    BUNDLE_STATE = load_bundle_profiles()
     RUNTIME.config = dict(CONFIG)
 
 
@@ -973,7 +1392,182 @@ def find_avatar_preset(preset_id: Optional[str]) -> Optional[Dict[str, Any]]:
     return None
 
 
-def get_current_avatar_preset_id() -> str:
+def list_voice_profiles() -> List[Dict[str, Any]]:
+    voice_profiles = getattr(RUNTIME.tts_service, "voice_profiles", {}) if getattr(RUNTIME, "tts_service", None) is not None else {}
+    if not isinstance(voice_profiles, dict):
+        voice_profiles = {}
+
+    items: List[Dict[str, Any]] = []
+    for voice_id, profile in voice_profiles.items():
+        items.append(
+            {
+                "id": str(voice_id or "").strip(),
+                "name": str(getattr(profile, "name", voice_id) or voice_id).strip() or str(voice_id or "").strip(),
+                "output_format": str(getattr(profile, "output_format", "") or "").strip(),
+                "model_id": str(getattr(profile, "model_id", "") or "").strip(),
+                "speaker_id": str(getattr(profile, "speaker_id", "") or "").strip(),
+                "emotion": str(getattr(profile, "emotion", "") or "").strip(),
+                "speed": getattr(profile, "speed", None),
+            }
+        )
+
+    if not items:
+        fallback_voice_id = str(getattr(RUNTIME.tts_service, "default_voice", CONFIG.get("tts_voice", "")) or "").strip()
+        if fallback_voice_id:
+            items.append({"id": fallback_voice_id, "name": fallback_voice_id, "output_format": CONFIG.get("tts_output_format", "wav")})
+    return items
+
+
+def _resolve_session_summary(thread_id: Optional[str] = None) -> Dict[str, Any]:
+    resolved_thread_id = str(thread_id or "").strip()
+    if not resolved_thread_id:
+        resolved_thread_id = str(RUNTIME.get_control_panel_state().get("current_thread_id", "") or "").strip()
+    if not resolved_thread_id:
+        return {}
+    session = RUNTIME.get_conversation_session(resolved_thread_id)
+    return dict(session or {})
+
+
+def get_current_bundle_id(thread_id: Optional[str] = None) -> str:
+    session = _resolve_session_summary(thread_id)
+    requested_bundle_id = str(session.get("bundle_id", "") or "").strip()
+    bundle = find_bundle_profile(requested_bundle_id)
+    if bundle is not None:
+        return str(bundle.get("id", "") or "").strip()
+
+    state = RUNTIME.get_control_panel_state()
+    requested_bundle_id = str(state.get("current_bundle_id", "") or "").strip()
+    bundle = find_bundle_profile(requested_bundle_id)
+    if bundle is not None:
+        return str(bundle.get("id", "") or "").strip()
+
+    configured_bundle_id = str(BUNDLE_STATE.get("current_bundle_id", "") or "").strip()
+    bundle = find_bundle_profile(configured_bundle_id)
+    if bundle is not None:
+        return str(bundle.get("id", "") or "").strip()
+
+    bundles = BUNDLE_STATE.get("bundles", [])
+    if bundles:
+        return str(bundles[0].get("id", "") or "").strip()
+    return ""
+
+
+def get_current_character_profile(thread_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    session = _resolve_session_summary(thread_id)
+    requested_profile_id = str(session.get("character_profile_id", "") or "").strip()
+    profile = find_character_profile(requested_profile_id)
+    if profile is not None:
+        return profile
+
+    bundle = find_bundle_profile(session.get("bundle_id"))
+    if bundle is not None:
+        profile = find_character_profile(bundle.get("character_profile_id"))
+        if profile is not None:
+            return profile
+
+    state = RUNTIME.get_control_panel_state()
+    requested_profile_id = str(state.get("current_character_profile_id", "") or "").strip()
+    profile = find_character_profile(requested_profile_id)
+    if profile is not None:
+        return profile
+
+    bundle = find_bundle_profile(state.get("current_bundle_id"))
+    if bundle is not None:
+        profile = find_character_profile(bundle.get("character_profile_id"))
+        if profile is not None:
+            return profile
+
+    configured_profile_id = str(CHARACTER_PROFILE_STATE.get("current_character_profile_id", "") or "").strip()
+    profile = find_character_profile(configured_profile_id)
+    if profile is not None:
+        return profile
+
+    profiles = CHARACTER_PROFILE_STATE.get("profiles", [])
+    return profiles[0] if profiles else None
+
+
+def get_current_task_profile(thread_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    session = _resolve_session_summary(thread_id)
+    requested_profile_id = str(session.get("task_profile_id", "") or "").strip()
+    profile = find_task_profile(requested_profile_id)
+    if profile is not None:
+        return profile
+
+    bundle = find_bundle_profile(session.get("bundle_id"))
+    if bundle is not None:
+        profile = find_task_profile(bundle.get("task_profile_id"))
+        if profile is not None:
+            return profile
+
+    state = RUNTIME.get_control_panel_state()
+    requested_profile_id = str(state.get("current_task_profile_id", "") or "").strip()
+    profile = find_task_profile(requested_profile_id)
+    if profile is not None:
+        return profile
+
+    bundle = find_bundle_profile(state.get("current_bundle_id"))
+    if bundle is not None:
+        profile = find_task_profile(bundle.get("task_profile_id"))
+        if profile is not None:
+            return profile
+
+    configured_profile_id = str(TASK_PROFILE_STATE.get("current_task_profile_id", "") or "").strip()
+    profile = find_task_profile(configured_profile_id)
+    if profile is not None:
+        return profile
+
+    profiles = TASK_PROFILE_STATE.get("profiles", [])
+    return profiles[0] if profiles else None
+
+
+def get_current_character_profile_id(thread_id: Optional[str] = None) -> str:
+    profile = get_current_character_profile(thread_id)
+    return str(profile.get("id", "") or "").strip() if profile else ""
+
+
+def get_current_task_profile_id(thread_id: Optional[str] = None) -> str:
+    profile = get_current_task_profile(thread_id)
+    return str(profile.get("id", "") or "").strip() if profile else ""
+
+
+def get_current_voice_profile_id(thread_id: Optional[str] = None) -> str:
+    session = _resolve_session_summary(thread_id)
+    requested_voice_id = str(session.get("voice_profile_id", "") or "").strip()
+    available_voice_ids = {item.get("id", "") for item in list_voice_profiles()}
+    if requested_voice_id and requested_voice_id in available_voice_ids:
+        return requested_voice_id
+
+    character_profile = get_current_character_profile(thread_id)
+    requested_voice_id = str((character_profile or {}).get("voice_profile_id", "") or "").strip()
+    if requested_voice_id and requested_voice_id in available_voice_ids:
+        return requested_voice_id
+
+    state = RUNTIME.get_control_panel_state()
+    requested_voice_id = str(state.get("current_voice_profile_id", "") or "").strip()
+    if requested_voice_id and requested_voice_id in available_voice_ids:
+        return requested_voice_id
+
+    current_avatar_preset = find_avatar_preset(session.get("avatar_preset_id")) or find_avatar_preset(state.get("current_avatar_preset_id"))
+    legacy_voice_id = str((current_avatar_preset or {}).get("tts_voice", "") or "").strip()
+    if legacy_voice_id and legacy_voice_id in available_voice_ids:
+        return legacy_voice_id
+
+    default_voice = str(getattr(RUNTIME.tts_service, "default_voice", CONFIG.get("tts_voice", "")) or "").strip()
+    return default_voice
+
+
+def get_current_avatar_preset_id(thread_id: Optional[str] = None) -> str:
+    session = _resolve_session_summary(thread_id)
+    requested_preset_id = str(session.get("avatar_preset_id", "") or "").strip()
+    preset = find_avatar_preset(requested_preset_id)
+    if preset is not None:
+        return str(preset.get("id", "") or "").strip()
+
+    character_profile = get_current_character_profile(thread_id)
+    preset = find_avatar_preset((character_profile or {}).get("avatar_preset_id"))
+    if preset is not None:
+        return str(preset.get("id", "") or "").strip()
+
     state = RUNTIME.get_control_panel_state()
     requested_preset_id = str(state.get("current_avatar_preset_id", "") or "").strip()
     preset = find_avatar_preset(requested_preset_id)
@@ -991,11 +1585,72 @@ def get_current_avatar_preset_id() -> str:
     return ""
 
 
+def get_session_model_overrides(thread_id: Optional[str] = None) -> Dict[str, str]:
+    session = _resolve_session_summary(thread_id)
+    return _normalize_string_dict(session.get("session_model_overrides"))
+
+
+def resolve_task_model_id(scope: str, thread_id: Optional[str] = None) -> str:
+    normalized_scope = str(scope or "").strip().lower() or "chat"
+    if normalized_scope == "companion":
+        normalized_scope = "chat"
+
+    overrides = get_session_model_overrides(thread_id)
+    override_value = overrides.get(normalized_scope)
+    if override_value:
+        return sanitize_identifier(override_value, "")
+
+    task_profile = get_current_task_profile(thread_id)
+    routing_overrides = _normalize_string_dict((task_profile or {}).get("routing_overrides"))
+    if normalized_scope in routing_overrides and routing_overrides[normalized_scope]:
+        return sanitize_identifier(routing_overrides[normalized_scope], "")
+
+    if task_profile is not None:
+        if normalized_scope == "agent":
+            candidate = str(task_profile.get("default_agent_model_id", "") or "").strip()
+            if candidate:
+                return sanitize_identifier(candidate, DEFAULT_AGENT_CHAT_PROFILE_ID)
+        if normalized_scope == "coding":
+            candidate = str(task_profile.get("default_coding_model_id", "") or "").strip() or str(task_profile.get("default_agent_model_id", "") or "").strip()
+            if candidate:
+                return sanitize_identifier(candidate, DEFAULT_AGENT_CHAT_PROFILE_ID)
+
+        candidate = str(task_profile.get("default_chat_model_id", "") or "").strip()
+        if candidate:
+            return sanitize_identifier(candidate, DEFAULT_CHAT_PROFILE_ID)
+
+    return DEFAULT_AGENT_CHAT_PROFILE_ID if normalized_scope in {"agent", "coding"} else DEFAULT_CHAT_PROFILE_ID
+
+
+def build_routing_state(thread_id: Optional[str] = None) -> Dict[str, Any]:
+    task_profile = get_current_task_profile(thread_id)
+    return {
+        "current_task_profile_id": get_current_task_profile_id(thread_id),
+        "current_bundle_id": get_current_bundle_id(thread_id),
+        "default_chat_model_id": resolve_task_model_id("chat", thread_id),
+        "default_agent_model_id": resolve_task_model_id("agent", thread_id),
+        "default_coding_model_id": resolve_task_model_id("coding", thread_id),
+        "routing_overrides": _normalize_string_dict((task_profile or {}).get("routing_overrides")),
+        "session_model_overrides": get_session_model_overrides(thread_id),
+        "tool_policy": str((task_profile or {}).get("tool_policy", "") or "").strip(),
+        "tts_provider": str(CONFIG.get("tts_provider", "") or "").strip(),
+        "current_voice_profile_id": get_current_voice_profile_id(thread_id),
+    }
+
+
 def get_control_panel_state() -> Dict[str, Any]:
     state = RUNTIME.get_control_panel_state()
     state["current_mode"] = normalize_session_mode(state.get("current_mode"))
     if not state.get("current_avatar_preset_id"):
         state["current_avatar_preset_id"] = get_current_avatar_preset_id()
+    if not state.get("current_character_profile_id"):
+        state["current_character_profile_id"] = get_current_character_profile_id()
+    if not state.get("current_task_profile_id"):
+        state["current_task_profile_id"] = get_current_task_profile_id()
+    if not state.get("current_bundle_id"):
+        state["current_bundle_id"] = get_current_bundle_id()
+    if not state.get("current_voice_profile_id"):
+        state["current_voice_profile_id"] = get_current_voice_profile_id()
     return state
 
 
@@ -1024,6 +1679,11 @@ def get_active_session_summary() -> Optional[Dict[str, Any]]:
         mode=current_session.get("mode") or state.get("current_mode", "chat"),
         avatar_preset_id=current_session.get("avatar_preset_id") or state.get("current_avatar_preset_id", ""),
         display_title=current_session.get("display_title", ""),
+        character_profile_id=current_session.get("character_profile_id") or state.get("current_character_profile_id", ""),
+        task_profile_id=current_session.get("task_profile_id") or state.get("current_task_profile_id", ""),
+        bundle_id=current_session.get("bundle_id") or state.get("current_bundle_id", ""),
+        voice_profile_id=current_session.get("voice_profile_id") or state.get("current_voice_profile_id", ""),
+        session_model_overrides=current_session.get("session_model_overrides") or {},
     )
     return current_session
 
@@ -1038,31 +1698,54 @@ def ensure_active_session_state() -> Dict[str, Any]:
         "current_thread_id": current_session.get("thread_id", ""),
         "current_mode": current_session.get("mode") or state.get("current_mode", "chat"),
         "current_avatar_preset_id": current_session.get("avatar_preset_id") or state.get("current_avatar_preset_id", ""),
+        "current_character_profile_id": current_session.get("character_profile_id") or state.get("current_character_profile_id", ""),
+        "current_task_profile_id": current_session.get("task_profile_id") or state.get("current_task_profile_id", ""),
+        "current_bundle_id": current_session.get("bundle_id") or state.get("current_bundle_id", ""),
+        "current_voice_profile_id": current_session.get("voice_profile_id") or state.get("current_voice_profile_id", ""),
     }
     return update_control_panel_state(update_payload)
 
 
 def start_new_conversation(mode: Optional[str] = None) -> Dict[str, Any]:
-    effective_mode = normalize_session_mode(mode or get_control_panel_state().get("current_mode"))
+    state = get_control_panel_state()
+    effective_mode = normalize_session_mode(mode or state.get("current_mode"))
     current_avatar_preset_id = get_current_avatar_preset_id()
+    current_character_profile_id = get_current_character_profile_id()
+    current_task_profile_id = get_current_task_profile_id()
+    current_bundle_id = get_current_bundle_id()
+    current_voice_profile_id = get_current_voice_profile_id()
     thread_id = ensure_runtime_thread_id(None)
     metadata = {
         "mode": effective_mode,
         "display_title": "新对话",
         "is_current": True,
         "avatar_preset_id": current_avatar_preset_id,
+        "character_profile_id": current_character_profile_id,
+        "task_profile_id": current_task_profile_id,
+        "bundle_id": current_bundle_id,
+        "voice_profile_id": current_voice_profile_id,
+        "session_model_overrides": {},
     }
     RUNTIME.mark_current_session(
         thread_id,
         mode=effective_mode,
         avatar_preset_id=current_avatar_preset_id,
         display_title="新对话",
+        character_profile_id=current_character_profile_id,
+        task_profile_id=current_task_profile_id,
+        bundle_id=current_bundle_id,
+        voice_profile_id=current_voice_profile_id,
+        session_model_overrides={},
     )
     RUNTIME.update_session_metadata(thread_id, metadata)
     return {
         "thread_id": thread_id,
         "mode": effective_mode,
         "avatar_preset_id": current_avatar_preset_id,
+        "character_profile_id": current_character_profile_id,
+        "task_profile_id": current_task_profile_id,
+        "bundle_id": current_bundle_id,
+        "voice_profile_id": current_voice_profile_id,
     }
 
 
@@ -1072,7 +1755,7 @@ def apply_avatar_preset_state(preset_id: str) -> Tuple[Optional[Dict[str, Any]],
         return None, "未知人物预设。"
 
     current_state = get_control_panel_state()
-    updated_state = update_control_panel_state({"current_avatar_preset_id": preset["id"]})
+    updated_state = update_control_panel_state({"current_avatar_preset_id": preset["id"], "current_bundle_id": ""})
     active_thread_id = str(updated_state.get("current_thread_id", "") or "").strip()
     if active_thread_id:
         RUNTIME.update_session_metadata(
@@ -1081,10 +1764,118 @@ def apply_avatar_preset_state(preset_id: str) -> Tuple[Optional[Dict[str, Any]],
                 "avatar_preset_id": preset["id"],
                 "mode": normalize_session_mode(updated_state.get("current_mode")),
                 "is_current": True,
+                "character_profile_id": updated_state.get("current_character_profile_id", ""),
+                "task_profile_id": updated_state.get("current_task_profile_id", ""),
+                "bundle_id": updated_state.get("current_bundle_id", ""),
+                "voice_profile_id": updated_state.get("current_voice_profile_id", ""),
             },
         )
 
     return serialize_avatar_preset(preset), None
+
+
+def _persist_active_profile_state(updated_state: Dict[str, Any], *, clear_session_model_overrides: bool = False) -> None:
+    active_thread_id = str(updated_state.get("current_thread_id", "") or "").strip()
+    if not active_thread_id:
+        return
+
+    metadata: Dict[str, Any] = {
+        "mode": normalize_session_mode(updated_state.get("current_mode")),
+        "avatar_preset_id": updated_state.get("current_avatar_preset_id", ""),
+        "character_profile_id": updated_state.get("current_character_profile_id", ""),
+        "task_profile_id": updated_state.get("current_task_profile_id", ""),
+        "bundle_id": updated_state.get("current_bundle_id", ""),
+        "voice_profile_id": updated_state.get("current_voice_profile_id", ""),
+        "is_current": True,
+    }
+    if clear_session_model_overrides:
+        metadata["session_model_overrides"] = {}
+    RUNTIME.update_session_metadata(active_thread_id, metadata)
+
+
+def apply_character_profile_state(profile_id: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    profile = find_character_profile(profile_id)
+    if profile is None:
+        return None, "未知人物。"
+
+    updates = {
+        "current_character_profile_id": profile["id"],
+        "current_voice_profile_id": profile.get("voice_profile_id", ""),
+        "current_avatar_preset_id": profile.get("avatar_preset_id", ""),
+        "current_bundle_id": "",
+    }
+    updated_state = update_control_panel_state(updates)
+    _persist_active_profile_state(updated_state)
+    return serialize_character_profile(profile), None
+
+
+def apply_task_profile_state(profile_id: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    profile = find_task_profile(profile_id)
+    if profile is None:
+        return None, "未知任务。"
+
+    updated_state = update_control_panel_state({"current_task_profile_id": profile["id"], "current_bundle_id": ""})
+    _persist_active_profile_state(updated_state)
+    return serialize_task_profile(profile), None
+
+
+def apply_bundle_profile_state(bundle_id: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    bundle = find_bundle_profile(bundle_id)
+    if bundle is None:
+        return None, "未知配套包。"
+
+    character_profile = find_character_profile(bundle.get("character_profile_id"))
+    if character_profile is None:
+        return None, "配套包绑定的人物不存在。"
+    task_profile = find_task_profile(bundle.get("task_profile_id"))
+    if task_profile is None:
+        return None, "配套包绑定的任务不存在。"
+
+    updates = {
+        "current_bundle_id": bundle["id"],
+        "current_character_profile_id": character_profile["id"],
+        "current_task_profile_id": task_profile["id"],
+        "current_voice_profile_id": character_profile.get("voice_profile_id", ""),
+        "current_avatar_preset_id": character_profile.get("avatar_preset_id", ""),
+    }
+    updated_state = update_control_panel_state(updates)
+    _persist_active_profile_state(updated_state, clear_session_model_overrides=True)
+    return serialize_bundle_profile(bundle), None
+
+
+def set_current_session_model_override(scope: str, model_id: Optional[str]) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
+    normalized_scope = str(scope or "").strip().lower()
+    if normalized_scope == "companion":
+        normalized_scope = "chat"
+    if normalized_scope not in {"chat", "agent", "coding"}:
+        return None, "scope 必须是 chat / agent / coding。"
+
+    current_state = get_control_panel_state()
+    active_thread_id = str(current_state.get("current_thread_id", "") or "").strip()
+    if not active_thread_id:
+        return None, "当前没有活动会话。"
+
+    overrides = get_session_model_overrides(active_thread_id)
+    normalized_model_id = sanitize_identifier(model_id, "") if model_id else ""
+    if normalized_model_id:
+        overrides[normalized_scope] = normalized_model_id
+    else:
+        overrides.pop(normalized_scope, None)
+
+    RUNTIME.update_session_metadata(
+        active_thread_id,
+        {
+            "session_model_overrides": overrides,
+            "task_profile_id": current_state.get("current_task_profile_id", ""),
+            "bundle_id": current_state.get("current_bundle_id", ""),
+            "character_profile_id": current_state.get("current_character_profile_id", ""),
+            "voice_profile_id": current_state.get("current_voice_profile_id", ""),
+            "avatar_preset_id": current_state.get("current_avatar_preset_id", ""),
+            "mode": normalize_session_mode(current_state.get("current_mode")),
+            "is_current": True,
+        },
+    )
+    return overrides, None
 
 
 class BackendState:
@@ -1226,9 +2017,17 @@ def persist_conversation_turn(
 ) -> None:
     append_conversation_history_turn(profile_id, thread_id, user_message, assistant_message)
     panel_state = get_control_panel_state()
+    existing_session = _resolve_session_summary(thread_id)
     session_metadata = {
         "mode": normalize_session_mode(panel_state.get("current_mode")),
         "avatar_preset_id": str(panel_state.get("current_avatar_preset_id", "") or "").strip(),
+        "character_profile_id": str(
+            panel_state.get("current_character_profile_id", existing_session.get("character_profile_id", "")) or ""
+        ).strip(),
+        "task_profile_id": str(panel_state.get("current_task_profile_id", existing_session.get("task_profile_id", "")) or "").strip(),
+        "bundle_id": str(panel_state.get("current_bundle_id", existing_session.get("bundle_id", "")) or "").strip(),
+        "voice_profile_id": str(panel_state.get("current_voice_profile_id", existing_session.get("voice_profile_id", "")) or "").strip(),
+        "session_model_overrides": get_session_model_overrides(thread_id),
         "is_current": str(panel_state.get("current_thread_id", "") or "").strip() == str(thread_id or "").strip(),
     }
     if metadata:
@@ -1411,6 +2210,16 @@ def parse_tts_request_options(payload: Optional[Dict[str, Any]]) -> Tuple[Option
     return voice, include_tts, response_mode, options
 
 
+def resolve_effective_tts_voice(requested_voice: Optional[str], thread_id: Optional[str] = None) -> str:
+    normalized_voice = str(requested_voice or "").strip()
+    if normalized_voice:
+        return normalized_voice
+    resolved_voice = get_current_voice_profile_id(thread_id)
+    if resolved_voice:
+        return resolved_voice
+    return str(getattr(RUNTIME.tts_service, "default_voice", CONFIG.get("tts_voice", "")) or "").strip()
+
+
 async def synthesize_optional_tts(
     text: str,
     voice: Optional[str],
@@ -1418,10 +2227,11 @@ async def synthesize_optional_tts(
     user_id: Optional[str],
     options: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    effective_voice = resolve_effective_tts_voice(voice, thread_id)
     try:
         result = await RUNTIME.tts_service.synthesize(
             text,
-            voice=voice,
+            voice=effective_voice,
             thread_id=thread_id,
             user_id=user_id,
             options=options,
@@ -1449,7 +2259,7 @@ async def generate_tts_stream_events(
     normalized_text = str(text or "").strip()
     resolved_thread_id = ensure_runtime_thread_id(thread_id)
     stream_segments = split_text_for_streaming(normalized_text)
-    resolved_voice = voice or getattr(RUNTIME.tts_service, "default_voice", "") or ""
+    resolved_voice = resolve_effective_tts_voice(voice, resolved_thread_id)
     resolved_options = dict(options or {})
 
     yield encode_stream_event(
@@ -1476,7 +2286,7 @@ async def generate_tts_stream_events(
         try:
             result = await RUNTIME.tts_service.synthesize(
                 segment,
-                voice=voice,
+                voice=resolved_voice,
                 thread_id=resolved_thread_id,
                 user_id=user_id,
                 options=resolved_options,
@@ -1738,6 +2548,52 @@ def resolve_chat_generation_settings(user_message: str, profile: ChatProfile) ->
     return min(temperature, 0.30), min(max_tokens, 640)
 
 
+def _build_profile_rule_message(title: str, values: List[str]) -> Optional[str]:
+    normalized_values = [str(item or "").strip() for item in values if str(item or "").strip()]
+    if not normalized_values:
+        return None
+    return title + "：\n- " + "\n- ".join(normalized_values)
+
+
+def build_character_system_messages(thread_id: Optional[str] = None) -> List[str]:
+    profile = get_current_character_profile(thread_id)
+    if profile is None:
+        return []
+
+    messages: List[str] = []
+    if str(profile.get("identity_prompt", "") or "").strip():
+        messages.append(f"当前人物身份设定：{str(profile.get('identity_prompt', '') or '').strip()}")
+    if str(profile.get("relationship_prompt", "") or "").strip():
+        messages.append(f"当前人物关系设定：{str(profile.get('relationship_prompt', '') or '').strip()}")
+
+    speech_style_message = _build_profile_rule_message("说话规则", _normalize_text_list(profile.get("speech_style_rules")))
+    if speech_style_message:
+        messages.append(speech_style_message)
+
+    forbidden_message = _build_profile_rule_message("禁忌表达与边界", _normalize_text_list(profile.get("forbidden_patterns")))
+    if forbidden_message:
+        messages.append(forbidden_message)
+
+    example_message = _build_profile_rule_message("参考对话风格", _normalize_text_list(profile.get("example_dialogues")))
+    if example_message:
+        messages.append(example_message)
+
+    return messages
+
+
+def build_task_system_messages(thread_id: Optional[str] = None) -> List[str]:
+    profile = get_current_task_profile(thread_id)
+    if profile is None:
+        return []
+
+    messages: List[str] = []
+    if str(profile.get("description", "") or "").strip():
+        messages.append(f"当前任务设定：{str(profile.get('description', '') or '').strip()}")
+    if str(profile.get("tool_policy", "") or "").strip():
+        messages.append(f"当前工具策略：{str(profile.get('tool_policy', '') or '').strip()}")
+    return messages
+
+
 def build_chat_messages(
     user_message: str,
     profile: ChatProfile,
@@ -1752,6 +2608,10 @@ def build_chat_messages(
     max_messages = resolve_chat_history_turns(user_message) * 2
 
     messages = [{"role": "system", "content": profile.system_prompt or SYSTEM_PROMPT}]
+    for profile_message in build_character_system_messages(thread_id):
+        messages.append({"role": "system", "content": profile_message})
+    for task_message in build_task_system_messages(thread_id):
+        messages.append({"role": "system", "content": task_message})
     request_guidance = build_request_guidance_message(user_message)
     if request_guidance:
         messages.append({"role": "system", "content": request_guidance})
@@ -1827,6 +2687,7 @@ def serialize_chat_profile(profile: ChatProfile) -> Dict[str, Any]:
         "name": profile.name,
         "provider": profile.provider,
         "api_url": profile.api_url,
+        "api_key": profile.api_key,
         "model": profile.model,
         "temperature": profile.temperature,
         "max_tokens": profile.max_tokens,
@@ -1846,8 +2707,27 @@ def serialize_chat_profile(profile: ChatProfile) -> Dict[str, Any]:
 
 
 def get_agent_status(model_id: Optional[str] = None) -> Dict[str, Any]:
-    effective_model_id = model_id or DEFAULT_AGENT_CHAT_PROFILE_ID
+    effective_model_id = model_id or resolve_task_model_id("agent")
     return AGENT_RUNTIME.get_status(model_id=effective_model_id)
+
+
+def resolve_effective_turn_model_id(
+    explicit_model_id: Optional[str],
+    thread_id: Optional[str],
+    turn_context: Optional[Dict[str, Any]],
+) -> str:
+    normalized_explicit_model_id = sanitize_identifier(explicit_model_id, "") if explicit_model_id else ""
+    if normalized_explicit_model_id:
+        return normalized_explicit_model_id
+
+    context = turn_context or {}
+    route_strategy = str(context.get("route_strategy", "") or "").strip().lower()
+    mode = normalize_session_mode(context.get("mode"))
+    if route_strategy == "coding_runtime":
+        return resolve_task_model_id("agent", thread_id)
+    if mode == "coding":
+        return resolve_task_model_id("coding", thread_id)
+    return resolve_task_model_id("chat", thread_id)
 
 
 def build_whisper_load_candidates(requested_model: str) -> List[str]:
@@ -4454,6 +5334,11 @@ def mark_turn_session(thread_id: str, mode: str) -> None:
         thread_id,
         mode=mode,
         avatar_preset_id=current_state.get("current_avatar_preset_id") or get_current_avatar_preset_id(),
+        character_profile_id=current_state.get("current_character_profile_id") or get_current_character_profile_id(),
+        task_profile_id=current_state.get("current_task_profile_id") or get_current_task_profile_id(),
+        bundle_id=current_state.get("current_bundle_id") or get_current_bundle_id(),
+        voice_profile_id=current_state.get("current_voice_profile_id") or get_current_voice_profile_id(),
+        session_model_overrides=get_session_model_overrides(thread_id),
     )
 
 
@@ -4515,20 +5400,21 @@ async def run_direct_chat_turn(
     route_label: str,
     source_label: str,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str], int, Optional[str]]:
+    effective_model_id = resolve_effective_turn_model_id(model_id, thread_id, turn_context)
     response, error, profile, error_code = await chat_with_ai(
         user_message,
-        model_id=model_id,
+        model_id=effective_model_id,
         thread_id=thread_id,
         user_id=user_id,
         extra_system_messages=turn_context.get("extra_system_messages"),
     )
     if error:
-        status = 503 if get_configuration_error(model_id) == error else 500
+        status = 503 if get_configuration_error(effective_model_id) == error else 500
         return None, error, status, error_code
 
     clean_response, parsed_commands = parse_commands(response)
     visible_response = clean_response or "……"
-    resolved_model_id = profile.profile_id if profile else model_id or DEFAULT_CHAT_PROFILE_ID
+    resolved_model_id = profile.profile_id if profile else effective_model_id or DEFAULT_CHAT_PROFILE_ID
     persist_conversation_turn(
         resolved_model_id,
         thread_id,
@@ -4610,7 +5496,7 @@ async def run_chat_light_workflow_turn(
         command_results,
         route_strategy=turn_context.get("route_strategy"),
     )
-    resolved_model_id = model_id or DEFAULT_CHAT_PROFILE_ID
+    resolved_model_id = resolve_effective_turn_model_id(model_id, thread_id, turn_context)
     persist_conversation_turn(
         resolved_model_id,
         thread_id,
@@ -4655,14 +5541,15 @@ async def run_coding_agent_turn(
     route_label: str,
     source_label: str,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str], int, Optional[str]]:
-    agent_status = get_agent_status(model_id=model_id)
+    effective_model_id = resolve_effective_turn_model_id(model_id, thread_id, turn_context)
+    agent_status = get_agent_status(model_id=effective_model_id)
     if not agent_status.get("available", False):
         return None, agent_status.get("reason", "Experimental LangGraph agent is unavailable."), 503, "agent_unavailable"
 
     try:
         result = await AGENT_RUNTIME.run(
             user_message,
-            model_id=model_id,
+            model_id=effective_model_id,
             thread_id=thread_id,
             user_id=user_id,
         )
@@ -4673,7 +5560,7 @@ async def run_coding_agent_turn(
     assistant_response = sanitize_model_response(result.response) or "……"
     resolved_thread_id = ensure_runtime_thread_id(result.thread_id or thread_id)
     persist_conversation_turn(
-        profile_id=result.model_id or model_id or DEFAULT_CHAT_PROFILE_ID,
+        profile_id=result.model_id or effective_model_id or DEFAULT_CHAT_PROFILE_ID,
         thread_id=resolved_thread_id,
         user_message=user_message,
         assistant_message=assistant_response,
@@ -4846,14 +5733,25 @@ def build_panel_bootstrap_payload(session_limit: int = 30, recent_limit: int = 6
     sessions = RUNTIME.list_conversation_sessions(limit=session_limit, offset=0)
     recent_sessions = sessions[: max(1, recent_limit)]
     current_messages = RUNTIME.list_conversation_messages(current_thread_id, limit=message_limit) if current_thread_id else []
-    default_profile = CHAT_PROFILES.get(DEFAULT_CHAT_PROFILE_ID)
-    default_agent_profile = CHAT_PROFILES.get(DEFAULT_AGENT_CHAT_PROFILE_ID)
-    current_avatar_preset_id = str(state.get("current_avatar_preset_id", "") or "").strip() or get_current_avatar_preset_id()
+    routing = build_routing_state(current_thread_id)
+    current_character_profile_id = get_current_character_profile_id(current_thread_id)
+    current_task_profile_id = get_current_task_profile_id(current_thread_id)
+    current_bundle_id = get_current_bundle_id(current_thread_id)
+    current_voice_profile_id = get_current_voice_profile_id(current_thread_id)
+    current_avatar_preset_id = get_current_avatar_preset_id(current_thread_id)
+    default_profile = CHAT_PROFILES.get(routing.get("default_chat_model_id", DEFAULT_CHAT_PROFILE_ID))
+    default_agent_profile = CHAT_PROFILES.get(routing.get("default_agent_model_id", DEFAULT_AGENT_CHAT_PROFILE_ID))
+    default_coding_profile = CHAT_PROFILES.get(routing.get("default_coding_model_id", DEFAULT_AGENT_CHAT_PROFILE_ID))
+    runtime_snapshot = RUNTIME.capabilities_snapshot()
 
     return {
         "active_thread_id": current_thread_id,
         "current_mode": normalize_session_mode(state.get("current_mode")),
         "current_avatar_preset_id": current_avatar_preset_id,
+        "current_character_profile_id": current_character_profile_id,
+        "current_task_profile_id": current_task_profile_id,
+        "current_bundle_id": current_bundle_id,
+        "current_voice_profile_id": current_voice_profile_id,
         "active_panel": str(state.get("active_panel", "conversation") or "conversation"),
         "selected_settings_section": str(state.get("selected_settings_section", "") or "").strip(),
         "expanded_task_id": str(state.get("expanded_task_id", "") or "").strip(),
@@ -4861,13 +5759,30 @@ def build_panel_bootstrap_payload(session_limit: int = 30, recent_limit: int = 6
         "sessions": sessions,
         "recent_sessions": recent_sessions,
         "current_messages": current_messages,
-        "default_model_id": DEFAULT_CHAT_PROFILE_ID,
+        "default_model_id": routing.get("default_chat_model_id", DEFAULT_CHAT_PROFILE_ID),
         "default_model_name": default_profile.name if default_profile else "",
-        "default_agent_model_id": DEFAULT_AGENT_CHAT_PROFILE_ID,
+        "default_agent_model_id": routing.get("default_agent_model_id", DEFAULT_AGENT_CHAT_PROFILE_ID),
         "default_agent_model_name": default_agent_profile.name if default_agent_profile else "",
+        "default_coding_model_id": routing.get("default_coding_model_id", DEFAULT_AGENT_CHAT_PROFILE_ID),
+        "default_coding_model_name": default_coding_profile.name if default_coding_profile else "",
         "models": [serialize_chat_profile(profile) for profile in CHAT_PROFILES.values()],
         "avatar_presets": list_avatar_presets(),
-        "runtime": RUNTIME.capabilities_snapshot(),
+        "voice_profiles": list_voice_profiles(),
+        "character_profiles": list_character_profiles(),
+        "task_profiles": list_task_profiles(),
+        "bundles": list_bundle_profiles(),
+        "routing": routing,
+        "session_model_overrides": get_session_model_overrides(current_thread_id),
+        "executor_devices": runtime_snapshot["executor"]["registered_devices"],
+        "tts_runtime": runtime_snapshot["tts"],
+        "integration_status": {
+            "tts_provider": str(CONFIG.get("tts_provider", "") or "").strip(),
+            "stt_provider": str(CONFIG.get("stt_provider", "") or "").strip(),
+            "chat_model_count": len(CHAT_PROFILES),
+            "executor_enabled": bool(runtime_snapshot["executor"]["enabled"]),
+            "executor_default_device_id": str(runtime_snapshot["executor"]["default_device_id"] or "").strip(),
+        },
+        "runtime": runtime_snapshot,
     }
 
 
@@ -4884,6 +5799,18 @@ def classify_control_intent(text: str) -> Dict[str, Any]:
         return {"handled": True, "command": "open_history"}
     if "模型管理" in normalized or "模型设置" in normalized:
         return {"handled": True, "command": "open_settings", "section": "models"}
+    if "接入" in normalized or "供应商" in normalized or "api" in normalized or "integration" in normalized or "provider" in normalized:
+        return {"handled": True, "command": "open_settings", "section": "integration"}
+    if "人物" in normalized or "character" in normalized or "persona" in normalized:
+        return {"handled": True, "command": "open_settings", "section": "character"}
+    if (
+        "任务配置" in normalized
+        or "任务模型" in normalized
+        or (re.search(r"\btask\b", normalized) and not re.search(r"\btask\s+mode\b", normalized))
+    ):
+        return {"handled": True, "command": "open_settings", "section": "task"}
+    if "配套" in normalized or "套件" in normalized or "bundle" in normalized:
+        return {"handled": True, "command": "open_settings", "section": "bundle"}
     if "音频设置" in normalized or "麦克风设置" in normalized or "语音设置" in normalized:
         return {"handled": True, "command": "open_settings", "section": "audio"}
     if "设置" in normalized:
@@ -4980,6 +5907,11 @@ def apply_panel_command(command: str, payload: Optional[Dict[str, Any]] = None) 
             mode=session.get("mode") or state.get("current_mode"),
             avatar_preset_id=session.get("avatar_preset_id") or state.get("current_avatar_preset_id"),
             display_title=session.get("display_title", ""),
+            character_profile_id=session.get("character_profile_id") or state.get("current_character_profile_id", ""),
+            task_profile_id=session.get("task_profile_id") or state.get("current_task_profile_id", ""),
+            bundle_id=session.get("bundle_id") or state.get("current_bundle_id", ""),
+            voice_profile_id=session.get("voice_profile_id") or state.get("current_voice_profile_id", ""),
+            session_model_overrides=session.get("session_model_overrides") or {},
         )
         update_control_panel_state({"active_panel": "conversation"})
         return True, build_panel_bootstrap_payload(), None
@@ -4988,6 +5920,50 @@ def apply_panel_command(command: str, payload: Optional[Dict[str, Any]] = None) 
         ensure_active_session_state()
         update_control_panel_state({"active_panel": "conversation"})
         return True, build_panel_bootstrap_payload(), None
+
+    if normalized_command == "set_current_character":
+        profile_id = str(data.get("character_profile_id") or data.get("characterProfileId") or data.get("profile_id") or "").strip()
+        profile, error = apply_character_profile_state(profile_id)
+        if error:
+            return False, build_panel_bootstrap_payload(), error
+
+        update_control_panel_state({"active_panel": "settings", "selected_settings_section": "character"})
+        response_payload = build_panel_bootstrap_payload()
+        response_payload["applied_character_profile"] = profile
+        return True, response_payload, None
+
+    if normalized_command == "set_current_task_profile":
+        profile_id = str(data.get("task_profile_id") or data.get("taskProfileId") or data.get("profile_id") or "").strip()
+        profile, error = apply_task_profile_state(profile_id)
+        if error:
+            return False, build_panel_bootstrap_payload(), error
+
+        update_control_panel_state({"active_panel": "settings", "selected_settings_section": "task"})
+        response_payload = build_panel_bootstrap_payload()
+        response_payload["applied_task_profile"] = profile
+        return True, response_payload, None
+
+    if normalized_command == "apply_bundle":
+        bundle_id = str(data.get("bundle_id") or data.get("bundleId") or "").strip()
+        bundle, error = apply_bundle_profile_state(bundle_id)
+        if error:
+            return False, build_panel_bootstrap_payload(), error
+
+        update_control_panel_state({"active_panel": "settings", "selected_settings_section": "bundle"})
+        response_payload = build_panel_bootstrap_payload()
+        response_payload["applied_bundle"] = bundle
+        return True, response_payload, None
+
+    if normalized_command == "set_session_model_override":
+        scope = str(data.get("scope") or "").strip()
+        model_id = str(data.get("model_id") or data.get("modelId") or "").strip() or None
+        overrides, error = set_current_session_model_override(scope, model_id)
+        if error:
+            return False, build_panel_bootstrap_payload(), error
+
+        response_payload = build_panel_bootstrap_payload()
+        response_payload["session_model_overrides"] = overrides or {}
+        return True, response_payload, None
 
     if normalized_command == "apply_avatar_preset":
         preset_id = str(data.get("preset_id") or data.get("presetId") or "").strip()
@@ -5028,8 +6004,9 @@ def publish_panel_state_event() -> None:
 
 async def health_check(_request: RequestAdapter) -> Response:
     """聚合进程健康状态：配置路径、Chat/Agent/STT、待确认命令队列等。"""
-    default_profile = CHAT_PROFILES.get(DEFAULT_CHAT_PROFILE_ID)
-    default_agent_profile = CHAT_PROFILES.get(DEFAULT_AGENT_CHAT_PROFILE_ID)
+    routing = build_routing_state()
+    default_profile = CHAT_PROFILES.get(routing.get("default_chat_model_id", DEFAULT_CHAT_PROFILE_ID))
+    default_agent_profile = CHAT_PROFILES.get(routing.get("default_agent_model_id", DEFAULT_AGENT_CHAT_PROFILE_ID))
     agent_status = get_agent_status()
     pending_confirmations = list_pending_command_confirmations()
     runtime_snapshot = RUNTIME.capabilities_snapshot()
@@ -5048,6 +6025,10 @@ async def health_check(_request: RequestAdapter) -> Response:
             "chat_model_name": default_profile.name if default_profile else "",
             "agent_model_id": default_agent_profile.profile_id if default_agent_profile else "",
             "agent_model_name": default_agent_profile.name if default_agent_profile else "",
+            "current_character_profile_id": get_current_character_profile_id(),
+            "current_task_profile_id": get_current_task_profile_id(),
+            "current_bundle_id": get_current_bundle_id(),
+            "current_voice_profile_id": get_current_voice_profile_id(),
             "available_chat_models": len(CHAT_PROFILES),
             "whisper_model": backend.loaded_whisper_model_name or CONFIG["whisper_model"],
             "configured_whisper_model": CONFIG["whisper_model"],
@@ -5132,6 +6113,7 @@ async def tts_route(request: RequestAdapter) -> Response:
     voice, _include_tts, response_mode, tts_options = parse_tts_request_options(data)
     thread_id = ensure_runtime_thread_id(str(data.get("threadId", data.get("thread_id", ""))).strip() or None)
     user_id = str(data.get("userId", data.get("user_id", ""))).strip() or None
+    effective_voice = resolve_effective_tts_voice(voice, thread_id)
     if not text:
         return json_error("text is required", status=400)
 
@@ -5148,7 +6130,7 @@ async def tts_route(request: RequestAdapter) -> Response:
             headers={
                 "Cache-Control": "no-cache",
                 "X-Accel-Buffering": "no",
-                "X-TTS-Voice": voice or RUNTIME.tts_service.default_voice,
+                "X-TTS-Voice": effective_voice,
                 "X-TTS-Thread-Id": thread_id,
             },
         )
@@ -5156,7 +6138,7 @@ async def tts_route(request: RequestAdapter) -> Response:
     try:
         result = await RUNTIME.tts_service.synthesize(
             text,
-            voice=voice,
+            voice=effective_voice,
             thread_id=thread_id,
             user_id=user_id,
             options=tts_options,
@@ -5172,7 +6154,7 @@ async def tts_route(request: RequestAdapter) -> Response:
             content=result.audio_bytes,
             media_type=f"audio/{result.audio_format}",
             headers={
-                "X-TTS-Voice": voice or RUNTIME.tts_service.default_voice,
+                "X-TTS-Voice": effective_voice,
                 "X-TTS-Thread-Id": thread_id,
                 "X-TTS-Duration-Seconds": str(result.duration_seconds or ""),
             },
@@ -5182,7 +6164,7 @@ async def tts_route(request: RequestAdapter) -> Response:
         {
             **result.to_payload(),
             "thread_id": thread_id,
-            "voice": voice or RUNTIME.tts_service.default_voice,
+            "voice": effective_voice,
         }
     )
 
@@ -5751,8 +6733,9 @@ async def system_info_route(_request: RequestAdapter) -> Response:
     import datetime  # 导入模块 datetime
     import platform  # 导入模块 platform
 
-    default_profile = CHAT_PROFILES.get(DEFAULT_CHAT_PROFILE_ID)
-    default_agent_profile = CHAT_PROFILES.get(DEFAULT_AGENT_CHAT_PROFILE_ID)
+    routing = build_routing_state()
+    default_profile = CHAT_PROFILES.get(routing.get("default_chat_model_id", DEFAULT_CHAT_PROFILE_ID))
+    default_agent_profile = CHAT_PROFILES.get(routing.get("default_agent_model_id", DEFAULT_AGENT_CHAT_PROFILE_ID))
     agent_status = get_agent_status()
     pending_confirmations = list_pending_command_confirmations()
     runtime_snapshot = RUNTIME.capabilities_snapshot()
@@ -5780,6 +6763,11 @@ async def system_info_route(_request: RequestAdapter) -> Response:
         "chat_model_name": default_profile.name if default_profile else "",
         "agent_model_id": default_agent_profile.profile_id if default_agent_profile else "",
         "agent_model_name": default_agent_profile.name if default_agent_profile else "",
+        "current_character_profile_id": get_current_character_profile_id(),
+        "current_task_profile_id": get_current_task_profile_id(),
+        "current_bundle_id": get_current_bundle_id(),
+        "current_voice_profile_id": get_current_voice_profile_id(),
+        "routing": routing,
         "available_chat_models": [serialize_chat_profile(profile) for profile in CHAT_PROFILES.values()],
         "stt_provider": CONFIG["stt_provider"],
         "stt_fallback_provider": CONFIG["stt_fallback_provider"],
@@ -5802,14 +6790,17 @@ async def system_info_route(_request: RequestAdapter) -> Response:
 
 
 async def chat_models_route(_request: RequestAdapter) -> Response:
-    default_profile = CHAT_PROFILES.get(DEFAULT_CHAT_PROFILE_ID)
-    default_agent_profile = CHAT_PROFILES.get(DEFAULT_AGENT_CHAT_PROFILE_ID)
+    routing = build_routing_state()
+    default_profile = CHAT_PROFILES.get(routing.get("default_chat_model_id", DEFAULT_CHAT_PROFILE_ID))
+    default_agent_profile = CHAT_PROFILES.get(routing.get("default_agent_model_id", DEFAULT_AGENT_CHAT_PROFILE_ID))
     return json_success(
         {
-            "default_model_id": DEFAULT_CHAT_PROFILE_ID,
+            "default_model_id": routing.get("default_chat_model_id", DEFAULT_CHAT_PROFILE_ID),
             "default_model_name": default_profile.name if default_profile else "",
-            "default_agent_model_id": DEFAULT_AGENT_CHAT_PROFILE_ID,
+            "default_agent_model_id": routing.get("default_agent_model_id", DEFAULT_AGENT_CHAT_PROFILE_ID),
             "default_agent_model_name": default_agent_profile.name if default_agent_profile else "",
+            "default_coding_model_id": routing.get("default_coding_model_id", DEFAULT_AGENT_CHAT_PROFILE_ID),
+            "routing": routing,
             "models": [serialize_chat_profile(profile) for profile in CHAT_PROFILES.values()],
         }
     )
@@ -5933,6 +6924,297 @@ async def test_chat_model_route(_request: RequestAdapter, profile_id: str) -> Re
             )
     except aiohttp.ClientError as exception:
         return json_error(f"模型连接失败: {exception}", status=502)
+
+
+async def character_profiles_route(_request: RequestAdapter) -> Response:
+    return json_success(
+        {
+            "current_character_profile_id": get_current_character_profile_id(),
+            "profiles": list_character_profiles(),
+        }
+    )
+
+
+async def create_character_profile_route(request: RequestAdapter) -> Response:
+    try:
+        data = await request.json()
+    except Exception as exception:
+        return json_error(f"Invalid JSON body: {exception}", status=400)
+
+    profile_id = sanitize_identifier(data.get("id") or data.get("name"), "")
+    if not profile_id:
+        return json_error("人物名称不能为空。", status=400)
+    if find_character_profile(profile_id) is not None:
+        return json_error("人物 id 已存在。", status=409)
+
+    next_profile = {
+        "id": profile_id,
+        "name": str(data.get("name", profile_id) or profile_id).strip() or profile_id,
+        "identity_prompt": str(data.get("identity_prompt", "") or "").strip(),
+        "relationship_prompt": str(data.get("relationship_prompt", "") or "").strip(),
+        "speech_style_rules": _normalize_text_list(data.get("speech_style_rules")),
+        "forbidden_patterns": _normalize_text_list(data.get("forbidden_patterns")),
+        "example_dialogues": _normalize_text_list(data.get("example_dialogues")),
+        "voice_profile_id": str(data.get("voice_profile_id", get_current_voice_profile_id()) or get_current_voice_profile_id()).strip(),
+        "avatar_preset_id": sanitize_identifier(data.get("avatar_preset_id"), "") if data.get("avatar_preset_id") else "",
+    }
+
+    next_state = {
+        "current_character_profile_id": CHARACTER_PROFILE_STATE.get("current_character_profile_id", ""),
+        "profiles": list(CHARACTER_PROFILE_STATE.get("profiles", [])) + [next_profile],
+    }
+    if parse_bool(data.get("set_as_current"), False) or not next_state["current_character_profile_id"]:
+        next_state["current_character_profile_id"] = next_profile["id"]
+
+    save_character_profiles_state(next_state)
+    reload_runtime_configuration()
+    if next_state["current_character_profile_id"] == next_profile["id"]:
+        apply_character_profile_state(next_profile["id"])
+    publish_panel_state_event()
+    return json_success({"profile": serialize_character_profile(find_character_profile(next_profile["id"]) or next_profile)}, status=201)
+
+
+async def update_character_profile_route(request: RequestAdapter, profile_id: str) -> Response:
+    try:
+        data = await request.json()
+    except Exception as exception:
+        return json_error(f"Invalid JSON body: {exception}", status=400)
+
+    normalized_profile_id = sanitize_identifier(profile_id, "")
+    state = {
+        "current_character_profile_id": CHARACTER_PROFILE_STATE.get("current_character_profile_id", ""),
+        "profiles": list(CHARACTER_PROFILE_STATE.get("profiles", [])),
+    }
+    target_profile = None
+    for item in state["profiles"]:
+        if str(item.get("id", "") or "").strip() == normalized_profile_id:
+            target_profile = item
+            break
+
+    if target_profile is None:
+        return json_error("人物不存在。", status=404)
+
+    for field_name in ("name", "identity_prompt", "relationship_prompt", "voice_profile_id", "avatar_preset_id"):
+        if field_name in data:
+            target_profile[field_name] = data.get(field_name)
+    if "speech_style_rules" in data:
+        target_profile["speech_style_rules"] = _normalize_text_list(data.get("speech_style_rules"))
+    if "forbidden_patterns" in data:
+        target_profile["forbidden_patterns"] = _normalize_text_list(data.get("forbidden_patterns"))
+    if "example_dialogues" in data:
+        target_profile["example_dialogues"] = _normalize_text_list(data.get("example_dialogues"))
+
+    if parse_bool(data.get("set_as_current"), False):
+        state["current_character_profile_id"] = normalized_profile_id
+
+    save_character_profiles_state(state)
+    reload_runtime_configuration()
+    if state["current_character_profile_id"] == normalized_profile_id:
+        apply_character_profile_state(normalized_profile_id)
+    publish_panel_state_event()
+    return json_success({"profile": serialize_character_profile(find_character_profile(normalized_profile_id) or target_profile)})
+
+
+async def task_profiles_route(_request: RequestAdapter) -> Response:
+    return json_success(
+        {
+            "current_task_profile_id": get_current_task_profile_id(),
+            "profiles": list_task_profiles(),
+        }
+    )
+
+
+async def create_task_profile_route(request: RequestAdapter) -> Response:
+    try:
+        data = await request.json()
+    except Exception as exception:
+        return json_error(f"Invalid JSON body: {exception}", status=400)
+
+    profile_id = sanitize_identifier(data.get("id") or data.get("name"), "")
+    if not profile_id:
+        return json_error("任务名称不能为空。", status=400)
+    if find_task_profile(profile_id) is not None:
+        return json_error("任务 id 已存在。", status=409)
+
+    next_profile = {
+        "id": profile_id,
+        "name": str(data.get("name", profile_id) or profile_id).strip() or profile_id,
+        "description": str(data.get("description", "") or "").strip(),
+        "default_chat_model_id": sanitize_identifier(data.get("default_chat_model_id"), DEFAULT_CHAT_PROFILE_ID)
+        if data.get("default_chat_model_id")
+        else DEFAULT_CHAT_PROFILE_ID,
+        "default_agent_model_id": sanitize_identifier(data.get("default_agent_model_id"), DEFAULT_AGENT_CHAT_PROFILE_ID)
+        if data.get("default_agent_model_id")
+        else DEFAULT_AGENT_CHAT_PROFILE_ID,
+        "default_coding_model_id": sanitize_identifier(
+            data.get("default_coding_model_id"),
+            sanitize_identifier(data.get("default_agent_model_id"), DEFAULT_AGENT_CHAT_PROFILE_ID) if data.get("default_agent_model_id") else DEFAULT_AGENT_CHAT_PROFILE_ID,
+        )
+        if data.get("default_coding_model_id")
+        else (
+            sanitize_identifier(data.get("default_agent_model_id"), DEFAULT_AGENT_CHAT_PROFILE_ID)
+            if data.get("default_agent_model_id")
+            else DEFAULT_AGENT_CHAT_PROFILE_ID
+        ),
+        "routing_overrides": _normalize_string_dict(data.get("routing_overrides")),
+        "tool_policy": str(data.get("tool_policy", "") or "").strip(),
+    }
+
+    next_state = {
+        "current_task_profile_id": TASK_PROFILE_STATE.get("current_task_profile_id", ""),
+        "profiles": list(TASK_PROFILE_STATE.get("profiles", [])) + [next_profile],
+    }
+    if parse_bool(data.get("set_as_current"), False) or not next_state["current_task_profile_id"]:
+        next_state["current_task_profile_id"] = next_profile["id"]
+
+    save_task_profiles_state(next_state)
+    reload_runtime_configuration()
+    if next_state["current_task_profile_id"] == next_profile["id"]:
+        apply_task_profile_state(next_profile["id"])
+    publish_panel_state_event()
+    return json_success({"profile": serialize_task_profile(find_task_profile(next_profile["id"]) or next_profile)}, status=201)
+
+
+async def update_task_profile_route(request: RequestAdapter, profile_id: str) -> Response:
+    try:
+        data = await request.json()
+    except Exception as exception:
+        return json_error(f"Invalid JSON body: {exception}", status=400)
+
+    normalized_profile_id = sanitize_identifier(profile_id, "")
+    state = {
+        "current_task_profile_id": TASK_PROFILE_STATE.get("current_task_profile_id", ""),
+        "profiles": list(TASK_PROFILE_STATE.get("profiles", [])),
+    }
+    target_profile = None
+    for item in state["profiles"]:
+        if str(item.get("id", "") or "").strip() == normalized_profile_id:
+            target_profile = item
+            break
+
+    if target_profile is None:
+        return json_error("任务不存在。", status=404)
+
+    for field_name in ("name", "description", "default_chat_model_id", "default_agent_model_id", "default_coding_model_id", "tool_policy"):
+        if field_name in data:
+            target_profile[field_name] = data.get(field_name)
+    if "routing_overrides" in data:
+        target_profile["routing_overrides"] = _normalize_string_dict(data.get("routing_overrides"))
+    if parse_bool(data.get("set_as_current"), False):
+        state["current_task_profile_id"] = normalized_profile_id
+
+    save_task_profiles_state(state)
+    reload_runtime_configuration()
+    if state["current_task_profile_id"] == normalized_profile_id:
+        apply_task_profile_state(normalized_profile_id)
+    publish_panel_state_event()
+    return json_success({"profile": serialize_task_profile(find_task_profile(normalized_profile_id) or target_profile)})
+
+
+async def bundle_profiles_route(_request: RequestAdapter) -> Response:
+    return json_success(
+        {
+            "current_bundle_id": get_current_bundle_id(),
+            "bundles": list_bundle_profiles(),
+        }
+    )
+
+
+async def create_bundle_profile_route(request: RequestAdapter) -> Response:
+    try:
+        data = await request.json()
+    except Exception as exception:
+        return json_error(f"Invalid JSON body: {exception}", status=400)
+
+    bundle_id = sanitize_identifier(data.get("id") or data.get("name"), "")
+    if not bundle_id:
+        return json_error("配套包名称不能为空。", status=400)
+    if find_bundle_profile(bundle_id) is not None:
+        return json_error("配套包 id 已存在。", status=409)
+
+    character_profile_id = sanitize_identifier(data.get("character_profile_id"), "") if data.get("character_profile_id") else ""
+    task_profile_id = sanitize_identifier(data.get("task_profile_id"), "") if data.get("task_profile_id") else ""
+    if find_character_profile(character_profile_id) is None:
+        return json_error("配套包绑定的人物不存在。", status=400)
+    if find_task_profile(task_profile_id) is None:
+        return json_error("配套包绑定的任务不存在。", status=400)
+
+    next_bundle = {
+        "id": bundle_id,
+        "name": str(data.get("name", bundle_id) or bundle_id).strip() or bundle_id,
+        "character_profile_id": character_profile_id,
+        "task_profile_id": task_profile_id,
+        "description": str(data.get("description", "") or "").strip(),
+        "tags": _normalize_text_list(data.get("tags")),
+    }
+
+    next_state = {
+        "current_bundle_id": BUNDLE_STATE.get("current_bundle_id", ""),
+        "bundles": list(BUNDLE_STATE.get("bundles", [])) + [next_bundle],
+    }
+    if parse_bool(data.get("set_as_current"), False) or not next_state["current_bundle_id"]:
+        next_state["current_bundle_id"] = next_bundle["id"]
+
+    save_bundle_profiles_state(next_state)
+    reload_runtime_configuration()
+    if next_state["current_bundle_id"] == next_bundle["id"]:
+        apply_bundle_profile_state(next_bundle["id"])
+    publish_panel_state_event()
+    return json_success({"bundle": serialize_bundle_profile(find_bundle_profile(next_bundle["id"]) or next_bundle)}, status=201)
+
+
+async def update_bundle_profile_route(request: RequestAdapter, bundle_id: str) -> Response:
+    try:
+        data = await request.json()
+    except Exception as exception:
+        return json_error(f"Invalid JSON body: {exception}", status=400)
+
+    normalized_bundle_id = sanitize_identifier(bundle_id, "")
+    state = {
+        "current_bundle_id": BUNDLE_STATE.get("current_bundle_id", ""),
+        "bundles": list(BUNDLE_STATE.get("bundles", [])),
+    }
+    target_bundle = None
+    for item in state["bundles"]:
+        if str(item.get("id", "") or "").strip() == normalized_bundle_id:
+            target_bundle = item
+            break
+
+    if target_bundle is None:
+        return json_error("配套包不存在。", status=404)
+
+    if "character_profile_id" in data:
+        character_profile_id = sanitize_identifier(data.get("character_profile_id"), "") if data.get("character_profile_id") else ""
+        if find_character_profile(character_profile_id) is None:
+            return json_error("配套包绑定的人物不存在。", status=400)
+        target_bundle["character_profile_id"] = character_profile_id
+    if "task_profile_id" in data:
+        task_profile_id = sanitize_identifier(data.get("task_profile_id"), "") if data.get("task_profile_id") else ""
+        if find_task_profile(task_profile_id) is None:
+            return json_error("配套包绑定的任务不存在。", status=400)
+        target_bundle["task_profile_id"] = task_profile_id
+    for field_name in ("name", "description"):
+        if field_name in data:
+            target_bundle[field_name] = data.get(field_name)
+    if "tags" in data:
+        target_bundle["tags"] = _normalize_text_list(data.get("tags"))
+    if parse_bool(data.get("set_as_current"), False):
+        state["current_bundle_id"] = normalized_bundle_id
+
+    save_bundle_profiles_state(state)
+    reload_runtime_configuration()
+    if state["current_bundle_id"] == normalized_bundle_id:
+        apply_bundle_profile_state(normalized_bundle_id)
+    publish_panel_state_event()
+    return json_success({"bundle": serialize_bundle_profile(find_bundle_profile(normalized_bundle_id) or target_bundle)})
+
+
+async def apply_bundle_profile_route(_request: RequestAdapter, bundle_id: str) -> Response:
+    bundle, error = apply_bundle_profile_state(bundle_id)
+    if error:
+        return json_error(error, status=404)
+    publish_panel_state_event()
+    return json_success({"bundle": bundle, "state": build_panel_bootstrap_payload()})
 
 
 async def avatar_presets_route(_request: RequestAdapter) -> Response:
@@ -6105,6 +7387,16 @@ def create_app() -> FastAPI:
         (["POST"], "/chat_models", create_chat_model_route),
         (["PATCH"], "/chat_models/{profile_id}", update_chat_model_route),
         (["POST"], "/chat_models/{profile_id}/test", test_chat_model_route),
+        (["GET"], "/character/profiles", character_profiles_route),
+        (["POST"], "/character/profiles", create_character_profile_route),
+        (["PATCH"], "/character/profiles/{profile_id}", update_character_profile_route),
+        (["GET"], "/task/profiles", task_profiles_route),
+        (["POST"], "/task/profiles", create_task_profile_route),
+        (["PATCH"], "/task/profiles/{profile_id}", update_task_profile_route),
+        (["GET"], "/bundles", bundle_profiles_route),
+        (["POST"], "/bundles", create_bundle_profile_route),
+        (["PATCH"], "/bundles/{bundle_id}", update_bundle_profile_route),
+        (["POST"], "/bundles/{bundle_id}/apply", apply_bundle_profile_route),
         (["GET"], "/history/sessions", history_sessions_route),
         (["GET"], "/history/messages", history_messages_route),
         (["GET"], "/panel/bootstrap", panel_bootstrap_route),

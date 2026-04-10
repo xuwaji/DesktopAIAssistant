@@ -2,6 +2,8 @@
 !.gitignore
 !README.md
 !nosleep
+!deploy_tencent_backend_update.ps1
+!deploy_tencent_backend_update.sh
 !docs/
 docs/*
 !docs/aliyun-ecs-indextts-deployment.md
@@ -26,6 +28,14 @@ Python/*
 !Python/tts_service.py
 !Python/voice_profiles.json
 !Python/avatar_presets.json
+!Python/character_profiles.json
+!Python/task_profiles.json
+!Python/bundles.json
+!ControlHost/
+!ControlHost/**
+ControlHost/runtime_client.json
+ControlHost/bin/
+ControlHost/obj/
 !Assets/
 Assets/*
 !Assets/Editor/

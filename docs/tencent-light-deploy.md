@@ -8,6 +8,9 @@ cloud backend.
 - `Python/backend_server.py`
 - `Python/runtime_context.py`
 - `Python/runtime_store.py`
+- `Python/character_profiles.json`
+- `Python/task_profiles.json`
+- `Python/bundles.json`
 - `Python/tts_service.py`
 - `Python/agent_confirmations.py`
 - `Python/agent_runtime.py`
@@ -18,6 +21,24 @@ cloud backend.
 
 The Unity project, Windows executor client, local config files, logs, and test
 files are intentionally excluded from this deployment repository.
+
+## Current public endpoint check
+
+For the current Tencent Cloud server shown in this project discussion:
+
+- Public IP: `101.35.20.156`
+- Confirmed public backend entry: `http://101.35.20.156`
+- `GET /health` works on port `80`
+- `GET /panel/bootstrap` works on port `80`
+- `GET /character/profiles`, `GET /task/profiles`, `GET /bundles` currently return `404`
+
+That means the server is reachable, but it is still running the older backend
+build and has not picked up the new ControlHost v6 profile routes yet.
+
+Also note:
+
+- `POST /tts` currently fails because the upstream IndexTTS workspace reports `403`
+- The error message returned by the live backend is `工作空间已停止`
 
 ## Target environment
 
@@ -68,6 +89,15 @@ to the CloudStudio-hosted wrapper endpoint such as
 backend server.
 
 Do not commit `Python/backend.env` or `Python/backend_config.json`.
+
+If you are upgrading an existing live server, also copy these files:
+
+- `Python/character_profiles.json`
+- `Python/task_profiles.json`
+- `Python/bundles.json`
+
+These power the new `人物 / 任务 / 一键配套` split used by the upgraded
+ControlHost.
 
 ## Start the backend
 
@@ -152,6 +182,72 @@ After Nginx is enabled:
 
 ```bash
 curl http://YOUR_SERVER_PUBLIC_IP/health
+```
+
+## Upgrade an existing live server
+
+If the machine is already serving the old API and you only want to push the new
+ControlHost v6 backend changes, use the local helper script in this repository.
+Run it on your own computer in the repo root, not inside the Tencent Cloud
+server shell.
+
+```powershell
+.\deploy_tencent_backend_update.ps1 -Host 101.35.20.156 -User ubuntu
+```
+
+If you prefer Bash, Git Bash, WSL, or a Linux local terminal:
+
+```bash
+./deploy_tencent_backend_update.sh 101.35.20.156 ubuntu
+```
+
+The script uploads:
+
+- `Python/backend_server.py`
+- `Python/runtime_context.py`
+- `Python/runtime_store.py`
+- `Python/character_profiles.json`
+- `Python/task_profiles.json`
+- `Python/bundles.json`
+
+Then it runs:
+
+- `python3 -m py_compile ...`
+- `sudo systemctl restart desktop-ai-backend`
+- `curl http://127.0.0.1:9876/health`
+- `curl http://127.0.0.1:9876/character/profiles`
+- `curl http://127.0.0.1:9876/task/profiles`
+- `curl http://127.0.0.1:9876/bundles`
+
+If your service name or Linux username is different, override `-ServiceName`
+or `-User`.
+
+If you only want to upload files and validate Python syntax without restarting
+the service:
+
+```powershell
+.\deploy_tencent_backend_update.ps1 -Host 101.35.20.156 -User ubuntu -SkipRestart
+```
+
+Or in Bash:
+
+```bash
+SKIP_RESTART=1 ./deploy_tencent_backend_update.sh 101.35.20.156 ubuntu
+```
+
+If you are already logged into the server and only want to restart and verify
+the backend after files are in place, run these commands on the server:
+
+```bash
+cd /opt/desktop-ai/app
+source .venv/bin/activate
+python3 -m py_compile Python/backend_server.py Python/runtime_context.py Python/runtime_store.py
+sudo systemctl restart desktop-ai-backend
+sleep 2
+curl -fsS http://127.0.0.1:9876/health
+curl -fsS http://127.0.0.1:9876/character/profiles
+curl -fsS http://127.0.0.1:9876/task/profiles
+curl -fsS http://127.0.0.1:9876/bundles
 ```
 
 ## Suggested verification order
