@@ -5799,7 +5799,7 @@ def classify_control_intent(text: str) -> Dict[str, Any]:
         return {"handled": True, "command": "open_history"}
     if "模型管理" in normalized or "模型设置" in normalized:
         return {"handled": True, "command": "open_settings", "section": "models"}
-    if "接入" in normalized or "供应商" in normalized or "api" in normalized or "integration" in normalized or "provider" in normalized:
+    if _looks_like_integration_settings_request(normalized):
         return {"handled": True, "command": "open_settings", "section": "integration"}
     if "人物" in normalized or "character" in normalized or "persona" in normalized:
         return {"handled": True, "command": "open_settings", "section": "character"}
@@ -5842,6 +5842,53 @@ def classify_control_intent(text: str) -> Dict[str, Any]:
         return {"handled": True, "command": "open_settings", "section": "avatar"}
 
     return {"handled": False, "reason": "chat"}
+
+
+def _looks_like_integration_settings_request(normalized: str) -> bool:
+    text = str(normalized or "").strip().lower()
+    if not text:
+        return False
+
+    if any(keyword in text for keyword in ("接入", "供应商", "integration", "provider")):
+        return True
+
+    if any(keyword in text for keyword in ("api key", "apikey", "base url", "endpoint")):
+        return True
+
+    if "api" not in text:
+        return False
+
+    if any(
+        keyword in text
+        for keyword in (
+            "调用示例",
+            "请求示例",
+            "示例",
+            "example",
+            "demo",
+            "curl",
+            "requests",
+            "代码示例",
+            "代码",
+            "写法",
+            "怎么调用",
+            "如何调用",
+        )
+    ):
+        return False
+
+    return any(
+        keyword in text
+        for keyword in (
+            "设置",
+            "配置",
+            "管理",
+            "密钥",
+            "请求地址",
+            "接口地址",
+            "地址",
+        )
+    )
 
 
 def apply_panel_command(command: str, payload: Optional[Dict[str, Any]] = None) -> Tuple[bool, Dict[str, Any], Optional[str]]:

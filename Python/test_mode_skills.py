@@ -8,6 +8,7 @@ from unittest.mock import patch
 from backend_server import (
     _build_editor_command_candidates,
     build_turn_context,
+    classify_control_intent,
     _write_file_local,
     parse_commands,
 )
@@ -80,6 +81,17 @@ class ModeSkillsTests(unittest.TestCase):
         turn_context = build_turn_context("请帮我做一个登录页面项目", "chat")
         self.assertEqual(turn_context["mode"], "coding")
         self.assertTrue(str(turn_context["route_strategy"]).startswith("coding_"))
+
+    def test_api_example_request_does_not_open_integration_settings(self) -> None:
+        intent = classify_control_intent("给个 API 调用示例")
+        self.assertFalse(intent["handled"])
+        self.assertEqual(intent["reason"], "chat")
+
+    def test_api_settings_request_still_opens_integration_settings(self) -> None:
+        intent = classify_control_intent("帮我打开 API 接入设置")
+        self.assertTrue(intent["handled"])
+        self.assertEqual(intent["command"], "open_settings")
+        self.assertEqual(intent["section"], "integration")
 
     def test_code_explanation_request_does_not_auto_switch_to_coding(self) -> None:
         self.assertFalse(looks_like_program_creation_request("请解释一下这段 Python 代码为什么报错"))
