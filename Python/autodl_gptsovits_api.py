@@ -94,11 +94,28 @@ def _resolve_tts_run_output(run_output: Any) -> Tuple[int, Any]:
     if isinstance(run_output, tuple) and len(run_output) == 2:
         return int(run_output[0]), run_output[1]
 
-    iterator = iter(run_output)
-    first_chunk = next(iterator)
-    if not (isinstance(first_chunk, tuple) and len(first_chunk) == 2):
-        raise ValueError("GPT-SoVITS TTS.run returned an unsupported chunk format.")
-    return int(first_chunk[0]), first_chunk[1]
+    try:
+        iterator = iter(run_output)
+    except TypeError as exception:
+        raise ValueError("GPT-SoVITS TTS.run returned an unsupported output format.") from exception
+
+    sample_rate: Optional[int] = None
+    audio_chunks = []
+    for chunk in iterator:
+        if not (isinstance(chunk, tuple) and len(chunk) == 2):
+            raise ValueError("GPT-SoVITS TTS.run returned an unsupported chunk format.")
+        chunk_rate = int(chunk[0])
+        if sample_rate is None:
+            sample_rate = chunk_rate
+        elif chunk_rate != sample_rate:
+            raise ValueError("GPT-SoVITS TTS.run returned chunks with different sample rates.")
+        audio_chunks.append(chunk[1])
+
+    if sample_rate is None:
+        raise ValueError("GPT-SoVITS TTS.run returned no audio chunks.")
+    if len(audio_chunks) == 1:
+        return sample_rate, audio_chunks[0]
+    return sample_rate, audio_chunks
 
 
 def _coerce_float(value: Any, default: float) -> float:

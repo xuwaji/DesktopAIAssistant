@@ -36,6 +36,20 @@ class AutoDlGptSoVitsApiTests(unittest.TestCase):
         self.assertEqual(sample_rate, 32000)
         self.assertEqual(samples, [0.0, 0.25])
 
+    def test_resolve_tts_run_output_combines_multi_chunk_generator(self) -> None:
+        def run_output():
+            yield 32000, [0.0, 0.25]
+            yield 32000, [0.5, -0.25]
+
+        sample_rate, samples = _resolve_tts_run_output(run_output())
+
+        self.assertEqual(sample_rate, 32000)
+        self.assertEqual(samples, [[0.0, 0.25], [0.5, -0.25]])
+
+        wav_bytes = _samples_to_wav_bytes(samples, sample_rate)
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wav_file:
+            self.assertEqual(wav_file.getnframes(), 4)
+
 
 if __name__ == "__main__":
     unittest.main()
