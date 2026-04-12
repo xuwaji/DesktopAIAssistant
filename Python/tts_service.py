@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import base64
 import binascii
+import io
 import json
 import logging
 import re
+import wave
+from array import array
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -126,6 +129,7 @@ def _normalize_output_format(value: Optional[str], fallback: str = "wav") -> str
 PRIMARY_STREAM_SEGMENT_PATTERN = re.compile(r'.+?(?:[。！？!?；;]+["”’」』）)\]]*|[\r\n]+|$)', re.S)
 SECONDARY_STREAM_SEGMENT_PATTERN = re.compile(r'.+?(?:[，,、：:]+["”’」』）)\]]*|$)', re.S)
 MAX_STREAM_SEGMENT_CHARACTERS = 80
+TTS_AUDIO_HEADROOM_PEAK = 0.92
 
 
 def split_text_for_streaming(text: str) -> List[str]:
@@ -276,6 +280,38 @@ def _decode_audio_value(value: Any, fallback_format: str) -> Tuple[bytes, str]:
     return b"", _normalize_output_format(fallback_format)
 
 
+def _normalize_wav_headroom(audio_bytes: bytes, audio_format: str) -> bytes:
+    if _normalize_output_format(audio_format) != "wav" or not audio_bytes:
+        return audio_bytes
+
+    try:
+        with wave.open(io.BytesIO(audio_bytes), "rb") as source:
+            params = source.getparams()
+            if source.getsampwidth() != 2 or source.getcomptype() != "NONE":
+                return audio_bytes
+            frames = source.readframes(source.getnframes())
+    except Exception:
+        return audio_bytes
+
+    pcm = array("h")
+    pcm.frombytes(frames)
+    peak = max((abs(sample) for sample in pcm), default=0)
+    if peak <= 0:
+        return audio_bytes
+
+    target_peak = int(round(32767 * TTS_AUDIO_HEADROOM_PEAK))
+    if peak <= target_peak:
+        return audio_bytes
+
+    scale = target_peak / float(peak)
+    normalized_pcm = array("h", (int(round(sample * scale)) for sample in pcm))
+    output = io.BytesIO()
+    with wave.open(output, "wb") as target:
+        target.setparams(params)
+        target.writeframes(normalized_pcm.tobytes())
+    return output.getvalue()
+
+
 def build_tts_service(root_dir: Path, config: Dict[str, Any]):
     provider = str(config.get("tts_provider", "none") or "none").strip().lower() or "none"
     if provider in {"gptsovits", "gpt-sovits", "gpt_sovits"}:
@@ -408,10 +444,11 @@ class GptSoVitsService:
                     )
 
                 if content_type.startswith("audio/"):
+                    audio_format = _guess_audio_format(content_type, voice_profile.output_format or self.output_format)
                     return TTSResult(
                         text=normalized_text,
-                        audio_bytes=response_bytes,
-                        audio_format=_guess_audio_format(content_type, voice_profile.output_format or self.output_format),
+                        audio_bytes=_normalize_wav_headroom(response_bytes, audio_format),
+                        audio_format=audio_format,
                         duration_seconds=None,
                     )
 
@@ -434,6 +471,7 @@ class GptSoVitsService:
             audio_bytes, audio_format = await self._extract_audio(session, response_payload, fallback_format)
             if not audio_bytes:
                 raise TTSServiceUnavailableError("GPT-SoVITS did not return usable audio data.")
+            audio_bytes = _normalize_wav_headroom(audio_bytes, audio_format)
 
             duration_seconds = _coerce_float(
                 _find_first_field(

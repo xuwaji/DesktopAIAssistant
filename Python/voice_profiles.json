@@ -15,9 +15,9 @@
       "repetition_penalty": 1.35,
       "parallel_infer": true,
       "split_bucket": true,
-      "text_split_method": "cut1",
-      "seed": -1,
-      "prompt_text": "晚安,不要不要偷偷看女孩子的睡颜啊."
+      "text_split_method": "cut0",
+      "seed": 3562752253,
+      "prompt_text": "晚安,不要不要偷看女孩子的睡颜啊."
     }
   }
 }

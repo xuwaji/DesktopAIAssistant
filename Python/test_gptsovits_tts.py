@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import array
 import base64
+import io
 import sys
 import tempfile
 import unittest
+import wave
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -12,6 +15,25 @@ from aiohttp import web
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from tts_service import TTSServiceUnavailableError, build_tts_service
+
+
+def make_wav(samples: List[int], sample_rate: int = 32000) -> bytes:
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(sample_rate)
+        pcm = array.array("h", samples)
+        wav_file.writeframes(pcm.tobytes())
+    return buffer.getvalue()
+
+
+def wav_peak(wav_bytes: bytes) -> int:
+    with wave.open(io.BytesIO(wav_bytes), "rb") as wav_file:
+        frames = wav_file.readframes(wav_file.getnframes())
+    pcm = array.array("h")
+    pcm.frombytes(frames)
+    return max(abs(sample) for sample in pcm)
 
 
 class RemovedIndexTTSProviderTests(unittest.TestCase):
@@ -39,6 +61,8 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
         app = web.Application()
         app.router.add_post("/json", self._json_tts)
         app.router.add_post("/binary", self._binary_tts)
+        app.router.add_post("/hot_json_wav", self._hot_json_wav_tts)
+        app.router.add_post("/quiet_json_wav", self._quiet_json_wav_tts)
         app.router.add_post("/fail", self._failed_tts)
         self.runner = web.AppRunner(app)
         await self.runner.setup()
@@ -81,6 +105,46 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
             }
         )
         return web.Response(body=b"binary-wav", content_type="audio/wav")
+
+    async def _hot_json_wav_tts(self, request: web.Request) -> web.Response:
+        payload = await request.json()
+        self.requests.append(
+            {
+                "path": request.path,
+                "authorization": request.headers.get("Authorization"),
+                "payload": payload,
+            }
+        )
+        wav_bytes = make_wav([0, 32767, -32768, 8192])
+        return web.json_response(
+            {
+                "success": True,
+                "provider": "gptsovits",
+                "voice": payload.get("voice"),
+                "audio_base64": base64.b64encode(wav_bytes).decode("ascii"),
+                "audio_format": "wav",
+            }
+        )
+
+    async def _quiet_json_wav_tts(self, request: web.Request) -> web.Response:
+        payload = await request.json()
+        self.requests.append(
+            {
+                "path": request.path,
+                "authorization": request.headers.get("Authorization"),
+                "payload": payload,
+            }
+        )
+        wav_bytes = make_wav([0, 8192, -8192])
+        return web.json_response(
+            {
+                "success": True,
+                "provider": "gptsovits",
+                "voice": payload.get("voice"),
+                "audio_base64": base64.b64encode(wav_bytes).decode("ascii"),
+                "audio_format": "wav",
+            }
+        )
 
     async def _failed_tts(self, request: web.Request) -> web.Response:
         self.requests.append(
@@ -170,6 +234,20 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.audio_bytes, b"binary-wav")
         self.assertEqual(result.audio_format, "wav")
         self.assertEqual(self.requests[0]["authorization"], "Bearer shared-secret")
+
+    async def test_synthesize_json_wav_leaves_headroom_for_clipped_audio(self) -> None:
+        service = self._build_service("/hot_json_wav")
+
+        result = await service.synthesize("削波音频。")
+
+        self.assertLessEqual(wav_peak(result.audio_bytes), 30147)
+
+    async def test_synthesize_json_wav_preserves_quiet_audio(self) -> None:
+        service = self._build_service("/quiet_json_wav")
+
+        result = await service.synthesize("安静音频。")
+
+        self.assertLessEqual(wav_peak(result.audio_bytes), 8192)
 
     async def test_synthesize_turns_upstream_error_into_tts_unavailable(self) -> None:
         service = self._build_service("/fail")
