@@ -33,6 +33,30 @@ namespace DesktopAI.Tests.Editor
             return (bool)result;
         }
 
+        private static bool InvokeLooksLikeCodeEditorCandidate(string filePath)
+        {
+            MethodInfo method = typeof(BackendClient).GetMethod(
+                "LooksLikeCodeEditorCandidate",
+                BindingFlags.NonPublic | BindingFlags.Static);
+
+            Assert.NotNull(method, "Expected BackendClient.LooksLikeCodeEditorCandidate to exist.");
+            object result = method.Invoke(null, new object[] { filePath });
+            Assert.IsInstanceOf<bool>(result);
+            return (bool)result;
+        }
+
+        private static string InvokeResolveDetectedCodeEditorDisplayName(string filePath)
+        {
+            MethodInfo method = typeof(BackendClient).GetMethod(
+                "ResolveDetectedCodeEditorDisplayName",
+                BindingFlags.NonPublic | BindingFlags.Static);
+
+            Assert.NotNull(method, "Expected BackendClient.ResolveDetectedCodeEditorDisplayName to exist.");
+            object result = method.Invoke(null, new object[] { filePath });
+            Assert.IsInstanceOf<string>(result);
+            return (string)result;
+        }
+
         [Test]
         public void AppCompatibility_AllowsQqMusicChineseShortcutForEnglishRequest()
         {
@@ -104,6 +128,58 @@ namespace DesktopAI.Tests.Editor
                 @"C:\Users\Public\Desktop\Chrome.lnk");
 
             Assert.IsTrue(equivalent);
+        }
+
+        [Test]
+        public void DetectedCodeEditor_RecognizesVsCodeMainExecutable()
+        {
+            const string filePath = @"C:\Users\asus\AppData\Local\Programs\Microsoft VS Code\Code.exe";
+
+            Assert.IsTrue(InvokeLooksLikeCodeEditorCandidate(filePath));
+            Assert.AreEqual("VS Code", InvokeResolveDetectedCodeEditorDisplayName(filePath));
+        }
+
+        [Test]
+        public void DetectedCodeEditor_RecognizesTraeMainExecutableOnly()
+        {
+            const string filePath = @"C:\Users\asus\AppData\Local\Programs\Trae CN\Trae.exe";
+
+            Assert.IsTrue(InvokeLooksLikeCodeEditorCandidate(filePath));
+            Assert.AreEqual("Trae CN", InvokeResolveDetectedCodeEditorDisplayName(filePath));
+        }
+
+        [Test]
+        public void DetectedCodeEditor_RecognizesCursorAndNotepadPlusPlusExecutables()
+        {
+            const string cursorPath = @"D:\cursor\Cursor.exe";
+            const string notepadPlusPlusPath = @"C:\Program Files\Notepad++\notepad++.exe";
+
+            Assert.IsTrue(InvokeLooksLikeCodeEditorCandidate(cursorPath));
+            Assert.AreEqual("Cursor", InvokeResolveDetectedCodeEditorDisplayName(cursorPath));
+
+            Assert.IsTrue(InvokeLooksLikeCodeEditorCandidate(notepadPlusPlusPath));
+            Assert.AreEqual("Notepad++", InvokeResolveDetectedCodeEditorDisplayName(notepadPlusPlusPath));
+        }
+
+        [Test]
+        public void DetectedCodeEditor_RejectsBundledBrowserHelpersInsideEditorFolders()
+        {
+            const string edgePath = @"C:\Users\asus\AppData\Local\Programs\Trae CN\msedge.exe";
+            const string helperPath = @"C:\Users\asus\AppData\Local\Programs\PyCharm\cookie_exporter.exe";
+            const string toolchainPath = @"C:\mingw64\bin\gcc.exe";
+            const string pythonPath = @"C:\Python311\python.exe";
+            const string updaterPath = @"D:\cursor\Update.exe";
+
+            Assert.IsFalse(InvokeLooksLikeCodeEditorCandidate(edgePath));
+            Assert.IsFalse(InvokeLooksLikeCodeEditorCandidate(helperPath));
+            Assert.IsFalse(InvokeLooksLikeCodeEditorCandidate(toolchainPath));
+            Assert.IsFalse(InvokeLooksLikeCodeEditorCandidate(pythonPath));
+            Assert.IsFalse(InvokeLooksLikeCodeEditorCandidate(updaterPath));
+            Assert.AreEqual(string.Empty, InvokeResolveDetectedCodeEditorDisplayName(edgePath));
+            Assert.AreEqual(string.Empty, InvokeResolveDetectedCodeEditorDisplayName(helperPath));
+            Assert.AreEqual(string.Empty, InvokeResolveDetectedCodeEditorDisplayName(toolchainPath));
+            Assert.AreEqual(string.Empty, InvokeResolveDetectedCodeEditorDisplayName(pythonPath));
+            Assert.AreEqual(string.Empty, InvokeResolveDetectedCodeEditorDisplayName(updaterPath));
         }
     }
 }

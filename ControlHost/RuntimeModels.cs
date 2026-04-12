@@ -15,6 +15,7 @@ public sealed class PanelBootstrapResponse
     [JsonPropertyName("current_mode")] public string CurrentMode { get; set; } = "chat";
     [JsonPropertyName("current_avatar_preset_id")] public string CurrentAvatarPresetId { get; set; } = string.Empty;
     [JsonPropertyName("current_character_profile_id")] public string CurrentCharacterProfileId { get; set; } = string.Empty;
+    [JsonPropertyName("current_role_skill_id")] public string CurrentRoleSkillId { get; set; } = string.Empty;
     [JsonPropertyName("current_task_profile_id")] public string CurrentTaskProfileId { get; set; } = string.Empty;
     [JsonPropertyName("current_bundle_id")] public string CurrentBundleId { get; set; } = string.Empty;
     [JsonPropertyName("current_voice_profile_id")] public string CurrentVoiceProfileId { get; set; } = string.Empty;
@@ -35,6 +36,7 @@ public sealed class PanelBootstrapResponse
     [JsonPropertyName("avatar_presets")] public List<AvatarPresetOption> AvatarPresets { get; set; } = new();
     [JsonPropertyName("voice_profiles")] public List<VoiceProfileOption> VoiceProfiles { get; set; } = new();
     [JsonPropertyName("character_profiles")] public List<CharacterProfileOption> CharacterProfiles { get; set; } = new();
+    [JsonPropertyName("role_skills")] public List<RoleSkillOption> RoleSkills { get; set; } = new();
     [JsonPropertyName("task_profiles")] public List<TaskProfileOption> TaskProfiles { get; set; } = new();
     [JsonPropertyName("bundles")] public List<BundleProfileOption> Bundles { get; set; } = new();
     [JsonPropertyName("routing")] public RoutingState Routing { get; set; } = new();
@@ -43,6 +45,7 @@ public sealed class PanelBootstrapResponse
     [JsonPropertyName("integration_status")] public IntegrationStatus IntegrationStatus { get; set; } = new();
     [JsonPropertyName("applied_avatar_preset")] public AvatarPresetOption? AppliedAvatarPreset { get; set; }
     [JsonPropertyName("applied_character_profile")] public CharacterProfileOption? AppliedCharacterProfile { get; set; }
+    [JsonPropertyName("applied_role_skill")] public RoleSkillOption? AppliedRoleSkill { get; set; }
     [JsonPropertyName("applied_task_profile")] public TaskProfileOption? AppliedTaskProfile { get; set; }
     [JsonPropertyName("applied_bundle")] public BundleProfileOption? AppliedBundle { get; set; }
     [JsonPropertyName("tts_runtime")] public JsonElement TtsRuntime { get; set; }
@@ -189,8 +192,29 @@ public sealed class CharacterProfileOption
     [JsonPropertyName("example_dialogues")] public List<string> ExampleDialogues { get; set; } = new();
     [JsonPropertyName("voice_profile_id")] public string VoiceProfileId { get; set; } = string.Empty;
     [JsonPropertyName("avatar_preset_id")] public string AvatarPresetId { get; set; } = string.Empty;
+    [JsonPropertyName("role_skill_id")] public string RoleSkillId { get; set; } = string.Empty;
 
     public string DisplayName => !string.IsNullOrWhiteSpace(Name) ? Name : Id;
+}
+
+public sealed class RoleSkillOption
+{
+    [JsonPropertyName("id")] public string Id { get; set; } = string.Empty;
+    [JsonPropertyName("name")] public string Name { get; set; } = string.Empty;
+    [JsonPropertyName("description")] public string Description { get; set; } = string.Empty;
+    [JsonPropertyName("display_name")] public string DisplayNameValue { get; set; } = string.Empty;
+    [JsonPropertyName("installed_path")] public string InstalledPath { get; set; } = string.Empty;
+    [JsonPropertyName("entry_file")] public string EntryFile { get; set; } = string.Empty;
+    [JsonPropertyName("validation_status")] public string ValidationStatus { get; set; } = string.Empty;
+    [JsonPropertyName("validation_message")] public string ValidationMessage { get; set; } = string.Empty;
+    [JsonPropertyName("last_loaded_at")] public string LastLoadedAt { get; set; } = string.Empty;
+
+    public string DisplayName =>
+        !string.IsNullOrWhiteSpace(DisplayNameValue)
+            ? DisplayNameValue
+            : !string.IsNullOrWhiteSpace(Name)
+                ? Name
+                : Id;
 }
 
 public sealed class TaskProfileOption
@@ -256,6 +280,25 @@ public sealed class CharacterProfileListResponse
     [JsonPropertyName("error")] public string Error { get; set; } = string.Empty;
     [JsonPropertyName("current_character_profile_id")] public string CurrentCharacterProfileId { get; set; } = string.Empty;
     [JsonPropertyName("profiles")] public List<CharacterProfileOption> Profiles { get; set; } = new();
+}
+
+public sealed class RoleSkillListResponse
+{
+    [JsonPropertyName("success")] public bool Success { get; set; }
+    [JsonPropertyName("error")] public string Error { get; set; } = string.Empty;
+    [JsonPropertyName("current_role_skill_id")] public string CurrentRoleSkillId { get; set; } = string.Empty;
+    [JsonPropertyName("skills")] public List<RoleSkillOption> Skills { get; set; } = new();
+    [JsonPropertyName("applied_role_skill")] public RoleSkillOption? AppliedRoleSkill { get; set; }
+}
+
+public sealed class RoleSkillMutationResponse
+{
+    [JsonPropertyName("success")] public bool Success { get; set; }
+    [JsonPropertyName("error")] public string Error { get; set; } = string.Empty;
+    [JsonPropertyName("skill")] public RoleSkillOption? Skill { get; set; }
+    [JsonPropertyName("current_role_skill_id")] public string CurrentRoleSkillId { get; set; } = string.Empty;
+    [JsonPropertyName("skills")] public List<RoleSkillOption> Skills { get; set; } = new();
+    [JsonPropertyName("state")] public PanelBootstrapResponse? State { get; set; }
 }
 
 public sealed class CharacterProfileMutationResponse

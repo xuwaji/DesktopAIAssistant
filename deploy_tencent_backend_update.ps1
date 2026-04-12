@@ -1,5 +1,5 @@
 param(
-    [string]$Host = "101.35.20.156",
+    [string]$ServerHost = "101.35.20.156",
     [string]$User = "ubuntu",
     [string]$RemoteRoot = "/opt/desktop-ai/app",
     [string]$ServiceName = "desktop-ai-backend",
@@ -13,27 +13,46 @@ $files = @(
     "Python/backend_server.py",
     "Python/runtime_context.py",
     "Python/runtime_store.py",
+    "Python/role_skills.py",
     "Python/character_profiles.json",
     "Python/task_profiles.json",
     "Python/bundles.json"
 )
 
-Write-Host "Uploading backend files to $User@$Host ..."
+$directories = @(
+    "codex-skills/elysia-skill"
+)
+
+Write-Host "Uploading backend files to $User@$ServerHost ..."
+& ssh "$User@$ServerHost" "mkdir -p '$RemoteRoot/Python' '$RemoteRoot/codex-skills'"
 foreach ($relativePath in $files) {
     $localPath = Join-Path $repoRoot $relativePath
     if (-not (Test-Path -LiteralPath $localPath)) {
         throw "Missing local file: $relativePath"
     }
 
-    $remotePath = "$User@${Host}:$RemoteRoot/$relativePath"
+    $remotePath = "$User@${ServerHost}:$RemoteRoot/$relativePath"
     Write-Host "  -> $relativePath"
     & scp $localPath $remotePath
 }
 
-$pythonFiles = "Python/backend_server.py Python/runtime_context.py Python/runtime_store.py"
+foreach ($relativePath in $directories) {
+    $localPath = Join-Path $repoRoot $relativePath
+    if (-not (Test-Path -LiteralPath $localPath)) {
+        throw "Missing local directory: $relativePath"
+    }
+
+    $parentPath = Split-Path -Parent $relativePath
+    $remotePath = "$User@${ServerHost}:$RemoteRoot/$parentPath/"
+    Write-Host "  -> $relativePath/"
+    & scp -r $localPath $remotePath
+}
+
+$pythonFiles = "Python/backend_server.py Python/runtime_context.py Python/runtime_store.py Python/role_skills.py"
 $healthChecks = @(
     "curl -fsS http://127.0.0.1:9876/health",
     "curl -fsS http://127.0.0.1:9876/character/profiles",
+    "curl -fsS http://127.0.0.1:9876/role/skills",
     "curl -fsS http://127.0.0.1:9876/task/profiles",
     "curl -fsS http://127.0.0.1:9876/bundles"
 ) -join " && "
@@ -54,8 +73,8 @@ sleep 2
 $healthChecks
 "@
 
-Write-Host "Running remote validation on $Host ..."
-& ssh -t "$User@$Host" "bash -lc '$remoteCommand'"
+Write-Host "Running remote validation on $ServerHost ..."
+& ssh -t "$User@$ServerHost" "bash -lc '$remoteCommand'"
 
 Write-Host ""
 Write-Host "Backend update finished."

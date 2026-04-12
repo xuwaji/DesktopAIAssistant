@@ -8,6 +8,14 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Threading;
+using Microsoft.Win32;
+using Brush = System.Windows.Media.Brush;
+using Brushes = System.Windows.Media.Brushes;
+using Button = System.Windows.Controls.Button;
+using Color = System.Windows.Media.Color;
+using ComboBox = System.Windows.Controls.ComboBox;
+using Forms = System.Windows.Forms;
+using OpenFileDialog = Microsoft.Win32.OpenFileDialog;
 
 namespace DesktopAIAssistant.ControlHost;
 
@@ -25,6 +33,7 @@ public partial class MainWindow : Window
     private ConversationSessionSummary? selectedSession;
     private ChatModelProfile? selectedModel;
     private CharacterProfileOption? selectedCharacter;
+    private RoleSkillOption? selectedRoleSkill;
     private TaskProfileOption? selectedTask;
     private BundleProfileOption? selectedBundle;
     private bool suppressSessionSelectionChanged;
@@ -97,6 +106,7 @@ public partial class MainWindow : Window
 
         ApplyRemoteWorkspaceState(response);
         ApplyModelSources(response);
+        ApplyRoleSkillSources(response);
         ApplyCharacterSources(response);
         ApplyTaskSources(response);
         ApplyBundleSources(response);
@@ -338,6 +348,18 @@ public partial class MainWindow : Window
         SessionCodingOverrideComboBox.ItemsSource = overrideChoices.ToList();
     }
 
+    private void ApplyRoleSkillSources(PanelBootstrapResponse response)
+    {
+        List<RoleSkillOption> skills = response.RoleSkills ?? new List<RoleSkillOption>();
+        RoleSkillListBox.ItemsSource = skills;
+        CharacterRoleSkillComboBox.ItemsSource = skills;
+
+        string preferredId = selectedRoleSkill?.Id ?? response.CurrentRoleSkillId ?? string.Empty;
+        selectedRoleSkill = skills.FirstOrDefault(item => item.Id == preferredId) ?? skills.FirstOrDefault();
+        RoleSkillListBox.SelectedItem = selectedRoleSkill;
+        UpdateRoleSkillStatus(response);
+    }
+
     private void ApplyCharacterSources(PanelBootstrapResponse response)
     {
         List<CharacterProfileOption> profiles = response.CharacterProfiles ?? new List<CharacterProfileOption>();
@@ -428,6 +450,7 @@ public partial class MainWindow : Window
         StringBuilder builder = new();
         builder.AppendLine($"当前模式：{ToModeDisplayName(response.CurrentMode)}");
         builder.AppendLine($"当前人物：{GetCharacterDisplayName(response.CurrentCharacterProfileId)}");
+        builder.AppendLine($"当前角色 Skill：{GetRoleSkillDisplayName(response.CurrentRoleSkillId)}");
         builder.AppendLine($"当前任务：{GetTaskDisplayName(response.CurrentTaskProfileId)}");
         builder.AppendLine($"当前配套：{GetBundleDisplayName(response.CurrentBundleId)}");
         builder.AppendLine($"当前语音：{GetVoiceDisplayName(response.CurrentVoiceProfileId)}");
@@ -499,12 +522,33 @@ public partial class MainWindow : Window
 
         int exampleCount = selectedCharacter.ExampleDialogues?.Count ?? 0;
         int forbiddenCount = selectedCharacter.ForbiddenPatterns?.Count ?? 0;
-        return $"人物：{selectedCharacter.DisplayName}\n语音：{GetVoiceDisplayName(selectedCharacter.VoiceProfileId)}\n外观：{GetAvatarDisplayName(selectedCharacter.AvatarPresetId)}\n示例数：{exampleCount}\n禁忌数：{forbiddenCount}";
+        return $"人物：{selectedCharacter.DisplayName}\n角色 Skill：{GetRoleSkillDisplayName(selectedCharacter.RoleSkillId)}\n语音：{GetVoiceDisplayName(selectedCharacter.VoiceProfileId)}\n外观：{GetAvatarDisplayName(selectedCharacter.AvatarPresetId)}\n示例数：{exampleCount}\n禁忌数：{forbiddenCount}";
     }
 
     private void UpdateSelectionSummary(PanelBootstrapResponse? response)
     {
         CurrentSelectionSummaryTextBlock.Text = BuildSelectionSummary(response);
+    }
+
+    private void UpdateRoleSkillStatus(PanelBootstrapResponse? response)
+    {
+        if (RoleSkillStatusTextBlock == null)
+        {
+            return;
+        }
+
+        if (response == null)
+        {
+            RoleSkillStatusTextBlock.Text = "等待 Runtime 角色 Skill 状态。";
+            return;
+        }
+
+        string currentName = GetRoleSkillDisplayName(response.CurrentRoleSkillId);
+        string selectedName = selectedRoleSkill?.DisplayName ?? "-";
+        string validation = selectedRoleSkill == null
+            ? "-"
+            : string.IsNullOrWhiteSpace(selectedRoleSkill.ValidationStatus) ? "unknown" : selectedRoleSkill.ValidationStatus;
+        RoleSkillStatusTextBlock.Text = $"当前：{currentName}\n选中：{selectedName} · {validation}";
     }
 
     private void ResetModelEditor()
@@ -530,7 +574,7 @@ public partial class MainWindow : Window
         }
 
         ModelNameTextBox.Text = model.Name;
-        ModelProviderTextBox.Text = model.Provider;
+        ModelProviderTextBox.Text = "openai_compatible";
         ModelApiUrlTextBox.Text = model.ApiUrl;
         ModelApiKeyTextBox.Text = model.ApiKey;
         ModelIdTextBox.Text = model.Model;
@@ -550,7 +594,7 @@ public partial class MainWindow : Window
         {
             Id = selectedModel?.Id ?? string.Empty,
             Name = ModelNameTextBox.Text.Trim(),
-            Provider = ModelProviderTextBox.Text.Trim(),
+            Provider = "openai_compatible",
             ApiUrl = ModelApiUrlTextBox.Text.Trim(),
             ApiKey = ModelApiKeyTextBox.Text.Trim(),
             Model = ModelIdTextBox.Text.Trim(),
@@ -573,6 +617,7 @@ public partial class MainWindow : Window
         CharacterSetCurrentCheckBox.IsChecked = false;
         CharacterVoiceComboBox.SelectedItem = null;
         CharacterAvatarComboBox.SelectedItem = null;
+        CharacterRoleSkillComboBox.SelectedItem = null;
     }
 
     private void PopulateCharacterEditor(CharacterProfileOption? profile)
@@ -592,12 +637,14 @@ public partial class MainWindow : Window
         CharacterSetCurrentCheckBox.IsChecked = bootstrap != null && bootstrap.CurrentCharacterProfileId == profile.Id;
         CharacterVoiceComboBox.SelectedItem = (bootstrap?.VoiceProfiles ?? new List<VoiceProfileOption>()).FirstOrDefault(item => item.Id == profile.VoiceProfileId);
         CharacterAvatarComboBox.SelectedItem = (bootstrap?.AvatarPresets ?? new List<AvatarPresetOption>()).FirstOrDefault(item => item.Id == profile.AvatarPresetId);
+        CharacterRoleSkillComboBox.SelectedItem = (bootstrap?.RoleSkills ?? new List<RoleSkillOption>()).FirstOrDefault(item => item.Id == profile.RoleSkillId);
     }
 
     private object BuildCharacterPayload()
     {
         VoiceProfileOption? voice = CharacterVoiceComboBox.SelectedItem as VoiceProfileOption;
         AvatarPresetOption? avatar = CharacterAvatarComboBox.SelectedItem as AvatarPresetOption;
+        RoleSkillOption? roleSkill = CharacterRoleSkillComboBox.SelectedItem as RoleSkillOption;
         return new
         {
             name = CharacterNameTextBox.Text.Trim(),
@@ -608,6 +655,7 @@ public partial class MainWindow : Window
             example_dialogues = ParseMultilineList(CharacterExampleDialoguesTextBox.Text),
             voice_profile_id = voice?.Id ?? string.Empty,
             avatar_preset_id = avatar?.Id ?? string.Empty,
+            role_skill_id = roleSkill?.Id ?? string.Empty,
             set_as_current = CharacterSetCurrentCheckBox.IsChecked ?? false,
         };
     }
@@ -717,6 +765,10 @@ public partial class MainWindow : Window
         (bootstrap?.CharacterProfiles ?? new List<CharacterProfileOption>()).FirstOrDefault(item => item.Id == profileId)?.DisplayName
         ?? (string.IsNullOrWhiteSpace(profileId) ? "-" : profileId);
 
+    private string GetRoleSkillDisplayName(string skillId) =>
+        (bootstrap?.RoleSkills ?? new List<RoleSkillOption>()).FirstOrDefault(item => item.Id == skillId)?.DisplayName
+        ?? (string.IsNullOrWhiteSpace(skillId) ? "-" : skillId);
+
     private string GetTaskDisplayName(string profileId) =>
         (bootstrap?.TaskProfiles ?? new List<TaskProfileOption>()).FirstOrDefault(item => item.Id == profileId)?.DisplayName
         ?? (string.IsNullOrWhiteSpace(profileId) ? "-" : profileId);
@@ -820,15 +872,9 @@ public partial class MainWindow : Window
         string normalized = (templateId ?? string.Empty).Trim().ToLowerInvariant();
         switch (normalized)
         {
-            case "claude":
-                ModelNameTextBox.Text = "Claude Official";
-                ModelProviderTextBox.Text = "anthropic";
-                ModelApiUrlTextBox.Text = "https://api.anthropic.com/v1";
-                ModelIdTextBox.Text = "claude-sonnet-4-5";
-                break;
             case "openai":
                 ModelNameTextBox.Text = "OpenAI";
-                ModelProviderTextBox.Text = "openai";
+                ModelProviderTextBox.Text = "openai_compatible";
                 ModelApiUrlTextBox.Text = "https://api.openai.com/v1";
                 ModelIdTextBox.Text = "gpt-5.4-mini";
                 break;
@@ -1048,6 +1094,154 @@ public partial class MainWindow : Window
         selectedCharacter = CharacterListBox.SelectedItem as CharacterProfileOption;
         PopulateCharacterEditor(selectedCharacter);
         UpdateSelectionSummary(bootstrap);
+    }
+
+    private void RoleSkillListBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        selectedRoleSkill = RoleSkillListBox.SelectedItem as RoleSkillOption;
+        UpdateRoleSkillStatus(bootstrap);
+        UpdateSelectionSummary(bootstrap);
+    }
+
+    private async Task ImportRoleSkillAsync(string sourcePath)
+    {
+        if (string.IsNullOrWhiteSpace(sourcePath))
+        {
+            return;
+        }
+
+        RoleSkillMutationResponse response = await runtimeClient.ImportRoleSkillAsync(
+            new
+            {
+                source_path = sourcePath.Trim(),
+                set_as_current = true,
+            });
+
+        if (response.Success && response.Skill != null)
+        {
+            selectedRoleSkill = response.Skill;
+        }
+
+        string statusMessage = response.Success ? "角色 Skill 已导入并设为当前。" : response.Error;
+        if (response.State != null)
+        {
+            bootstrap = response.State;
+            ApplyBootstrap(response.State);
+            StatusTextBlock.Text = statusMessage;
+            return;
+        }
+
+        await RefreshBootstrapAsync();
+        StatusTextBlock.Text = statusMessage;
+    }
+
+    private async void ImportRoleSkillFolderButton_Click(object sender, RoutedEventArgs e)
+    {
+        using Forms.FolderBrowserDialog dialog = new()
+        {
+            Description = "选择包含 SKILL.md 的角色 Skill 文件夹",
+            UseDescriptionForTitle = true,
+        };
+
+        if (dialog.ShowDialog() == Forms.DialogResult.OK)
+        {
+            await ImportRoleSkillAsync(dialog.SelectedPath);
+        }
+    }
+
+    private async void ImportRoleSkillFileButton_Click(object sender, RoutedEventArgs e)
+    {
+        OpenFileDialog dialog = new()
+        {
+            Title = "选择角色 Skill 的 SKILL.md",
+            Filter = "Skill 文件 (SKILL.md)|SKILL.md|Markdown 文件 (*.md)|*.md|所有文件 (*.*)|*.*",
+            CheckFileExists = true,
+        };
+
+        if (dialog.ShowDialog(this) == true)
+        {
+            await ImportRoleSkillAsync(dialog.FileName);
+        }
+    }
+
+    private async void ReloadRoleSkillButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (selectedRoleSkill == null)
+        {
+            StatusTextBlock.Text = "请先选择一个角色 Skill。";
+            return;
+        }
+
+        RoleSkillMutationResponse response = await runtimeClient.ReloadRoleSkillAsync(selectedRoleSkill.Id);
+        if (response.Success && response.Skill != null)
+        {
+            selectedRoleSkill = response.Skill;
+        }
+
+        await RefreshBootstrapAsync();
+        StatusTextBlock.Text = response.Success ? "角色 Skill 已重新加载。" : response.Error;
+    }
+
+    private async void BindRoleSkillButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (selectedCharacter == null)
+        {
+            StatusTextBlock.Text = "请先选择一个人物。";
+            return;
+        }
+        if (selectedRoleSkill == null)
+        {
+            StatusTextBlock.Text = "请先选择一个角色 Skill。";
+            return;
+        }
+
+        RoleSkillMutationResponse response = await runtimeClient.ApplyRoleSkillAsync(
+            selectedRoleSkill.Id,
+            new
+            {
+                bind_to_character_id = selectedCharacter.Id,
+                set_as_current_character = false,
+            });
+
+        string statusMessage = response.Success ? "角色 Skill 已绑定到人物并设为当前。" : response.Error;
+        if (response.State != null)
+        {
+            bootstrap = response.State;
+            ApplyBootstrap(response.State);
+            StatusTextBlock.Text = statusMessage;
+            return;
+        }
+
+        await RefreshBootstrapAsync();
+        StatusTextBlock.Text = statusMessage;
+    }
+
+    private async void ApplyRoleSkillButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (selectedRoleSkill == null)
+        {
+            StatusTextBlock.Text = "请先选择一个角色 Skill。";
+            return;
+        }
+
+        RoleSkillMutationResponse response = await runtimeClient.ApplyRoleSkillAsync(
+            selectedRoleSkill.Id,
+            new
+            {
+                set_as_current_character = false,
+            });
+
+        string statusMessage = response.Success ? "角色 Skill 已设为当前。" : response.Error;
+        if (response.State != null)
+        {
+            bootstrap = response.State;
+            ApplyBootstrap(response.State);
+            StatusTextBlock.Text = statusMessage;
+            return;
+        }
+
+        await RefreshBootstrapAsync();
+        StatusTextBlock.Text = statusMessage;
     }
 
     private void NewCharacterButton_Click(object sender, RoutedEventArgs e)

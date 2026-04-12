@@ -59,10 +59,20 @@ from mode_skills import (
     build_presentation_policy,
     classify_tool_action,
     infer_chat_light_actions,
+    looks_like_code_file_request,
     normalize_mode as normalize_skill_mode,
     resolve_route_strategy,
     select_active_skill_ids,
     should_auto_switch_to_coding_mode,
+)
+from role_skills import (
+    RoleSkillError,
+    build_role_skill_system_messages,
+    find_role_skill,
+    import_role_skill,
+    load_role_skill_registry,
+    scan_installed_role_skills,
+    sanitize_role_skill_id,
 )
 from runtime_context import DesktopRuntimeContext
 from starlette.datastructures import FormData, UploadFile
@@ -77,9 +87,16 @@ AVATAR_PRESETS_PATH = ROOT_DIR / "avatar_presets.json"
 CHARACTER_PROFILES_PATH = ROOT_DIR / "character_profiles.json"
 TASK_PROFILES_PATH = ROOT_DIR / "task_profiles.json"
 BUNDLES_PATH = ROOT_DIR / "bundles.json"
+ROLE_SKILLS_PATH = ROOT_DIR / "role_skills.json"
+ROLE_SKILLS_ROOT = ROOT_DIR.parent / "codex-skills"
 APP_SETTINGS_PATH = ROOT_DIR.parent / "settings.json"
 MAX_REQUEST_SIZE_BYTES = 25 * 1024 * 1024
 VALID_SESSION_MODES = set(MODE_SKILL_VALID_SESSION_MODES)
+DEFAULT_FILE_GENERATION_PERMISSIONS = {
+    "enabled": True,
+    "allowOverwriteExistingFiles": False,
+    "allowMultiFileGeneration": False,
+}
 
 
 class MultipartFieldAdapter:
@@ -341,6 +358,22 @@ PLACEHOLDER_CHAT_KEYS = {
     "REPLACE_ME",
     "CHANGE_ME",
 }
+SUPPORTED_CHAT_PROVIDER = "openai_compatible"
+
+
+def normalize_chat_provider(value: Any) -> str:
+    normalized = str(value or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if normalized in {"", "openai", "openai_compatible", "openai_compat", "compatible"}:
+        return SUPPORTED_CHAT_PROVIDER
+    return normalized
+
+
+def is_supported_chat_provider(value: Any) -> bool:
+    return normalize_chat_provider(value) == SUPPORTED_CHAT_PROVIDER
+
+
+def coerce_chat_provider(value: Any) -> str:
+    return normalize_chat_provider(value) if is_supported_chat_provider(value) else SUPPORTED_CHAT_PROVIDER
 
 # 默认配置：磁盘上无 json 或缺键时使用；环境变量 ENV_OVERRIDES 可覆盖同名项
 DEFAULT_CONFIG: Dict[str, Any] = {
@@ -389,6 +422,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "indextts_api_key": "",
     "indextts_timeout_seconds": 90,
     "indextts_auth_scheme": "bearer",
+    "gptsovits_api_key": "",
+    "gptsovits_timeout_seconds": 90,
+    "gptsovits_auth_scheme": "bearer",
 }
 
 # 环境变量名 -> 配置键；便于容器/CI 注入密钥而不改文件
@@ -437,6 +473,9 @@ ENV_OVERRIDES = {
     "indextts_api_key": "DESKTOP_AI_INDEXTTS_API_KEY",
     "indextts_timeout_seconds": "DESKTOP_AI_INDEXTTS_TIMEOUT_SECONDS",
     "indextts_auth_scheme": "DESKTOP_AI_INDEXTTS_AUTH_SCHEME",
+    "gptsovits_api_key": "DESKTOP_AI_GPTSOVITS_API_KEY",
+    "gptsovits_timeout_seconds": "DESKTOP_AI_GPTSOVITS_TIMEOUT_SECONDS",
+    "gptsovits_auth_scheme": "DESKTOP_AI_GPTSOVITS_AUTH_SCHEME",
 }
 
 # 直连 /chat 时使用的默认系统人设（多 profile 时每条 profile 可自带 system_prompt 覆盖）
@@ -531,10 +570,11 @@ def ensure_config_file_exists() -> None:
     template["executor_default_device_id"] = "desktop-main"
     template["executor_registration_token"] = "CHANGE_ME_EXECUTOR_REGISTRATION_TOKEN"
     template["executor_client_token"] = "CHANGE_ME_EXECUTOR_CLIENT_TOKEN"
-    template["tts_provider"] = "indextts"
+    template["tts_provider"] = "gptsovits"
     template["tts_voice"] = "aili-main"
-    template["indextts_api_url"] = "YOUR_INDEXTTS_API_URL"
-    template["indextts_api_key"] = "YOUR_INDEXTTS_API_KEY"
+    template["gptsovits_api_key"] = "YOUR_GPTSOVITS_API_KEY"
+    template["gptsovits_timeout_seconds"] = 90
+    template["gptsovits_auth_scheme"] = "bearer"
 
     try:
         CONFIG_PATH.write_text(json.dumps(template, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -571,6 +611,7 @@ def load_config() -> Dict[str, Any]:
         "stt_dashscope_timeout_seconds",
         "executor_lease_seconds",
         "indextts_timeout_seconds",
+        "gptsovits_timeout_seconds",
     ):
         config[int_key] = parse_int(config.get(int_key), DEFAULT_CONFIG[int_key])
 
@@ -597,7 +638,7 @@ def load_config() -> Dict[str, Any]:
     config["host"] = str(config["host"]).strip() or DEFAULT_CONFIG["host"]
     config["chat_api_key"] = str(config.get("chat_api_key", "")).strip()
     config["chat_model"] = str(config.get("chat_model", DEFAULT_CONFIG["chat_model"])).strip() or DEFAULT_CONFIG["chat_model"]
-    config["chat_provider"] = str(config.get("chat_provider", DEFAULT_CONFIG["chat_provider"])).strip().lower() or DEFAULT_CONFIG["chat_provider"]
+    config["chat_provider"] = coerce_chat_provider(config.get("chat_provider", DEFAULT_CONFIG["chat_provider"]))
     config["default_chat_profile"] = str(config.get("default_chat_profile", "")).strip()
     config["default_agent_chat_profile"] = str(config.get("default_agent_chat_profile", "")).strip()
     config["whisper_model"] = str(config.get("whisper_model", DEFAULT_CONFIG["whisper_model"])).strip() or DEFAULT_CONFIG["whisper_model"]
@@ -640,6 +681,9 @@ def load_config() -> Dict[str, Any]:
     config["indextts_api_key"] = str(config.get("indextts_api_key", DEFAULT_CONFIG["indextts_api_key"])).strip()
     config["indextts_timeout_seconds"] = max(10, int(config.get("indextts_timeout_seconds", DEFAULT_CONFIG["indextts_timeout_seconds"])))
     config["indextts_auth_scheme"] = str(config.get("indextts_auth_scheme", DEFAULT_CONFIG["indextts_auth_scheme"])).strip().lower() or DEFAULT_CONFIG["indextts_auth_scheme"]
+    config["gptsovits_api_key"] = str(config.get("gptsovits_api_key", DEFAULT_CONFIG["gptsovits_api_key"])).strip()
+    config["gptsovits_timeout_seconds"] = max(10, int(config.get("gptsovits_timeout_seconds", DEFAULT_CONFIG["gptsovits_timeout_seconds"])))
+    config["gptsovits_auth_scheme"] = str(config.get("gptsovits_auth_scheme", DEFAULT_CONFIG["gptsovits_auth_scheme"])).strip().lower() or DEFAULT_CONFIG["gptsovits_auth_scheme"]
 
     if config["stt_provider"] == "local" and config["stt_fallback_provider"] in {"", "none"} and config["dashscope_api_key"]:
         config["stt_fallback_provider"] = "dashscope"
@@ -826,7 +870,7 @@ def build_legacy_chat_profile(config: Dict[str, Any]) -> ChatProfile:
     return ChatProfile(
         profile_id="default",
         name=profile_name,
-        provider=str(config.get("chat_provider", DEFAULT_CONFIG["chat_provider"])).strip().lower() or DEFAULT_CONFIG["chat_provider"],
+        provider=coerce_chat_provider(config.get("chat_provider", DEFAULT_CONFIG["chat_provider"])),
         api_url=api_url,
         api_key=str(config.get("chat_api_key", "")).strip(),
         model=model,
@@ -852,7 +896,7 @@ def parse_chat_profile(raw_profile: Any, index: int) -> Optional[ChatProfile]:
     return ChatProfile(
         profile_id=profile_id,
         name=raw_name or profile_id,
-        provider=str(raw_profile.get("provider", DEFAULT_CONFIG["chat_provider"])).strip().lower() or DEFAULT_CONFIG["chat_provider"],
+        provider=coerce_chat_provider(raw_profile.get("provider", DEFAULT_CONFIG["chat_provider"])),
         api_url=str(raw_profile.get("api_url", raw_profile.get("chat_api_url", DEFAULT_CONFIG["chat_api_url"]))).strip().rstrip("/"),
         api_key=str(raw_profile.get("api_key", raw_profile.get("chat_api_key", ""))).strip(),
         model=str(raw_profile.get("model", raw_profile.get("chat_model", DEFAULT_CONFIG["chat_model"]))).strip(),
@@ -958,6 +1002,15 @@ def ensure_character_profiles_file_exists() -> None:
         if isinstance(presets, list) and presets:
             default_avatar_preset_id = str(presets[0].get("id", "") or "").strip()
 
+    default_role_skill_id = ""
+    if isinstance(globals().get("ROLE_SKILL_STATE"), dict):
+        default_role_skill_id = sanitize_role_skill_id(
+            globals()["ROLE_SKILL_STATE"].get("current_role_skill_id", ""),
+            "",
+        )
+    if not default_role_skill_id and (ROLE_SKILLS_ROOT / "elysia-skill" / "SKILL.md").exists():
+        default_role_skill_id = "elysia-skill"
+
     template = {
         "current_character_profile_id": "elysia-main",
         "profiles": [
@@ -980,6 +1033,7 @@ def ensure_character_profiles_file_exists() -> None:
                 ],
                 "voice_profile_id": str(CONFIG.get('tts_voice', 'aili-main') or 'aili-main').strip() or "aili-main",
                 "avatar_preset_id": default_avatar_preset_id,
+                "role_skill_id": default_role_skill_id,
             }
         ],
     }
@@ -1087,6 +1141,9 @@ def load_character_profiles() -> Dict[str, Any]:
         if profile_id in seen_ids:
             continue
         seen_ids.add(profile_id)
+        role_skill_id = sanitize_role_skill_id(raw_item.get("role_skill_id"), "")
+        if not role_skill_id and profile_id == "elysia-main" and find_role_skill("elysia-skill", globals().get("ROLE_SKILL_STATE", {})):
+            role_skill_id = "elysia-skill"
         profiles.append(
             {
                 "id": profile_id,
@@ -1101,6 +1158,7 @@ def load_character_profiles() -> Dict[str, Any]:
                 ).strip()
                 or fallback_voice_profile_id,
                 "avatar_preset_id": sanitize_identifier(raw_item.get("avatar_preset_id"), "") if raw_item.get("avatar_preset_id") else "",
+                "role_skill_id": role_skill_id,
             }
         )
 
@@ -1250,6 +1308,18 @@ def save_bundle_profiles_state(state: Dict[str, Any]) -> Dict[str, Any]:
     return _save_json_state(BUNDLES_PATH, payload)
 
 
+def load_role_skill_state() -> Dict[str, Any]:
+    return load_role_skill_registry(ROLE_SKILLS_ROOT, ROLE_SKILLS_PATH)
+
+
+def save_role_skill_state(state: Dict[str, Any]) -> Dict[str, Any]:
+    payload = {
+        "current_role_skill_id": sanitize_role_skill_id(state.get("current_role_skill_id"), ""),
+        "skills": list(state.get("skills", []) or []),
+    }
+    return _save_json_state(ROLE_SKILLS_PATH, payload)
+
+
 def serialize_character_profile(profile: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "id": str(profile.get("id", "") or "").strip(),
@@ -1261,6 +1331,21 @@ def serialize_character_profile(profile: Dict[str, Any]) -> Dict[str, Any]:
         "example_dialogues": _normalize_text_list(profile.get("example_dialogues")),
         "voice_profile_id": str(profile.get("voice_profile_id", "") or "").strip(),
         "avatar_preset_id": str(profile.get("avatar_preset_id", "") or "").strip(),
+        "role_skill_id": sanitize_role_skill_id(profile.get("role_skill_id"), ""),
+    }
+
+
+def serialize_role_skill(skill: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "id": sanitize_role_skill_id(skill.get("id"), ""),
+        "name": str(skill.get("name", "") or "").strip(),
+        "description": str(skill.get("description", "") or "").strip(),
+        "display_name": str(skill.get("display_name", skill.get("name", "")) or "").strip(),
+        "installed_path": str(skill.get("installed_path", "") or "").strip(),
+        "entry_file": str(skill.get("entry_file", "") or "").strip(),
+        "validation_status": str(skill.get("validation_status", "") or "").strip(),
+        "validation_message": str(skill.get("validation_message", "") or "").strip(),
+        "last_loaded_at": str(skill.get("last_loaded_at", "") or "").strip(),
     }
 
 
@@ -1290,6 +1375,14 @@ def serialize_bundle_profile(bundle: Dict[str, Any]) -> Dict[str, Any]:
 
 def list_character_profiles() -> List[Dict[str, Any]]:
     return [serialize_character_profile(item) for item in CHARACTER_PROFILE_STATE.get("profiles", [])]
+
+
+def list_role_skills() -> List[Dict[str, Any]]:
+    return [serialize_role_skill(item) for item in ROLE_SKILL_STATE.get("skills", [])]
+
+
+def find_installed_role_skill(skill_id: Optional[str]) -> Optional[Dict[str, Any]]:
+    return find_role_skill(skill_id, ROLE_SKILL_STATE)
 
 
 def find_character_profile(profile_id: Optional[str]) -> Optional[Dict[str, Any]]:
@@ -1331,6 +1424,7 @@ DEFAULT_AGENT_CHAT_PROFILE_ID = resolve_default_profile_id(
 )
 AGENT_RUNTIME = DesktopAgentRuntime(CONFIG, CHAT_PROFILES, DEFAULT_AGENT_CHAT_PROFILE_ID)
 AVATAR_PRESET_STATE = load_avatar_presets()
+ROLE_SKILL_STATE = load_role_skill_state()
 CHARACTER_PROFILE_STATE = load_character_profiles()
 TASK_PROFILE_STATE = load_task_profiles()
 BUNDLE_STATE = load_bundle_profiles()
@@ -1344,6 +1438,7 @@ def reload_runtime_configuration() -> None:
     global DEFAULT_AGENT_CHAT_PROFILE_ID
     global AGENT_RUNTIME
     global AVATAR_PRESET_STATE
+    global ROLE_SKILL_STATE
     global CHARACTER_PROFILE_STATE
     global TASK_PROFILE_STATE
     global BUNDLE_STATE
@@ -1356,6 +1451,7 @@ def reload_runtime_configuration() -> None:
     )
     AGENT_RUNTIME = DesktopAgentRuntime(CONFIG, CHAT_PROFILES, DEFAULT_AGENT_CHAT_PROFILE_ID)
     AVATAR_PRESET_STATE = load_avatar_presets()
+    ROLE_SKILL_STATE = load_role_skill_state()
     CHARACTER_PROFILE_STATE = load_character_profiles()
     TASK_PROFILE_STATE = load_task_profiles()
     BUNDLE_STATE = load_bundle_profiles()
@@ -1525,6 +1621,27 @@ def get_current_character_profile_id(thread_id: Optional[str] = None) -> str:
     return str(profile.get("id", "") or "").strip() if profile else ""
 
 
+def get_current_role_skill_id(thread_id: Optional[str] = None) -> str:
+    profile = get_current_character_profile(thread_id)
+    profile_role_skill_id = sanitize_role_skill_id((profile or {}).get("role_skill_id"), "")
+    if profile_role_skill_id and find_installed_role_skill(profile_role_skill_id):
+        return profile_role_skill_id
+
+    state = RUNTIME.get_control_panel_state()
+    requested_role_skill_id = sanitize_role_skill_id(state.get("current_role_skill_id"), "")
+    if requested_role_skill_id and find_installed_role_skill(requested_role_skill_id):
+        return requested_role_skill_id
+
+    configured_role_skill_id = sanitize_role_skill_id(ROLE_SKILL_STATE.get("current_role_skill_id", ""), "")
+    if configured_role_skill_id and find_installed_role_skill(configured_role_skill_id):
+        return configured_role_skill_id
+
+    for skill in ROLE_SKILL_STATE.get("skills", []):
+        if skill.get("validation_status") == "valid":
+            return sanitize_role_skill_id(skill.get("id"), "")
+    return ""
+
+
 def get_current_task_profile_id(thread_id: Optional[str] = None) -> str:
     profile = get_current_task_profile(thread_id)
     return str(profile.get("id", "") or "").strip() if profile else ""
@@ -1645,6 +1762,8 @@ def get_control_panel_state() -> Dict[str, Any]:
         state["current_avatar_preset_id"] = get_current_avatar_preset_id()
     if not state.get("current_character_profile_id"):
         state["current_character_profile_id"] = get_current_character_profile_id()
+    if not state.get("current_role_skill_id"):
+        state["current_role_skill_id"] = get_current_role_skill_id()
     if not state.get("current_task_profile_id"):
         state["current_task_profile_id"] = get_current_task_profile_id()
     if not state.get("current_bundle_id"):
@@ -1658,6 +1777,8 @@ def update_control_panel_state(updates: Optional[Dict[str, Any]] = None) -> Dict
     normalized_updates = dict(updates or {})
     if "current_mode" in normalized_updates:
         normalized_updates["current_mode"] = normalize_session_mode(normalized_updates.get("current_mode"))
+    if "current_role_skill_id" in normalized_updates:
+        normalized_updates["current_role_skill_id"] = sanitize_role_skill_id(normalized_updates.get("current_role_skill_id"), "")
     return RUNTIME.update_control_panel_state(normalized_updates)
 
 
@@ -1802,11 +1923,68 @@ def apply_character_profile_state(profile_id: str) -> Tuple[Optional[Dict[str, A
         "current_character_profile_id": profile["id"],
         "current_voice_profile_id": profile.get("voice_profile_id", ""),
         "current_avatar_preset_id": profile.get("avatar_preset_id", ""),
+        "current_role_skill_id": sanitize_role_skill_id(profile.get("role_skill_id"), ""),
         "current_bundle_id": "",
     }
     updated_state = update_control_panel_state(updates)
     _persist_active_profile_state(updated_state)
     return serialize_character_profile(profile), None
+
+
+def bind_role_skill_to_character(profile_id: str, role_skill_id: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    normalized_profile_id = sanitize_identifier(profile_id, "")
+    normalized_role_skill_id = sanitize_role_skill_id(role_skill_id, "")
+    if not normalized_profile_id:
+        return None, "人物 id 不能为空。"
+    if not normalized_role_skill_id or find_installed_role_skill(normalized_role_skill_id) is None:
+        return None, "未知角色 Skill。"
+
+    target_profile = None
+    for profile in CHARACTER_PROFILE_STATE.get("profiles", []):
+        if str(profile.get("id", "") or "").strip() == normalized_profile_id:
+            target_profile = profile
+            break
+    if target_profile is None:
+        return None, "人物不存在。"
+
+    target_profile["role_skill_id"] = normalized_role_skill_id
+    save_character_profiles_state(CHARACTER_PROFILE_STATE)
+    return serialize_character_profile(target_profile), None
+
+
+def apply_role_skill_state(
+    skill_id: str,
+    *,
+    bind_to_character_id: Optional[str] = None,
+    set_as_current_character: bool = False,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    normalized_skill_id = sanitize_role_skill_id(skill_id, "")
+    skill = find_installed_role_skill(normalized_skill_id)
+    if skill is None or skill.get("validation_status") != "valid":
+        return None, "未知或不可用的角色 Skill。"
+
+    character_profile = None
+    bind_profile_id = sanitize_identifier(bind_to_character_id, "") if bind_to_character_id else ""
+    if bind_profile_id:
+        character_profile, error = bind_role_skill_to_character(bind_profile_id, normalized_skill_id)
+        if error:
+            return None, error
+
+    updates = {
+        "current_role_skill_id": normalized_skill_id,
+        "current_bundle_id": "",
+    }
+    if set_as_current_character and character_profile is not None:
+        updates.update(
+            {
+                "current_character_profile_id": character_profile.get("id", ""),
+                "current_voice_profile_id": character_profile.get("voice_profile_id", ""),
+                "current_avatar_preset_id": character_profile.get("avatar_preset_id", ""),
+            }
+        )
+    updated_state = update_control_panel_state(updates)
+    _persist_active_profile_state(updated_state)
+    return serialize_role_skill(skill), None
 
 
 def apply_task_profile_state(profile_id: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
@@ -1837,6 +2015,7 @@ def apply_bundle_profile_state(bundle_id: str) -> Tuple[Optional[Dict[str, Any]]
         "current_task_profile_id": task_profile["id"],
         "current_voice_profile_id": character_profile.get("voice_profile_id", ""),
         "current_avatar_preset_id": character_profile.get("avatar_preset_id", ""),
+        "current_role_skill_id": sanitize_role_skill_id(character_profile.get("role_skill_id"), ""),
     }
     updated_state = update_control_panel_state(updates)
     _persist_active_profile_state(updated_state, clear_session_model_overrides=True)
@@ -2220,6 +2399,43 @@ def resolve_effective_tts_voice(requested_voice: Optional[str], thread_id: Optio
     return str(getattr(RUNTIME.tts_service, "default_voice", CONFIG.get("tts_voice", "")) or "").strip()
 
 
+def build_spoken_text_for_tts(text: str, thread_id: Optional[str] = None) -> str:
+    normalized_text = sanitize_model_response(text or "").strip()
+    if not normalized_text:
+        return "……"
+
+    code_heavy = (
+        "```" in normalized_text
+        or "[WRITEFILE:" in normalized_text.upper()
+        or len(normalized_text) > 420
+        or bool(re.search(r"(?m)^\s*(def|class|import|from|using|public|private|const|let|var|function)\b", normalized_text))
+    )
+    if code_heavy:
+        role_skill_id = get_current_role_skill_id(thread_id)
+        prefix = "好啦，" if role_skill_id else ""
+        return (
+            f"{prefix}这部分我已经整理好了。完整代码、命令和关键步骤我放在屏幕上，"
+            "语音这边就不逐字念代码啦，你可以直接照着屏幕看。"
+        )
+
+    if len(normalized_text) <= 220:
+        return normalized_text
+
+    sentence_match = re.match(r"^(.{40,220}?[。！？!?])", normalized_text, re.DOTALL)
+    if sentence_match:
+        return sentence_match.group(1).strip() + "后面的细节我放在屏幕上。"
+    return normalized_text[:180].rstrip() + "……后面的细节我放在屏幕上。"
+
+
+def attach_spoken_text(response_payload: Dict[str, Any], thread_id: Optional[str]) -> str:
+    visible_response = str(response_payload.get("response", "") or "……")
+    spoken_text = str(response_payload.get("spoken_text", "") or "").strip()
+    if not spoken_text:
+        spoken_text = build_spoken_text_for_tts(visible_response, thread_id=thread_id)
+    response_payload["spoken_text"] = spoken_text
+    return spoken_text
+
+
 async def synthesize_optional_tts(
     text: str,
     voice: Optional[str],
@@ -2577,6 +2793,10 @@ def build_character_system_messages(thread_id: Optional[str] = None) -> List[str
     example_message = _build_profile_rule_message("参考对话风格", _normalize_text_list(profile.get("example_dialogues")))
     if example_message:
         messages.append(example_message)
+
+    role_skill_id = sanitize_role_skill_id(profile.get("role_skill_id"), "") or get_current_role_skill_id(thread_id)
+    if role_skill_id:
+        messages.extend(build_role_skill_system_messages(role_skill_id, ROLE_SKILL_STATE))
 
     return messages
 
@@ -4629,6 +4849,8 @@ def build_turn_context(user_message: str, requested_mode: Optional[str]) -> Dict
         normalized_mode = "coding"
     active_skills = select_active_skill_ids(user_message, normalized_mode)
     extra_system_messages = build_mode_system_messages(user_message, normalized_mode, active_skills)
+    if normalized_mode == "coding" and looks_like_code_file_request(user_message):
+        extra_system_messages.append(_build_file_generation_policy_system_message())
     route_strategy = resolve_route_strategy(user_message, normalized_mode, active_skills)
     presentation = build_presentation_policy(normalized_mode, active_skills)
     return {
@@ -4828,6 +5050,78 @@ def _resolve_safe_local_write_target_path(path_value: str) -> Tuple[Optional[str
     return normalized_path, None
 
 
+def _load_app_settings_payload() -> Dict[str, Any]:
+    try:
+        if not APP_SETTINGS_PATH.exists():
+            return {}
+        payload = json.loads(APP_SETTINGS_PATH.read_text(encoding="utf-8"))
+        return payload if isinstance(payload, dict) else {}
+    except Exception:
+        logging.exception("[Settings] Failed to load app settings for file generation policy")
+        return {}
+
+
+def _coerce_bool(value: Any, default: bool) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+
+    lowered = str(value).strip().lower()
+    if lowered in {"1", "true", "yes", "y", "on"}:
+        return True
+    if lowered in {"0", "false", "no", "n", "off"}:
+        return False
+    return default
+
+
+def _load_file_generation_permissions() -> Dict[str, bool]:
+    settings_payload = _load_app_settings_payload()
+    raw_permissions = settings_payload.get("fileGenerationPermissions", {})
+    if not isinstance(raw_permissions, dict):
+        raw_permissions = {}
+
+    return {
+        "enabled": _coerce_bool(raw_permissions.get("enabled"), DEFAULT_FILE_GENERATION_PERMISSIONS["enabled"]),
+        "allowOverwriteExistingFiles": _coerce_bool(
+            raw_permissions.get("allowOverwriteExistingFiles"),
+            DEFAULT_FILE_GENERATION_PERMISSIONS["allowOverwriteExistingFiles"],
+        ),
+        "allowMultiFileGeneration": _coerce_bool(
+            raw_permissions.get("allowMultiFileGeneration"),
+            DEFAULT_FILE_GENERATION_PERMISSIONS["allowMultiFileGeneration"],
+        ),
+    }
+
+
+def _build_file_generation_policy_system_message() -> str:
+    permissions = _load_file_generation_permissions()
+    statements: List[str] = []
+
+    if permissions["enabled"]:
+        statements.append("a single new file with a clear path may be materialized directly")
+    else:
+        statements.append("direct file generation is disabled, so every file materialization requires confirmation first")
+
+    if permissions["allowOverwriteExistingFiles"]:
+        statements.append("existing files may be overwritten directly when the path is explicit")
+    else:
+        statements.append("overwriting an existing file requires confirmation")
+
+    if permissions["allowMultiFileGeneration"]:
+        statements.append("multiple files may be materialized in one reply when every path is explicit")
+    else:
+        statements.append("multiple files in one reply require confirmation")
+
+    return (
+        "File generation policy: "
+        + "; ".join(statements)
+        + ". Always keep WRITEFILE headers exact: path first, editor hint second, raw file content inside the block."
+    )
+
+
 def _normalize_editor_hint(editor_hint: str) -> str:
     lowered = str(editor_hint or "").strip().lower()
     if not lowered or lowered == "auto":
@@ -4915,14 +5209,34 @@ def _open_file_with_default_editor(path_value: str) -> Tuple[bool, str]:
         return False, str(exception)
 
 
+def _log_write_file_result(
+    normalized_path: str,
+    *,
+    requested_editor: str,
+    open_requested: bool,
+    open_succeeded: bool,
+    failure_reason: str = "",
+) -> None:
+    logging.info(
+        "[WriteFile] path=%s editor=%s open_requested=%s open_succeeded=%s failure=%s",
+        normalized_path,
+        requested_editor or "auto",
+        open_requested,
+        open_succeeded,
+        failure_reason or "-",
+    )
+
+
 async def _write_file_local(payload: Dict[str, Any]) -> Tuple[bool, str]:
     requested_path = str(payload.get("path", "") or "").strip()
     normalized_path, path_error = _resolve_safe_local_write_target_path(requested_path)
     if path_error or not normalized_path:
+        logging.warning("[WriteFile] Rejected invalid path. requested=%s error=%s", requested_path, path_error)
         return False, path_error or "Write target path is invalid."
 
     overwrite = bool(payload.get("overwrite", True))
     if os.path.exists(normalized_path) and not overwrite:
+        logging.warning("[WriteFile] Refused overwrite for existing file. path=%s", normalized_path)
         return False, f"File already exists and overwrite=false: {normalized_path}"
 
     try:
@@ -4935,6 +5249,12 @@ async def _write_file_local(payload: Dict[str, Any]) -> Tuple[bool, str]:
 
     saved_message = f"Saved file: {normalized_path}"
     if not bool(payload.get("open_in_editor", True)):
+        _log_write_file_result(
+            normalized_path,
+            requested_editor=_normalize_editor_hint(str(payload.get("editor", "auto") or "auto")),
+            open_requested=False,
+            open_succeeded=False,
+        )
         return True, saved_message
 
     requested_editor = _normalize_editor_hint(str(payload.get("editor", "auto") or "auto"))
@@ -4944,6 +5264,12 @@ async def _write_file_local(payload: Dict[str, Any]) -> Tuple[bool, str]:
     for editor_command in _build_editor_command_candidates(normalized_path, str(payload.get("editor", "auto") or "auto")):
         try:
             subprocess.Popen(editor_command, shell=False)
+            _log_write_file_result(
+                normalized_path,
+                requested_editor=requested_editor,
+                open_requested=True,
+                open_succeeded=True,
+            )
             return True, f"{saved_message}; opened in editor via: {editor_command[0]}"
         except FileNotFoundError:
             continue
@@ -4952,12 +5278,32 @@ async def _write_file_local(payload: Dict[str, Any]) -> Tuple[bool, str]:
             continue
 
     if has_pinned_editor_selection:
+        _log_write_file_result(
+            normalized_path,
+            requested_editor=configured_editor,
+            open_requested=True,
+            open_succeeded=False,
+            failure_reason=f"preferred editor '{configured_editor}' was not available",
+        )
         return True, f"{saved_message}; preferred editor '{configured_editor}' was not available for auto-open"
 
     opened, open_output = _open_file_with_default_editor(normalized_path)
     if opened:
+        _log_write_file_result(
+            normalized_path,
+            requested_editor=requested_editor,
+            open_requested=True,
+            open_succeeded=True,
+        )
         return True, open_output
 
+    _log_write_file_result(
+        normalized_path,
+        requested_editor=requested_editor,
+        open_requested=True,
+        open_succeeded=False,
+        failure_reason=open_output,
+    )
     return True, f"{saved_message}; editor auto-open failed: {open_output}"
 
 
@@ -5249,10 +5595,72 @@ def is_queued_action_output(output: str) -> bool:
     return str(output or "").strip().lower().startswith("queued ")
 
 
+def _normalize_tool_action_type(command_type: str) -> str:
+    normalized_type = str(command_type or "").strip().lower()
+    if normalized_type in {"open_application"}:
+        return "open"
+    if normalized_type in {"open_url"}:
+        return "url"
+    if normalized_type in {"open_folder"}:
+        return "folder"
+    if normalized_type in {"search_files"}:
+        return "search"
+    if normalized_type in {"writefile"}:
+        return "write_file"
+    return normalized_type
+
+
+def _evaluate_write_file_materialization(
+    command_meta: Dict[str, Any],
+    total_write_file_commands: int,
+) -> Dict[str, Any]:
+    requested_path = str(command_meta.get("path", "") or "").strip()
+    normalized_path, path_error = _resolve_safe_local_write_target_path(requested_path)
+    if path_error or not normalized_path:
+        return {
+            "blocked": True,
+            "output": f"File generation needs a clearer target path before it can continue: {path_error or requested_path}",
+            "normalized_path": requested_path,
+        }
+
+    command_meta["path"] = normalized_path
+    permissions = _load_file_generation_permissions()
+    file_exists = os.path.exists(normalized_path)
+    reasons: List[str] = []
+
+    if not permissions["enabled"]:
+        reasons.append("direct file generation is disabled")
+
+    if total_write_file_commands > 1 and not permissions["allowMultiFileGeneration"]:
+        reasons.append(f"multiple file generation requires confirmation ({total_write_file_commands} files)")
+
+    if file_exists and not permissions["allowOverwriteExistingFiles"]:
+        reasons.append("overwrite requires confirmation for existing files")
+
+    if not reasons:
+        return {
+            "requires_confirmation": False,
+            "normalized_path": normalized_path,
+        }
+
+    return {
+        "requires_confirmation": True,
+        "normalized_path": normalized_path,
+        "output": "; ".join(reasons) + f": {normalized_path}",
+        "summary": f"write_file {normalized_path}",
+        "payload": dict(command_meta),
+    }
+
+
 async def execute_parsed_commands(results, mode: Optional[str] = None, thread_id: Optional[str] = None):
     """Execute parsed commands with mode-aware risk controls and collect results."""
     command_results = []
     normalized_mode = normalize_session_mode(mode)
+    total_write_file_commands = sum(
+        1
+        for item in results
+        if _normalize_tool_action_type(item[0] if len(item) >= 1 else "") == "write_file"
+    )
 
     for item in results:
         if len(item) >= 4:
@@ -5262,6 +5670,7 @@ async def execute_parsed_commands(results, mode: Optional[str] = None, thread_id
             command_meta = {}
 
         policy = classify_tool_action(cmd_type, cmd_value, normalized_mode)
+        normalized_cmd_type = _normalize_tool_action_type(cmd_type)
         result_payload: Dict[str, Any] = {
             "type": cmd_type,
             "value": cmd_value,
@@ -5276,6 +5685,49 @@ async def execute_parsed_commands(results, mode: Optional[str] = None, thread_id
             for field_name in ("path", "content", "editor", "open_in_editor", "overwrite"):
                 if field_name in command_meta:
                     result_payload[field_name] = command_meta.get(field_name)
+
+        if normalized_cmd_type == "write_file" and policy.get("allow_direct", False):
+            write_file_policy = _evaluate_write_file_materialization(command_meta, total_write_file_commands)
+            normalized_path = str(write_file_policy.get("normalized_path", "") or "").strip()
+            if normalized_path:
+                cmd_value = normalized_path
+                result_payload["value"] = normalized_path
+                result_payload["path"] = normalized_path
+
+            if write_file_policy.get("blocked", False):
+                result_payload.update(
+                    {
+                        "success": False,
+                        "approved": False,
+                        "executed": False,
+                        "queued": False,
+                        "requires_confirmation": False,
+                        "output": write_file_policy.get("output", "File generation was blocked."),
+                    }
+                )
+                command_results.append(result_payload)
+                continue
+
+            if write_file_policy.get("requires_confirmation", False):
+                confirmation = create_pending_command_confirmation(
+                    str(write_file_policy.get("summary", "") or f"write_file {cmd_value}"),
+                    action_type="write_file",
+                    payload=dict(write_file_policy.get("payload", {}) or command_meta),
+                )
+                result_payload.update(
+                    {
+                        "success": True,
+                        "approved": False,
+                        "executed": False,
+                        "queued": False,
+                        "requires_confirmation": True,
+                        "request_id": confirmation.request_id,
+                        "expires_at_unix": confirmation.expires_at_unix,
+                        "output": write_file_policy.get("output", "File generation requires confirmation."),
+                    }
+                )
+                command_results.append(result_payload)
+                continue
 
         if not policy.get("allow_direct", False):
             if result_payload["requires_confirmation"] and str(cmd_type or "").strip().lower() == "cmd":
@@ -5735,6 +6187,7 @@ def build_panel_bootstrap_payload(session_limit: int = 30, recent_limit: int = 6
     current_messages = RUNTIME.list_conversation_messages(current_thread_id, limit=message_limit) if current_thread_id else []
     routing = build_routing_state(current_thread_id)
     current_character_profile_id = get_current_character_profile_id(current_thread_id)
+    current_role_skill_id = get_current_role_skill_id(current_thread_id)
     current_task_profile_id = get_current_task_profile_id(current_thread_id)
     current_bundle_id = get_current_bundle_id(current_thread_id)
     current_voice_profile_id = get_current_voice_profile_id(current_thread_id)
@@ -5749,6 +6202,7 @@ def build_panel_bootstrap_payload(session_limit: int = 30, recent_limit: int = 6
         "current_mode": normalize_session_mode(state.get("current_mode")),
         "current_avatar_preset_id": current_avatar_preset_id,
         "current_character_profile_id": current_character_profile_id,
+        "current_role_skill_id": current_role_skill_id,
         "current_task_profile_id": current_task_profile_id,
         "current_bundle_id": current_bundle_id,
         "current_voice_profile_id": current_voice_profile_id,
@@ -5769,6 +6223,7 @@ def build_panel_bootstrap_payload(session_limit: int = 30, recent_limit: int = 6
         "avatar_presets": list_avatar_presets(),
         "voice_profiles": list_voice_profiles(),
         "character_profiles": list_character_profiles(),
+        "role_skills": list_role_skills(),
         "task_profiles": list_task_profiles(),
         "bundles": list_bundle_profiles(),
         "routing": routing,
@@ -5782,6 +6237,7 @@ def build_panel_bootstrap_payload(session_limit: int = 30, recent_limit: int = 6
             "executor_enabled": bool(runtime_snapshot["executor"]["enabled"]),
             "executor_default_device_id": str(runtime_snapshot["executor"]["default_device_id"] or "").strip(),
         },
+        "applied_role_skill": serialize_role_skill(find_installed_role_skill(current_role_skill_id) or {}),
         "runtime": runtime_snapshot,
     }
 
@@ -5979,6 +6435,21 @@ def apply_panel_command(command: str, payload: Optional[Dict[str, Any]] = None) 
         response_payload["applied_character_profile"] = profile
         return True, response_payload, None
 
+    if normalized_command == "set_current_role_skill":
+        skill_id = str(data.get("role_skill_id") or data.get("roleSkillId") or data.get("skill_id") or "").strip()
+        skill, error = apply_role_skill_state(
+            skill_id,
+            bind_to_character_id=str(data.get("bind_to_character_id") or data.get("bindToCharacterId") or "").strip() or None,
+            set_as_current_character=parse_bool(data.get("set_as_current_character") or data.get("setAsCurrentCharacter"), False),
+        )
+        if error:
+            return False, build_panel_bootstrap_payload(), error
+
+        update_control_panel_state({"active_panel": "settings", "selected_settings_section": "character"})
+        response_payload = build_panel_bootstrap_payload()
+        response_payload["applied_role_skill"] = skill
+        return True, response_payload, None
+
     if normalized_command == "set_current_task_profile":
         profile_id = str(data.get("task_profile_id") or data.get("taskProfileId") or data.get("profile_id") or "").strip()
         profile, error = apply_task_profile_state(profile_id)
@@ -6073,6 +6544,7 @@ async def health_check(_request: RequestAdapter) -> Response:
             "agent_model_id": default_agent_profile.profile_id if default_agent_profile else "",
             "agent_model_name": default_agent_profile.name if default_agent_profile else "",
             "current_character_profile_id": get_current_character_profile_id(),
+            "current_role_skill_id": get_current_role_skill_id(),
             "current_task_profile_id": get_current_task_profile_id(),
             "current_bundle_id": get_current_bundle_id(),
             "current_voice_profile_id": get_current_voice_profile_id(),
@@ -6267,12 +6739,12 @@ async def chat_route(request: RequestAdapter) -> Response:
     if error:
         return json_error(error, status=status, code=error_code)
 
-    visible_response = str(response_payload.get("response", "") or "……")
+    spoken_text = attach_spoken_text(response_payload, str(response_payload.get("thread_id", "") or thread_id))
     tts_payload = None
     tts_error = None
     if include_tts:
         tts_payload, tts_error = await synthesize_optional_tts(
-            visible_response,
+            spoken_text,
             voice=voice,
             thread_id=str(response_payload.get("thread_id", "") or thread_id),
             user_id=user_id,
@@ -6319,12 +6791,12 @@ async def agent_chat_route(request: RequestAdapter) -> Response:
     if error:
         return json_error(error, status=status, code=error_code)
 
-    visible_response = str(response_payload.get("response", "") or "……")
+    spoken_text = attach_spoken_text(response_payload, str(response_payload.get("thread_id", "") or thread_id))
     tts_payload = None
     tts_error = None
     if include_tts:
         tts_payload, tts_error = await synthesize_optional_tts(
-            visible_response,
+            spoken_text,
             voice=voice,
             thread_id=str(response_payload.get("thread_id", "") or thread_id),
             user_id=user_id,
@@ -6373,12 +6845,12 @@ async def one_shot_route(request: RequestAdapter) -> Response:
     if error:
         return json_error(error, status=status, code=error_code)
 
-    visible_response = str(response_payload.get("response", "") or "……")
+    spoken_text = attach_spoken_text(response_payload, str(response_payload.get("thread_id", "") or thread_id))
     tts_payload = None
     tts_error = None
     if include_tts:
         tts_payload, tts_error = await synthesize_optional_tts(
-            visible_response,
+            spoken_text,
             voice=voice,
             thread_id=str(response_payload.get("thread_id", "") or thread_id),
             user_id=user_id,
@@ -6432,12 +6904,12 @@ async def agent_one_shot_route(request: RequestAdapter) -> Response:
     if error:
         return json_error(error, status=status, code=error_code)
 
-    assistant_response = str(response_payload.get("response", "") or "……")
+    spoken_text = attach_spoken_text(response_payload, str(response_payload.get("thread_id", "") or thread_id))
     tts_payload = None
     tts_error = None
     if include_tts:
         tts_payload, tts_error = await synthesize_optional_tts(
-            assistant_response,
+            spoken_text,
             voice=voice,
             thread_id=str(response_payload.get("thread_id", "") or thread_id),
             user_id=user_id,
@@ -6487,10 +6959,10 @@ async def assistant_turn_route(request: RequestAdapter) -> Response:
     if error:
         return json_error(error, status=status, code=error_code)
 
-    visible_response = str(response_payload.get("response", "") or "……")
+    spoken_text = attach_spoken_text(response_payload, str(response_payload.get("thread_id", "") or thread_id))
     if include_tts:
         tts_payload, tts_error = await synthesize_optional_tts(
-            visible_response,
+            spoken_text,
             voice=voice,
             thread_id=str(response_payload.get("thread_id", "") or thread_id),
             user_id=user_id,
@@ -6545,7 +7017,11 @@ async def agent_confirm_command_route(request: RequestAdapter) -> Response:
     if confirmation is None:
         return json_error("Pending command not found or expired", status=404)
 
-    success, output = await execute_command(confirmation.command)
+    action_type = str(getattr(confirmation, "action_type", "command") or "command").strip().lower()
+    if action_type == "write_file":
+        success, output = await write_file(dict(getattr(confirmation, "payload", {}) or {}))
+    else:
+        success, output = await execute_command(confirmation.command)
     return JSONResponse(
         {
             "success": success,
@@ -6861,10 +7337,12 @@ async def create_chat_model_route(request: RequestAdapter) -> Response:
 
     raw_config = load_raw_config_file()
     raw_profiles = raw_config.get("chat_profiles") if isinstance(raw_config.get("chat_profiles"), list) else []
+    if not is_supported_chat_provider(data.get("provider", SUPPORTED_CHAT_PROVIDER)):
+        return json_error("目前大模型供应商仅支持 OpenAI-compatible 接口。", status=400)
     next_profile = {
         "id": data.get("id"),
         "name": data.get("name"),
-        "provider": data.get("provider", "openai_compatible"),
+        "provider": SUPPORTED_CHAT_PROVIDER,
         "api_url": data.get("api_url"),
         "api_key": data.get("api_key", ""),
         "model": data.get("model"),
@@ -6915,7 +7393,12 @@ async def update_chat_model_route(request: RequestAdapter, profile_id: str) -> R
 
     for field_name in ("name", "provider", "api_url", "api_key", "model", "enabled", "temperature", "max_tokens"):
         if field_name in data:
-            target_profile[field_name] = data.get(field_name)
+            if field_name == "provider":
+                if not is_supported_chat_provider(data.get(field_name)):
+                    return json_error("目前大模型供应商仅支持 OpenAI-compatible 接口。", status=400)
+                target_profile[field_name] = SUPPORTED_CHAT_PROVIDER
+            else:
+                target_profile[field_name] = data.get(field_name)
 
     if "set_as_default" in data and parse_bool(data.get("set_as_default"), False):
         raw_config["default_chat_profile"] = normalized_profile_id
@@ -6993,6 +7476,9 @@ async def create_character_profile_route(request: RequestAdapter) -> Response:
         return json_error("人物名称不能为空。", status=400)
     if find_character_profile(profile_id) is not None:
         return json_error("人物 id 已存在。", status=409)
+    role_skill_id = sanitize_role_skill_id(data.get("role_skill_id"), "")
+    if role_skill_id and find_installed_role_skill(role_skill_id) is None:
+        return json_error("未知角色 Skill。", status=400)
 
     next_profile = {
         "id": profile_id,
@@ -7004,6 +7490,7 @@ async def create_character_profile_route(request: RequestAdapter) -> Response:
         "example_dialogues": _normalize_text_list(data.get("example_dialogues")),
         "voice_profile_id": str(data.get("voice_profile_id", get_current_voice_profile_id()) or get_current_voice_profile_id()).strip(),
         "avatar_preset_id": sanitize_identifier(data.get("avatar_preset_id"), "") if data.get("avatar_preset_id") else "",
+        "role_skill_id": role_skill_id,
     }
 
     next_state = {
@@ -7050,6 +7537,11 @@ async def update_character_profile_route(request: RequestAdapter, profile_id: st
         target_profile["forbidden_patterns"] = _normalize_text_list(data.get("forbidden_patterns"))
     if "example_dialogues" in data:
         target_profile["example_dialogues"] = _normalize_text_list(data.get("example_dialogues"))
+    if "role_skill_id" in data:
+        role_skill_id = sanitize_role_skill_id(data.get("role_skill_id"), "")
+        if role_skill_id and find_installed_role_skill(role_skill_id) is None:
+            return json_error("未知角色 Skill。", status=400)
+        target_profile["role_skill_id"] = role_skill_id
 
     if parse_bool(data.get("set_as_current"), False):
         state["current_character_profile_id"] = normalized_profile_id
@@ -7060,6 +7552,94 @@ async def update_character_profile_route(request: RequestAdapter, profile_id: st
         apply_character_profile_state(normalized_profile_id)
     publish_panel_state_event()
     return json_success({"profile": serialize_character_profile(find_character_profile(normalized_profile_id) or target_profile)})
+
+
+async def role_skills_route(_request: RequestAdapter) -> Response:
+    current_role_skill_id = get_current_role_skill_id()
+    return json_success(
+        {
+            "current_role_skill_id": current_role_skill_id,
+            "skills": list_role_skills(),
+            "applied_role_skill": serialize_role_skill(find_installed_role_skill(current_role_skill_id) or {}),
+        }
+    )
+
+
+async def import_role_skill_route(request: RequestAdapter) -> Response:
+    global ROLE_SKILL_STATE
+    try:
+        data = await request.json()
+    except Exception as exception:
+        return json_error(f"Invalid JSON body: {exception}", status=400)
+
+    source_path = str(data.get("source_path", data.get("sourcePath", "")) or "").strip()
+    if not source_path:
+        return json_error("source_path 不能为空。", status=400)
+
+    try:
+        imported_skill, next_state = import_role_skill(
+            source_path,
+            skills_root=ROLE_SKILLS_ROOT,
+            registry_path=ROLE_SKILLS_PATH,
+            set_as_current=parse_bool(data.get("set_as_current", data.get("setAsCurrent")), False),
+        )
+    except RoleSkillError as exception:
+        return json_error(str(exception), status=400)
+    except Exception as exception:
+        logging.exception("[RoleSkill] Import failed")
+        return json_error(f"角色 Skill 导入失败: {exception}", status=500)
+
+    ROLE_SKILL_STATE = next_state
+    bind_to_character_id = str(data.get("bind_to_character_id", data.get("bindToCharacterId", "")) or "").strip()
+    if bind_to_character_id or parse_bool(data.get("set_as_current", data.get("setAsCurrent")), False):
+        applied_skill, error = apply_role_skill_state(
+            imported_skill["id"],
+            bind_to_character_id=bind_to_character_id or None,
+            set_as_current_character=parse_bool(data.get("set_as_current_character", data.get("setAsCurrentCharacter")), False),
+        )
+        if error:
+            return json_error(error, status=400)
+        if applied_skill is not None:
+            imported_skill = applied_skill
+
+    publish_panel_state_event()
+    return json_success(
+        {
+            "skill": imported_skill,
+            "current_role_skill_id": get_current_role_skill_id(),
+            "skills": list_role_skills(),
+            "state": build_panel_bootstrap_payload(),
+        },
+        status=201,
+    )
+
+
+async def apply_role_skill_route(request: RequestAdapter, skill_id: str) -> Response:
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+
+    skill, error = apply_role_skill_state(
+        skill_id,
+        bind_to_character_id=str(data.get("bind_to_character_id", data.get("bindToCharacterId", "")) or "").strip() or None,
+        set_as_current_character=parse_bool(data.get("set_as_current_character", data.get("setAsCurrentCharacter")), False),
+    )
+    if error:
+        return json_error(error, status=404)
+    publish_panel_state_event()
+    return json_success({"skill": skill, "state": build_panel_bootstrap_payload()})
+
+
+async def reload_role_skill_route(_request: RequestAdapter, skill_id: str) -> Response:
+    global ROLE_SKILL_STATE
+    ROLE_SKILL_STATE = scan_installed_role_skills(skills_root=ROLE_SKILLS_ROOT, registry_path=ROLE_SKILLS_PATH)
+    normalized_skill_id = sanitize_role_skill_id(skill_id, "")
+    skill = find_installed_role_skill(normalized_skill_id)
+    if skill is None:
+        return json_error("角色 Skill 不存在。", status=404)
+    publish_panel_state_event()
+    return json_success({"skill": serialize_role_skill(skill), "state": build_panel_bootstrap_payload()})
 
 
 async def task_profiles_route(_request: RequestAdapter) -> Response:
@@ -7437,6 +8017,10 @@ def create_app() -> FastAPI:
         (["GET"], "/character/profiles", character_profiles_route),
         (["POST"], "/character/profiles", create_character_profile_route),
         (["PATCH"], "/character/profiles/{profile_id}", update_character_profile_route),
+        (["GET"], "/role/skills", role_skills_route),
+        (["POST"], "/role/skills/import", import_role_skill_route),
+        (["POST"], "/role/skills/{skill_id}/apply", apply_role_skill_route),
+        (["POST"], "/role/skills/{skill_id}/reload", reload_role_skill_route),
         (["GET"], "/task/profiles", task_profiles_route),
         (["POST"], "/task/profiles", create_task_profile_route),
         (["PATCH"], "/task/profiles/{profile_id}", update_task_profile_route),

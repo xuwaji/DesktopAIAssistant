@@ -1,13 +1,10 @@
 {
   "aili-main": {
-    "name": "爱丽 Main",
+    "name": "爱莉希雅",
+    "api_url": "https://uu692079-ba1d-deddbcb2.westb.seetacloud.com:8443/tts",
     "output_format": "wav",
-    "speed": 1.0,
-    "emotion": "gentle",
-    "extra_body": {
-      "spk_audio_prompt": "/workspace/index-tts/examples/voice_01.wav",
-      "emo_alpha": 0.65,
-      "stream": false
-    }
+    "text_lang": "zh",
+    "prompt_lang": "zh",
+    "speed": 1.0
   }
 }

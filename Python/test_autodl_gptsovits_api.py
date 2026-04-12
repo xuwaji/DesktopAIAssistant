@@ -1,0 +1,41 @@
+from __future__ import annotations
+
+import io
+import sys
+import unittest
+import wave
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from autodl_gptsovits_api import _extract_bearer_token, _resolve_tts_run_output, _samples_to_wav_bytes
+
+
+class AutoDlGptSoVitsApiTests(unittest.TestCase):
+    def test_extract_bearer_token_accepts_only_bearer_scheme(self) -> None:
+        self.assertEqual(_extract_bearer_token("Bearer shared-secret"), "shared-secret")
+        self.assertEqual(_extract_bearer_token("bearer shared-secret"), "shared-secret")
+        self.assertEqual(_extract_bearer_token("Basic shared-secret"), "")
+        self.assertEqual(_extract_bearer_token(""), "")
+
+    def test_samples_to_wav_bytes_writes_mono_16_bit_wav(self) -> None:
+        wav_bytes = _samples_to_wav_bytes([0.0, 0.5, -0.5], 32000)
+
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wav_file:
+            self.assertEqual(wav_file.getnchannels(), 1)
+            self.assertEqual(wav_file.getsampwidth(), 2)
+            self.assertEqual(wav_file.getframerate(), 32000)
+            self.assertEqual(wav_file.getnframes(), 3)
+
+    def test_resolve_tts_run_output_accepts_single_chunk_generator(self) -> None:
+        def run_output():
+            yield 32000, [0.0, 0.25]
+
+        sample_rate, samples = _resolve_tts_run_output(run_output())
+
+        self.assertEqual(sample_rate, 32000)
+        self.assertEqual(samples, [0.0, 0.25])
+
+
+if __name__ == "__main__":
+    unittest.main()

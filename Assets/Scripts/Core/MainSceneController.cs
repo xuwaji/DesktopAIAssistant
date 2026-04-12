@@ -30,7 +30,7 @@ namespace DesktopAI
         private const float WakeWordResumeDelayAfterSpeechSeconds = 0.6f;
         private const float WakeWordResumeDelayAfterReturnSeconds = 0.35f;
         private const float WakeWordResumeDelayAfterCaptureStopSeconds = 0.28f;
-        private const int MaxConcurrentConversationTurns = 1;
+        private const int MaxConcurrentConversationTurns = 3;
         private const int ConversationTurnExecutionTimeoutMilliseconds = 90000;
         private const float WakeFollowUpStreamingMinSegmentSeconds = 0.52f;
         private const float WakeFollowUpStreamingMaxSegmentSeconds = 1.6f;
@@ -2481,6 +2481,11 @@ namespace DesktopAI
                 return true;
             }
 
+            if (ShouldBypassControlIntentRouting(normalizedText))
+            {
+                return false;
+            }
+
             return await TryHandleControlIntentAsync(normalizedText);
         }
 
@@ -2537,8 +2542,8 @@ namespace DesktopAI
                         continue;
                     }
 
-                    activeConversationTurnCount = 1;
-                    await RunConversationTurnAsync(turn);
+                    activeConversationTurnCount++;
+                    _ = RunConversationTurnAsync(turn);
                 }
             }
             finally
@@ -2565,6 +2570,7 @@ namespace DesktopAI
 
             isProcessing = true;
             RefreshStatusForCurrentActivity();
+            string spokenPrefix = BuildConversationTurnSpeechPrefix(turn);
 
             try
             {
@@ -2572,7 +2578,10 @@ namespace DesktopAI
                 if (TryBuildImmediateWakeWordResponse(turn.Command, out string immediateResponse))
                 {
                     reply = backendClient != null
-                        ? await backendClient.BuildAssistantReplyFromTextAsync(immediateResponse, turn.ThreadId)
+                        ? await backendClient.BuildAssistantReplyFromTextAsync(
+                            immediateResponse,
+                            turn.ThreadId,
+                            spokenPrefix: spokenPrefix)
                         : AssistantReply.CreateTextOnly(immediateResponse, threadId: turn.ThreadId);
                 }
                 else
@@ -2590,7 +2599,12 @@ namespace DesktopAI
                     }
                     else
                     {
-                        Task<AssistantReply> chatReplyTask = backendClient.SendChatReplyAsync(turn.Command, turn.ThreadId, false, false);
+                        Task<AssistantReply> chatReplyTask = backendClient.SendChatReplyAsync(
+                            turn.Command,
+                            turn.ThreadId,
+                            false,
+                            false,
+                            spokenPrefix);
                         Task completedTask = await Task.WhenAny(
                             chatReplyTask,
                             Task.Delay(ConversationTurnExecutionTimeoutMilliseconds));
@@ -2628,7 +2642,12 @@ namespace DesktopAI
             }
             finally
             {
-                activeConversationTurnCount = 0;
+                activeConversationTurnCount = Mathf.Max(0, activeConversationTurnCount - 1);
+                if (pendingConversationTurns.Count > 0)
+                {
+                    _ = ProcessPendingConversationTurnsAsync();
+                }
+
                 FinalizeConversationPipelineIfIdle();
             }
         }
@@ -2654,7 +2673,10 @@ namespace DesktopAI
             Debug.Log(
                 $"[Conversation] Direct local app launch finished. turn={turn.DisplayId:00}, target={displayTarget}, success={success}, output={output}");
             string replyText = BuildDirectLocalApplicationLaunchReply(displayTarget, success, output);
-            AssistantReply reply = await backendClient.BuildAssistantReplyFromTextAsync(replyText, turn.ThreadId);
+            AssistantReply reply = await backendClient.BuildAssistantReplyFromTextAsync(
+                replyText,
+                turn.ThreadId,
+                spokenPrefix: BuildConversationTurnSpeechPrefix(turn));
             return (true, reply ?? AssistantReply.CreateTextOnly(replyText, threadId: turn.ThreadId));
         }
 
@@ -3348,6 +3370,34 @@ namespace DesktopAI
                 : $"<color=#FFD54F>[任务{turn.DisplayId:00}]</color>";
         }
 
+        private string BuildConversationTurnSpeechPrefix(ConversationTurnRequest turn)
+        {
+            if (turn == null || turn.DisplayId <= 0)
+            {
+                return string.Empty;
+            }
+
+            return $"{BuildConversationTurnOrdinalForSpeech(turn.DisplayId)}任务完成了，";
+        }
+
+        private static string BuildConversationTurnOrdinalForSpeech(int displayId)
+        {
+            return displayId switch
+            {
+                1 => "第一个",
+                2 => "第二个",
+                3 => "第三个",
+                4 => "第四个",
+                5 => "第五个",
+                6 => "第六个",
+                7 => "第七个",
+                8 => "第八个",
+                9 => "第九个",
+                10 => "第十个",
+                _ => $"第{Mathf.Max(1, displayId)}个",
+            };
+        }
+
         private void QueueAssistantReplyForPlayback(AssistantReply reply)
         {
             AssistantReply resolvedReply = reply ?? AssistantReply.CreateTextOnly("……");
@@ -3511,7 +3561,7 @@ namespace DesktopAI
                 ? Mathf.CeilToInt(backendClient.ManualRecordDurationSeconds)
                 : 5;
             return HasPendingConversationWork()
-                ? $"正在录音中，约 {autoStopSeconds} 秒后自动识别，新的问题会按顺序处理..."
+                ? $"正在录音中，约 {autoStopSeconds} 秒后自动识别，新问题会最多 {MaxConcurrentConversationTurns} 条并行处理..."
                 : $"正在录音，约 {autoStopSeconds} 秒后自动识别...";
         }
 
@@ -3543,15 +3593,15 @@ namespace DesktopAI
         {
             int queuedTurns = GetOutstandingConversationTurnCount();
             return queuedTurns > 0
-                ? $"已收到新输入，会分别处理并输出（进行中/待处理 {queuedTurns} 条）..."
-                : "已收到新输入，会按顺序继续处理...";
+                ? $"已收到新输入，最多 {MaxConcurrentConversationTurns} 条并行处理（进行中/待处理 {queuedTurns} 条）..."
+                : "已收到新输入，会继续处理...";
         }
 
         private string BuildConversationProcessingStatus()
         {
             int queuedTurns = GetOutstandingConversationTurnCount();
             return queuedTurns > 0
-                ? $"爱莉希雅正在分别处理 {queuedTurns} 条输入..."
+                ? $"爱莉希雅正在并行处理 {queuedTurns} 条输入..."
                 : "爱莉希雅正在思考...";
         }
 
@@ -3958,6 +4008,7 @@ namespace DesktopAI
             pendingConversationTurns.Clear();
             pendingAssistantReplies.Clear();
             completedConversationTurnResults.Clear();
+            activeConversationTurnCount = 0;
             assistantPresentationDispatchId++;
             isConversationTurnProcessorRunning = false;
             isAssistantPresentationActive = false;
@@ -5022,12 +5073,74 @@ namespace DesktopAI
                 return;
             }
 
+            if (ShouldBypassControlIntentRouting(normalizedText))
+            {
+                EnqueueConversationTurn(normalizedText, ConversationInputSourceTyped);
+                return;
+            }
+
             if (await TryHandleControlIntentAsync(normalizedText))
             {
                 return;
             }
 
             EnqueueConversationTurn(normalizedText, ConversationInputSourceTyped);
+        }
+
+        private bool ShouldBypassControlIntentRouting(string text)
+        {
+            string normalizedText = NormalizeWakeWordCommand(text);
+            if (string.IsNullOrWhiteSpace(normalizedText))
+            {
+                return false;
+            }
+
+            string loweredText = normalizedText.ToLowerInvariant();
+            bool mentionsApiLikeTarget =
+                loweredText.Contains("api", StringComparison.OrdinalIgnoreCase) ||
+                loweredText.Contains("接口", StringComparison.OrdinalIgnoreCase) ||
+                loweredText.Contains("curl", StringComparison.OrdinalIgnoreCase) ||
+                loweredText.Contains("requests", StringComparison.OrdinalIgnoreCase);
+            if (!mentionsApiLikeTarget)
+            {
+                return false;
+            }
+
+            bool looksLikeSettingsRequest = ContainsAnyConversationCue(
+                loweredText,
+                "接入",
+                "供应商",
+                "api key",
+                "apikey",
+                "endpoint",
+                "base url",
+                "请求地址",
+                "接口地址",
+                "integration",
+                "provider",
+                "设置",
+                "配置",
+                "管理");
+            if (looksLikeSettingsRequest)
+            {
+                return false;
+            }
+
+            return ContainsAnyConversationCue(
+                loweredText,
+                "调用示例",
+                "请求示例",
+                "示例代码",
+                "代码示例",
+                "api示例",
+                "api example",
+                "curl",
+                "requests",
+                "怎么调用",
+                "如何调用",
+                "调用写法",
+                "写个",
+                "例子");
         }
 
         public async Task ToggleRecordingFromShellAsync()
@@ -5074,6 +5187,48 @@ namespace DesktopAI
             string normalizedEditor = PreferredCodeEditors.Normalize(editor);
             backendClient.SetPreferredCodeEditor(normalizedEditor, persist: true);
             UpdateStatus($"代码编辑器已切换为{PreferredCodeEditors.ToDisplayName(normalizedEditor)}。");
+            RefreshShellPanelNow();
+            return Task.CompletedTask;
+        }
+
+        public Task SetDirectFileGenerationEnabledAsync(bool enabled)
+        {
+            if (backendClient == null)
+            {
+                UpdateStatus("后端客户端未就绪。");
+                return Task.CompletedTask;
+            }
+
+            backendClient.SetDirectFileGenerationEnabled(enabled, persist: true);
+            UpdateStatus(enabled ? "已允许单个新文件直接生成。" : "已关闭文件直接生成，后续需先确认。");
+            RefreshShellPanelNow();
+            return Task.CompletedTask;
+        }
+
+        public Task SetAllowOverwriteExistingFilesDirectlyAsync(bool enabled)
+        {
+            if (backendClient == null)
+            {
+                UpdateStatus("后端客户端未就绪。");
+                return Task.CompletedTask;
+            }
+
+            backendClient.SetAllowOverwriteExistingFilesDirectly(enabled, persist: true);
+            UpdateStatus(enabled ? "已允许直接覆盖已有文件。" : "覆盖已有文件将先请求确认。");
+            RefreshShellPanelNow();
+            return Task.CompletedTask;
+        }
+
+        public Task SetAllowMultiFileGenerationDirectlyAsync(bool enabled)
+        {
+            if (backendClient == null)
+            {
+                UpdateStatus("后端客户端未就绪。");
+                return Task.CompletedTask;
+            }
+
+            backendClient.SetAllowMultiFileGenerationDirectly(enabled, persist: true);
+            UpdateStatus(enabled ? "已允许一次直接生成多个文件。" : "一次生成多个文件将先请求确认。");
             RefreshShellPanelNow();
             return Task.CompletedTask;
         }
@@ -5213,6 +5368,15 @@ namespace DesktopAI
         public CodeEditorOptionData[] AvailableCodeEditors =>
             backendClient != null ? backendClient.AvailableCodeEditors : Array.Empty<CodeEditorOptionData>();
 
+        public bool DirectFileGenerationEnabled =>
+            backendClient == null || backendClient.DirectFileGenerationEnabled;
+
+        public bool AllowOverwriteExistingFilesDirectly =>
+            backendClient != null && backendClient.AllowOverwriteExistingFilesDirectly;
+
+        public bool AllowMultiFileGenerationDirectly =>
+            backendClient != null && backendClient.AllowMultiFileGenerationDirectly;
+
         public string RuntimeDiagnosticLogPath => RuntimeDiagnosticLog.LogFilePath;
 
         private void RefreshShellPanelNow()
@@ -5277,6 +5441,8 @@ namespace DesktopAI
         public bool CanSwitchMicrophones => backendClient != null && !backendClient.IsRecording;
 
         public bool CanSwitchPreferredCodeEditor => backendClient != null;
+
+        public bool CanConfigureFileGenerationPermissions => backendClient != null;
 
         public bool CanBrowseConversationHistory => backendClient != null && backendClient.IsInitialized;
 

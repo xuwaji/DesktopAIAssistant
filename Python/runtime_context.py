@@ -148,6 +148,7 @@ class DesktopRuntimeContext:
             "current_mode": "chat",
             "current_avatar_preset_id": "",
             "current_character_profile_id": "",
+            "current_role_skill_id": "",
             "current_task_profile_id": "",
             "current_bundle_id": "",
             "current_voice_profile_id": "",

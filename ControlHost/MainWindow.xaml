@@ -214,14 +214,13 @@
                                         <TextBlock Text="预设供应商" Style="{StaticResource SectionTitleStyle}" />
                                         <WrapPanel Margin="0,0,0,10">
                                             <Button Style="{StaticResource ChipButtonStyle}" Content="自定义配置" Tag="custom" Click="ProviderTemplateButton_Click" />
-                                            <Button Style="{StaticResource ChipButtonStyle}" Content="Claude Official" Tag="claude" Click="ProviderTemplateButton_Click" />
                                             <Button Style="{StaticResource ChipButtonStyle}" Content="OpenAI" Tag="openai" Click="ProviderTemplateButton_Click" />
                                             <Button Style="{StaticResource ChipButtonStyle}" Content="DeepSeek" Tag="deepseek" Click="ProviderTemplateButton_Click" />
                                             <Button Style="{StaticResource ChipButtonStyle}" Content="Gemini" Tag="gemini" Click="ProviderTemplateButton_Click" />
                                             <Button Style="{StaticResource ChipButtonStyle}" Content="LiteLLM" Tag="litellm" Click="ProviderTemplateButton_Click" />
                                             <Button Style="{StaticResource ChipButtonStyle}" Content="vLLM" Tag="vllm" Click="ProviderTemplateButton_Click" />
                                         </WrapPanel>
-                                        <TextBlock x:Name="ProviderTemplateHintTextBlock" Foreground="{StaticResource MutedBrush}" Text="模板会帮你快速填充 provider 和 base URL，真实密钥仍然单独维护。" TextWrapping="Wrap" Margin="0,0,0,16" />
+                                        <TextBlock x:Name="ProviderTemplateHintTextBlock" Foreground="{StaticResource MutedBrush}" Text="大模型只接 OpenAI-compatible，TTS / STT 使用运行时固定配置。" TextWrapping="Wrap" Margin="0,0,0,16" />
                                         <TextBlock Text="供应商列表" Style="{StaticResource SectionTitleStyle}" />
                                     </StackPanel>
                                     <ListBox x:Name="ModelsListBox" Style="{StaticResource CleanListBoxStyle}" SelectionChanged="ModelsListBox_SelectionChanged">
@@ -260,8 +259,8 @@
                                                     <ColumnDefinition Width="*" />
                                                 </Grid.ColumnDefinitions>
                                                 <StackPanel Grid.Column="0">
-                                                    <TextBlock Text="Provider 类型" Style="{StaticResource FieldLabelStyle}" />
-                                                    <TextBox x:Name="ModelProviderTextBox" Style="{StaticResource InputTextBoxStyle}" />
+                                                    <TextBlock Text="Provider 类型（固定）" Style="{StaticResource FieldLabelStyle}" />
+                                                    <TextBox x:Name="ModelProviderTextBox" Style="{StaticResource InputTextBoxStyle}" IsReadOnly="True" />
                                                 </StackPanel>
                                                 <StackPanel Grid.Column="2">
                                                     <TextBlock Text="模型标识" Style="{StaticResource FieldLabelStyle}" />
@@ -358,7 +357,31 @@
                                     <DockPanel>
                                         <StackPanel DockPanel.Dock="Top">
                                             <TextBlock Text="人物列表" Style="{StaticResource SectionTitleStyle}" />
-                                            <TextBlock x:Name="CharacterPageHintTextBlock" Foreground="{StaticResource MutedBrush}" Text="这里专门管理人物本体：人设、关系、说话风格、声音和外观。" TextWrapping="Wrap" Margin="0,0,0,14" />
+                                            <TextBlock x:Name="CharacterPageHintTextBlock" Foreground="{StaticResource MutedBrush}" Text="这里专门管理人物本体：人设、关系、说话风格、声音、外观和角色 Skill。" TextWrapping="Wrap" Margin="0,0,0,14" />
+                                        </StackPanel>
+                                        <StackPanel DockPanel.Dock="Bottom" Margin="0,16,0,0">
+                                            <TextBlock Text="角色 Skill" Style="{StaticResource SectionTitleStyle}" />
+                                            <TextBlock x:Name="RoleSkillStatusTextBlock" Foreground="{StaticResource MutedBrush}" Text="选择文件夹或 SKILL.md 导入后，可以绑定到人物或设为当前。" TextWrapping="Wrap" Margin="0,0,0,10" />
+                                            <ListBox x:Name="RoleSkillListBox" Style="{StaticResource CleanListBoxStyle}" Height="168" SelectionChanged="RoleSkillListBox_SelectionChanged">
+                                                <ListBox.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <Border Background="#FFFFFF" BorderBrush="#E6ECF4" BorderThickness="1" CornerRadius="18" Padding="12" Margin="0,0,0,10">
+                                                            <StackPanel>
+                                                                <TextBlock Text="{Binding DisplayName}" FontSize="15" FontWeight="SemiBold" />
+                                                                <TextBlock Margin="0,5,0,0" Text="{Binding Id}" Foreground="#718198" />
+                                                                <TextBlock Margin="0,3,0,0" Text="{Binding ValidationStatus}" Foreground="#718198" />
+                                                            </StackPanel>
+                                                        </Border>
+                                                    </DataTemplate>
+                                                </ListBox.ItemTemplate>
+                                            </ListBox>
+                                            <WrapPanel Margin="0,6,0,0">
+                                                <Button Style="{StaticResource SecondaryButtonStyle}" Content="导入文件夹" Click="ImportRoleSkillFolderButton_Click" />
+                                                <Button Style="{StaticResource SecondaryButtonStyle}" Content="导入 SKILL.md" Click="ImportRoleSkillFileButton_Click" />
+                                                <Button Style="{StaticResource SecondaryButtonStyle}" Content="重新加载" Click="ReloadRoleSkillButton_Click" />
+                                                <Button Style="{StaticResource SecondaryButtonStyle}" Content="绑定到人物" Click="BindRoleSkillButton_Click" />
+                                                <Button Style="{StaticResource SecondaryButtonStyle}" Content="设为当前" Click="ApplyRoleSkillButton_Click" />
+                                            </WrapPanel>
                                         </StackPanel>
                                         <ListBox x:Name="CharacterListBox" Style="{StaticResource CleanListBoxStyle}" SelectionChanged="CharacterListBox_SelectionChanged">
                                             <ListBox.ItemTemplate>
@@ -368,6 +391,7 @@
                                                             <TextBlock Text="{Binding DisplayName}" FontSize="16" FontWeight="SemiBold" />
                                                             <TextBlock Margin="0,6,0,0" Text="{Binding VoiceProfileId}" Foreground="#718198" />
                                                             <TextBlock Margin="0,4,0,0" Text="{Binding AvatarPresetId}" Foreground="#718198" />
+                                                            <TextBlock Margin="0,4,0,0" Text="{Binding RoleSkillId}" Foreground="#718198" />
                                                         </StackPanel>
                                                     </Border>
                                                 </DataTemplate>
@@ -401,6 +425,8 @@
                                                         <ComboBox x:Name="CharacterAvatarComboBox" Style="{StaticResource InputComboBoxStyle}" DisplayMemberPath="DisplayName" />
                                                     </StackPanel>
                                                 </Grid>
+                                                <TextBlock Text="绑定角色 Skill" Style="{StaticResource FieldLabelStyle}" />
+                                                <ComboBox x:Name="CharacterRoleSkillComboBox" Style="{StaticResource InputComboBoxStyle}" DisplayMemberPath="DisplayName" />
                                                 <TextBlock Text="人物设定" Style="{StaticResource FieldLabelStyle}" />
                                                 <TextBox x:Name="CharacterIdentityTextBox" Style="{StaticResource InputTextBoxStyle}" MinHeight="120" AcceptsReturn="True" VerticalScrollBarVisibility="Auto" TextWrapping="Wrap" />
                                                 <TextBlock Text="关系设定" Style="{StaticResource FieldLabelStyle}" />

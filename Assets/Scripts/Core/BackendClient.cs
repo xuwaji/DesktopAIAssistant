@@ -3,7 +3,10 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using Debug = UnityEngine.Debug;
 using Process = System.Diagnostics.Process;
@@ -69,8 +72,13 @@ namespace DesktopAI
         private string selectedAgentModelId;
         private string backendClientToken;
         private string preferredCodeEditor = PreferredCodeEditors.Auto;
+        private bool directFileGenerationEnabled = true;
+        private bool allowOverwriteExistingFilesDirectly;
+        private bool allowMultiFileGenerationDirectly;
         private CodeEditorOptionData[] detectedCodeEditors = Array.Empty<CodeEditorOptionData>();
         private DateTime detectedCodeEditorsRefreshedAtUtc = DateTime.MinValue;
+        private Task<CodeEditorOptionData[]> detectedCodeEditorsRefreshTask;
+        private readonly object detectedCodeEditorsSync = new object();
         private string conversationThreadId;
         private string currentSessionMode = SessionModes.Chat;
         private string pendingSessionMode = string.Empty;
@@ -103,6 +111,9 @@ namespace DesktopAI
         public string SelectedChatModelName => ResolveSelectedChatModelName();
         public string PreferredCodeEditor => PreferredCodeEditors.Normalize(preferredCodeEditor);
         public string PreferredCodeEditorDisplayName => PreferredCodeEditors.ToDisplayName(PreferredCodeEditor);
+        public bool DirectFileGenerationEnabled => directFileGenerationEnabled;
+        public bool AllowOverwriteExistingFilesDirectly => allowOverwriteExistingFilesDirectly;
+        public bool AllowMultiFileGenerationDirectly => allowMultiFileGenerationDirectly;
         public CodeEditorOptionData[] AvailableCodeEditors => GetDetectedCodeEditorsSnapshot();
         public bool UseExperimentalAgentChat => useExperimentalAgentChat;
         public string ConversationThreadId => EnsureConversationThreadId();
@@ -793,7 +804,8 @@ namespace DesktopAI
             string message,
             string threadIdOverride = null,
             string modelIdOverride = null,
-            string modelNameOverride = null)
+            string modelNameOverride = null,
+            string spokenPrefix = null)
         {
             string displayResponse = AIResponseSanitizer.SanitizeForDisplay(message, "……");
             if (string.IsNullOrWhiteSpace(displayResponse))
@@ -816,9 +828,11 @@ namespace DesktopAI
                 return await BuildAssistantReplyAsync(
                     displayResponse,
                     null,
+                    null,
                     resolvedThreadId,
                     resolvedModelId,
-                    resolvedModelName);
+                    resolvedModelName,
+                    spokenPrefix);
             }
             catch (Exception exception)
             {
@@ -831,7 +845,8 @@ namespace DesktopAI
             string message,
             string threadIdOverride = null,
             bool emitAssistantEvents = false,
-            bool reportErrors = true)
+            bool reportErrors = true,
+            string spokenPrefix = null)
         {
             if (!await EnsureInitializedAsync())
             {
@@ -851,7 +866,8 @@ namespace DesktopAI
                     message,
                     selectedModelId,
                     threadIdOverride,
-                    emitAssistantEvents);
+                    emitAssistantEvents,
+                    spokenPrefix);
                 if (!attempt.Success &&
                     ShouldRetryChatWithFallback(attempt.ErrorInfo, selectedModelId, out ChatModelOptionData fallbackModel))
                 {
@@ -863,7 +879,8 @@ namespace DesktopAI
                         message,
                         fallbackModel.id,
                         threadIdOverride,
-                        emitAssistantEvents);
+                        emitAssistantEvents,
+                        spokenPrefix);
                     if (fallbackAttempt.Success)
                     {
                         OnCommandExecuted?.Invoke($"已自动改用更快模型：{fallbackModel.DisplayName}");
@@ -925,7 +942,8 @@ namespace DesktopAI
             string message,
             string modelIdOverride,
             string threadIdOverride,
-            bool emitAssistantEvents)
+            bool emitAssistantEvents,
+            string spokenPrefix)
         {
             System.Diagnostics.Stopwatch requestTimer = System.Diagnostics.Stopwatch.StartNew();
             string requestedMode = GetEffectiveSessionMode();
@@ -974,10 +992,12 @@ namespace DesktopAI
                     string displayResponse = AIResponseSanitizer.SanitizeForDisplay(response.response, "……");
                     AssistantReply reply = await BuildAssistantReplyAsync(
                         displayResponse,
+                        response.spoken_text,
                         response.tts,
                         response.thread_id,
                         response.model_id,
-                        response.model_name);
+                        response.model_name,
+                        spokenPrefix);
                     if (emitAssistantEvents)
                     {
                         OnAssistantReply?.Invoke(reply);
@@ -1818,6 +1838,7 @@ namespace DesktopAI
                         string displayResponse = AIResponseSanitizer.SanitizeForDisplay(response.response, "……");
                         AssistantReply reply = await BuildAssistantReplyAsync(
                             displayResponse,
+                            response.spoken_text,
                             response.tts,
                             response.thread_id,
                             response.model_id,
@@ -1895,15 +1916,24 @@ namespace DesktopAI
 
         private async Task<AssistantReply> BuildAssistantReplyAsync(
             string displayResponse,
+            string spokenText,
             TtsPayload ttsPayload,
             string threadId,
             string modelId,
-            string modelName)
+            string modelName,
+            string spokenPrefix = null)
         {
-            if (ShouldUseStreamingTts(displayResponse))
+            string speechText = BuildAssistantSpeechText(displayResponse, spokenText, spokenPrefix);
+            if (!string.IsNullOrWhiteSpace(spokenPrefix))
+            {
+                ttsPayload = null;
+            }
+
+            if (ShouldUseStreamingTts(speechText))
             {
                 AssistantReply streamReply = await TryBuildStreamedAssistantReplyAsync(
                     displayResponse,
+                    speechText,
                     threadId,
                     modelId,
                     modelName);
@@ -1914,17 +1944,45 @@ namespace DesktopAI
 
                 if (ttsPayload == null)
                 {
-                    ttsPayload = await RequestTtsPayloadAsync(displayResponse, threadId);
+                    ttsPayload = await RequestTtsPayloadAsync(speechText, threadId);
                 }
             }
+            else if (ttsPayload == null && !string.IsNullOrWhiteSpace(spokenPrefix))
+            {
+                ttsPayload = await RequestTtsPayloadAsync(speechText, threadId);
+            }
 
-            SpeechPresentationRequest presentationRequest = BuildSpeechPresentationRequest(displayResponse, ttsPayload);
+            SpeechPresentationRequest presentationRequest = BuildSpeechPresentationRequest(speechText, ttsPayload);
             return new AssistantReply(displayResponse, presentationRequest, threadId, modelId, modelName);
         }
 
-        private bool ShouldUseStreamingTts(string displayResponse)
+        private static string BuildAssistantSpeechText(string displayResponse, string spokenText, string spokenPrefix)
         {
-            return useStreamingTts && !string.IsNullOrWhiteSpace(displayResponse);
+            string displayFallback = AIResponseSanitizer.SanitizeForDisplay(displayResponse, "……");
+            string resolvedSpeech = AIResponseSanitizer.SanitizeForDisplay(spokenText, displayFallback);
+            if (string.IsNullOrWhiteSpace(resolvedSpeech))
+            {
+                resolvedSpeech = displayFallback;
+            }
+
+            string resolvedPrefix = AIResponseSanitizer.SanitizeForDisplay(spokenPrefix, string.Empty);
+            if (string.IsNullOrWhiteSpace(resolvedPrefix))
+            {
+                return resolvedSpeech;
+            }
+
+            resolvedPrefix = resolvedPrefix.Trim();
+            if (resolvedSpeech.StartsWith(resolvedPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                return resolvedSpeech;
+            }
+
+            return $"{resolvedPrefix}{resolvedSpeech}";
+        }
+
+        private bool ShouldUseStreamingTts(string speechText)
+        {
+            return useStreamingTts && !string.IsNullOrWhiteSpace(speechText);
         }
 
         private async Task<TtsPayload> RequestTtsPayloadAsync(string text, string threadId)
@@ -1984,6 +2042,7 @@ namespace DesktopAI
 
         private async Task<AssistantReply> TryBuildStreamedAssistantReplyAsync(
             string displayResponse,
+            string speechText,
             string threadId,
             string modelId,
             string modelName)
@@ -1998,7 +2057,7 @@ namespace DesktopAI
             {
                 TtsRequest payload = new TtsRequest
                 {
-                    text = displayResponse,
+                    text = speechText,
                     threadId = threadId,
                     responseMode = "stream",
                 };
@@ -2526,37 +2585,79 @@ namespace DesktopAI
         private CodeEditorOptionData[] GetDetectedCodeEditorsSnapshot()
         {
             EnsureDetectedCodeEditors();
-            if (detectedCodeEditors == null || detectedCodeEditors.Length == 0)
+            lock (detectedCodeEditorsSync)
             {
-                return Array.Empty<CodeEditorOptionData>();
-            }
+                if (detectedCodeEditors == null || detectedCodeEditors.Length == 0)
+                {
+                    return Array.Empty<CodeEditorOptionData>();
+                }
 
-            return detectedCodeEditors.ToArray();
+                return detectedCodeEditors.ToArray();
+            }
         }
 
         private void EnsureDetectedCodeEditors(bool forceRefresh = false)
         {
-            if (!forceRefresh &&
-                detectedCodeEditors != null &&
-                detectedCodeEditors.Length > 0 &&
-                (DateTime.UtcNow - detectedCodeEditorsRefreshedAtUtc).TotalSeconds < CodeEditorDetectionCacheLifetimeSeconds)
+            lock (detectedCodeEditorsSync)
             {
-                return;
+                if (ShouldReuseDetectedCodeEditorsSnapshot(forceRefresh, detectedCodeEditorsRefreshedAtUtc))
+                {
+                    return;
+                }
+
+                if (detectedCodeEditorsRefreshTask != null && !detectedCodeEditorsRefreshTask.IsCompleted)
+                {
+                    return;
+                }
+
+                detectedCodeEditorsRefreshTask = Task.Run(() =>
+                {
+                    CodeEditorOptionData[] results;
+                    try
+                    {
+                        results = DetectInstalledCodeEditors();
+                    }
+                    catch (Exception exception)
+                    {
+                        RuntimeDiagnosticLog.AddNote($"[Backend] Code editor discovery failed: {exception.Message}");
+                        results = Array.Empty<CodeEditorOptionData>();
+                    }
+
+                    lock (detectedCodeEditorsSync)
+                    {
+                        detectedCodeEditors = results ?? Array.Empty<CodeEditorOptionData>();
+                        detectedCodeEditorsRefreshedAtUtc = DateTime.UtcNow;
+                        detectedCodeEditorsRefreshTask = null;
+                    }
+
+                    return results;
+                });
+            }
+        }
+
+        private static bool ShouldReuseDetectedCodeEditorsSnapshot(bool forceRefresh, DateTime refreshedAtUtc)
+        {
+            if (forceRefresh)
+            {
+                return false;
             }
 
-            detectedCodeEditors = DetectInstalledCodeEditors();
-            detectedCodeEditorsRefreshedAtUtc = DateTime.UtcNow;
+            if (refreshedAtUtc == DateTime.MinValue)
+            {
+                return false;
+            }
+
+            return (DateTime.UtcNow - refreshedAtUtc).TotalSeconds < CodeEditorDetectionCacheLifetimeSeconds;
         }
 
         private CodeEditorOptionData[] DetectInstalledCodeEditors()
         {
-            var optionsByKey = new Dictionary<string, CodeEditorOptionData>(StringComparer.OrdinalIgnoreCase);
-            foreach (string rootPath in GetCommonApplicationRoots(includeStartMenuRoots: false))
-            {
-                ScanCodeEditorsInDirectory(rootPath, GetApplicationSearchDepth(rootPath), optionsByKey);
-            }
+            System.Diagnostics.Stopwatch detectionTimer = System.Diagnostics.Stopwatch.StartNew();
+            CodeEditorOptionData[] directoryCandidates = DetectCodeEditorsFromDirectories();
+            CodeEditorOptionData[] shortcutCandidates = DetectCodeEditorsFromShortcuts();
+            CodeEditorOptionData[] registryCandidates = DetectCodeEditorsFromRegistry();
 
-            var options = optionsByKey.Values
+            var options = MergeDetectedCodeEditorOptions(directoryCandidates, shortcutCandidates, registryCandidates)
                 .Where(option => option != null &&
                                  !string.IsNullOrWhiteSpace(option.target_path) &&
                                  (File.Exists(option.target_path) ||
@@ -2565,8 +2666,46 @@ namespace DesktopAI
                 .ThenBy(option => option.display_name, StringComparer.OrdinalIgnoreCase)
                 .ToArray();
 
-            Debug.Log($"[Backend] Detected {options.Length} local code editors/IDEs.");
+            detectionTimer.Stop();
+            RuntimeDiagnosticLog.AddNote(
+                $"[Backend] Code editor discovery completed in {detectionTimer.ElapsedMilliseconds}ms. found={options.Length}");
             return options;
+        }
+
+        private CodeEditorOptionData[] DetectCodeEditorsFromDirectories()
+        {
+            var optionsByKey = new Dictionary<string, CodeEditorOptionData>(StringComparer.OrdinalIgnoreCase);
+            foreach (string rootPath in GetCommonApplicationRoots(includeStartMenuRoots: false))
+            {
+                ScanCodeEditorsInDirectory(rootPath, GetApplicationSearchDepth(rootPath), optionsByKey);
+            }
+
+            return optionsByKey.Values.ToArray();
+        }
+
+        private static CodeEditorOptionData[] DetectCodeEditorsFromShortcuts()
+        {
+            var candidates = new List<CodeEditorOptionData>();
+            foreach (string rootPath in GetEditorShortcutRoots())
+            {
+                ScanCodeEditorShortcutsInDirectory(rootPath, GetApplicationSearchDepth(rootPath), candidates);
+            }
+
+            return candidates.ToArray();
+        }
+
+        private static CodeEditorOptionData[] DetectCodeEditorsFromRegistry()
+        {
+            var candidates = new List<CodeEditorOptionData>();
+            foreach (Dictionary<string, string> values in EnumerateEditorRegistryCandidateMaps())
+            {
+                if (TryCreateCodeEditorOptionFromRegistryCandidate(values, out CodeEditorOptionData option))
+                {
+                    candidates.Add(option);
+                }
+            }
+
+            return candidates.ToArray();
         }
 
         private static void ScanCodeEditorsInDirectory(
@@ -2591,19 +2730,7 @@ namespace DesktopAI
                         continue;
                     }
 
-                    string optionKey =
-                        $"{PreferredCodeEditors.GetCompactIdentity(option.display_name)}|{GetEquivalentApplicationCandidateIdentity(option.target_path)}";
-                    if (optionsByKey.TryGetValue(optionKey, out CodeEditorOptionData existingOption))
-                    {
-                        int existingScore = GetDetectedCodeEditorCandidateScore(existingOption.target_path);
-                        int nextScore = GetDetectedCodeEditorCandidateScore(option.target_path);
-                        if (nextScore <= existingScore)
-                        {
-                            continue;
-                        }
-                    }
-
-                    optionsByKey[optionKey] = option;
+                    MergeDetectedCodeEditorOption(optionsByKey, option);
                 }
             }
             catch
@@ -2629,15 +2756,68 @@ namespace DesktopAI
             }
         }
 
+        private static void ScanCodeEditorShortcutsInDirectory(
+            string rootPath,
+            int depthRemaining,
+            IList<CodeEditorOptionData> candidates)
+        {
+            if (string.IsNullOrWhiteSpace(rootPath) ||
+                candidates == null ||
+                depthRemaining < 0 ||
+                !Directory.Exists(rootPath))
+            {
+                return;
+            }
+
+            try
+            {
+                foreach (string filePath in Directory.EnumerateFiles(rootPath))
+                {
+                    if (!string.Equals(Path.GetExtension(filePath), ".lnk", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    string targetPath = TryResolveShortcutTarget(filePath);
+                    if (TryCreateCodeEditorOptionFromShortcutTarget(filePath, targetPath, out CodeEditorOptionData option))
+                    {
+                        candidates.Add(option);
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore inaccessible shortcut roots while scanning editor launchers.
+            }
+
+            if (depthRemaining == 0)
+            {
+                return;
+            }
+
+            try
+            {
+                foreach (string directoryPath in Directory.EnumerateDirectories(rootPath))
+                {
+                    ScanCodeEditorShortcutsInDirectory(directoryPath, depthRemaining - 1, candidates);
+                }
+            }
+            catch
+            {
+                // Ignore inaccessible shortcut roots while scanning editor launchers.
+            }
+        }
+
         private static bool TryCreateDetectedCodeEditorOption(string filePath, out CodeEditorOptionData option)
         {
             option = null;
-            if (!LooksLikeCodeEditorCandidate(filePath))
+            string normalizedFilePath = NormalizeDetectedCodeEditorCandidatePath(filePath);
+            if (!LooksLikeCodeEditorCandidate(normalizedFilePath))
             {
                 return false;
             }
 
-            string displayName = ResolveDetectedCodeEditorDisplayName(filePath);
+            string displayName = ResolveDetectedCodeEditorDisplayName(normalizedFilePath);
             if (string.IsNullOrWhiteSpace(displayName))
             {
                 return false;
@@ -2647,9 +2827,61 @@ namespace DesktopAI
             {
                 id = PreferredCodeEditors.GetCompactIdentity(displayName),
                 display_name = displayName,
-                target_path = filePath,
+                target_path = normalizedFilePath,
             };
             return true;
+        }
+
+        private static bool TryCreateCodeEditorOptionFromShortcutTarget(
+            string shortcutPath,
+            string targetPath,
+            out CodeEditorOptionData option)
+        {
+            option = null;
+            if (string.IsNullOrWhiteSpace(shortcutPath) || string.IsNullOrWhiteSpace(targetPath))
+            {
+                return false;
+            }
+
+            return TryCreateDetectedCodeEditorOption(targetPath, out option);
+        }
+
+        private static bool TryCreateCodeEditorOptionFromRegistryCandidate(
+            IReadOnlyDictionary<string, string> values,
+            out CodeEditorOptionData option)
+        {
+            option = null;
+            if (values == null || values.Count <= 0)
+            {
+                return false;
+            }
+
+            string displayName = TryGetRegistryValue(
+                values,
+                "DisplayName",
+                "DisplayNameLocalized",
+                "QuietDisplayName",
+                "FriendlyAppName",
+                "AppName",
+                "KeyName");
+
+            string appName = TryGetRegistryValue(values, "AppName", "KeyName", "DisplayName");
+            string directTargetPath = TryResolveCodeEditorPathFromRegistryValues(values, displayName, appName);
+            if (!string.IsNullOrWhiteSpace(directTargetPath) &&
+                TryCreateDetectedCodeEditorOption(directTargetPath, out option))
+            {
+                return true;
+            }
+
+            if (!LooksLikeCodeEditorDisplayName(displayName))
+            {
+                return false;
+            }
+
+            string installLocation = TryGetRegistryValue(values, "InstallLocation", "Path");
+            string guessedTargetPath = TryBuildLikelyCodeEditorExecutablePath(installLocation, displayName, appName);
+            return !string.IsNullOrWhiteSpace(guessedTargetPath) &&
+                   TryCreateDetectedCodeEditorOption(guessedTargetPath, out option);
         }
 
         private static bool LooksLikeCodeEditorCandidate(string filePath)
@@ -2659,15 +2891,16 @@ namespace DesktopAI
                 return false;
             }
 
-            string extension = Path.GetExtension(filePath);
+            string normalizedFilePath = NormalizeDetectedCodeEditorCandidatePath(filePath);
+            string extension = Path.GetExtension(normalizedFilePath);
             if (!string.Equals(extension, ".exe", StringComparison.OrdinalIgnoreCase) &&
                 !string.Equals(extension, ".appref-ms", StringComparison.OrdinalIgnoreCase))
             {
                 return false;
             }
 
-            string compactFullPath = CompactApplicationToken(filePath);
-            string compactFileName = CompactApplicationToken(Path.GetFileNameWithoutExtension(filePath));
+            string compactFullPath = CompactApplicationToken(normalizedFilePath);
+            string compactFileName = CompactApplicationToken(Path.GetFileNameWithoutExtension(normalizedFilePath));
             if (string.IsNullOrWhiteSpace(compactFileName) || string.IsNullOrWhiteSpace(compactFullPath))
             {
                 return false;
@@ -2690,6 +2923,19 @@ namespace DesktopAI
                 "feedback",
                 "assistant",
                 "bootstrapper",
+                "python",
+                "node",
+                "java",
+                "gcc",
+                "clang",
+                "mingw",
+                "toolchain",
+                "runtime",
+                "redistributable",
+                "languagepack",
+                "sdk",
+                "monitor",
+                "service",
             };
 
             for (int index = 0; index < excludedKeywords.Length; index++)
@@ -2700,213 +2946,209 @@ namespace DesktopAI
                 }
             }
 
-            string[] acceptedKeywords =
-            {
-                "cursor",
-                "windsurf",
-                "vscode",
-                "visualstudiocode",
-                "microsoftvscode",
-                "vscodium",
-                "codeinsiders",
-                "androidstudio",
-                "devecostudio",
-                "hbuilderx",
-                "devenv",
-                "visualstudio",
-                "jetbrains",
-                "intellijidea",
-                "idea64",
-                "rider",
-                "pycharm",
-                "webstorm",
-                "goland",
-                "clion",
-                "phpstorm",
-                "fleet",
-                "arduino",
-                "notepadplusplus",
-                "notepad++",
-                "sublime",
-                "eclipse",
-                "netbeans",
-                "qtcreator",
-                "codeblocks",
-                "devcpp",
-                "traecn",
-                "trae",
-                "zed",
-            };
-
-            for (int index = 0; index < acceptedKeywords.Length; index++)
-            {
-                if (compactFullPath.Contains(acceptedKeywords[index], StringComparison.OrdinalIgnoreCase) ||
-                    compactFileName.Contains(acceptedKeywords[index], StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-            }
-
-            return false;
+            return TryResolveDetectedCodeEditorDisplayName(normalizedFilePath, out _);
         }
 
         private static string ResolveDetectedCodeEditorDisplayName(string filePath)
         {
+            return TryResolveDetectedCodeEditorDisplayName(filePath, out string displayName)
+                ? displayName
+                : string.Empty;
+        }
+
+        private static bool TryResolveDetectedCodeEditorDisplayName(string filePath, out string displayName)
+        {
+            displayName = string.Empty;
             string rawName = Path.GetFileNameWithoutExtension(filePath);
             string compactFullPath = CompactApplicationToken(filePath);
             string compactName = CompactApplicationToken(rawName);
             if (string.IsNullOrWhiteSpace(compactFullPath))
             {
-                return string.Empty;
+                return false;
             }
 
-            if (compactFullPath.Contains("cursor", StringComparison.OrdinalIgnoreCase))
+            if (compactName == "cursor")
             {
-                return "Cursor";
+                displayName = "Cursor";
+                return true;
             }
 
-            if (compactFullPath.Contains("windsurf", StringComparison.OrdinalIgnoreCase))
+            if (compactName == "windsurf")
             {
-                return "Windsurf";
+                displayName = "Windsurf";
+                return true;
             }
 
-            if (compactFullPath.Contains("visualstudiocode", StringComparison.OrdinalIgnoreCase) ||
-                compactFullPath.Contains("microsoftvscode", StringComparison.OrdinalIgnoreCase) ||
-                compactFullPath.Contains("vscode", StringComparison.OrdinalIgnoreCase))
+            if (compactName == "codeinsiders")
             {
-                return compactFullPath.Contains("insiders", StringComparison.OrdinalIgnoreCase)
-                    ? "VS Code Insiders"
-                    : "VS Code";
+                displayName = "VS Code Insiders";
+                return true;
             }
 
-            if ((compactFullPath.Contains("visualstudio", StringComparison.OrdinalIgnoreCase) &&
-                 !compactFullPath.Contains("visualstudiocode", StringComparison.OrdinalIgnoreCase)) ||
-                compactName == "devenv")
+            if (compactName == "code" ||
+                compactName == "vscode" ||
+                compactName == "visualstudiocode" ||
+                compactName == "codium" ||
+                compactName == "vscodium")
+            {
+                displayName = "VS Code";
+                return true;
+            }
+
+            if (compactName == "devenv")
             {
                 if (filePath.IndexOf("2022", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
-                    return "Visual Studio 2022";
+                    displayName = "Visual Studio 2022";
+                    return true;
                 }
 
                 if (filePath.IndexOf("2019", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
-                    return "Visual Studio 2019";
+                    displayName = "Visual Studio 2019";
+                    return true;
                 }
 
-                return "Visual Studio";
+                displayName = "Visual Studio";
+                return true;
             }
 
-            if (compactFullPath.Contains("androidstudio", StringComparison.OrdinalIgnoreCase) ||
-                compactName == "studio64" ||
-                compactName == "studio")
+            if (compactName == "studio64" || compactName == "studio")
             {
-                return "Android Studio";
+                if (compactFullPath.Contains("androidstudio", StringComparison.OrdinalIgnoreCase))
+                {
+                    displayName = "Android Studio";
+                    return true;
+                }
+
+                if (compactFullPath.Contains("deveco", StringComparison.OrdinalIgnoreCase))
+                {
+                    displayName = "DevEco Studio";
+                    return true;
+                }
             }
 
-            if (compactFullPath.Contains("intellijidea", StringComparison.OrdinalIgnoreCase) ||
-                compactName == "idea64")
+            if (compactName == "idea64" || compactName == "idea" || compactName == "intellijidea")
             {
-                return "IntelliJ IDEA";
+                displayName = "IntelliJ IDEA";
+                return true;
             }
 
-            if (compactFullPath.Contains("rider", StringComparison.OrdinalIgnoreCase))
+            if (compactName == "rider64" || compactName == "rider")
             {
-                return "JetBrains Rider";
+                displayName = "JetBrains Rider";
+                return true;
             }
 
-            if (compactFullPath.Contains("pycharm", StringComparison.OrdinalIgnoreCase))
+            if (compactName == "pycharm64" || compactName == "pycharm")
             {
-                return "PyCharm";
+                displayName = "PyCharm";
+                return true;
             }
 
-            if (compactFullPath.Contains("webstorm", StringComparison.OrdinalIgnoreCase))
+            if (compactName == "webstorm64" || compactName == "webstorm")
             {
-                return "WebStorm";
+                displayName = "WebStorm";
+                return true;
             }
 
-            if (compactFullPath.Contains("goland", StringComparison.OrdinalIgnoreCase))
+            if (compactName == "goland64" || compactName == "goland")
             {
-                return "GoLand";
+                displayName = "GoLand";
+                return true;
             }
 
-            if (compactFullPath.Contains("clion", StringComparison.OrdinalIgnoreCase))
+            if (compactName == "clion64" || compactName == "clion")
             {
-                return "CLion";
+                displayName = "CLion";
+                return true;
             }
 
-            if (compactFullPath.Contains("phpstorm", StringComparison.OrdinalIgnoreCase))
+            if (compactName == "phpstorm64" || compactName == "phpstorm")
             {
-                return "PhpStorm";
+                displayName = "PhpStorm";
+                return true;
             }
 
-            if (compactFullPath.Contains("fleet", StringComparison.OrdinalIgnoreCase))
+            if (compactName == "fleet")
             {
-                return "Fleet";
+                displayName = "Fleet";
+                return true;
             }
 
-            if (compactFullPath.Contains("hbuilderx", StringComparison.OrdinalIgnoreCase))
+            if (compactName == "hbuilderx")
             {
-                return "HBuilderX";
+                displayName = "HBuilderX";
+                return true;
             }
 
-            if (compactFullPath.Contains("deveco", StringComparison.OrdinalIgnoreCase))
+            if (compactName == "devecostudio" || compactName == "devecostudio64")
             {
-                return "DevEco Studio";
+                displayName = "DevEco Studio";
+                return true;
             }
 
-            if (compactFullPath.Contains("arduino", StringComparison.OrdinalIgnoreCase))
+            if (compactName == "arduino" || compactName == "arduinoide")
             {
-                return "Arduino IDE";
+                displayName = "Arduino IDE";
+                return true;
             }
 
-            if (compactFullPath.Contains("notepad++", StringComparison.OrdinalIgnoreCase) ||
-                compactFullPath.Contains("notepadplusplus", StringComparison.OrdinalIgnoreCase))
+            if (compactName == "notepad++" || compactName == "notepadplusplus")
             {
-                return "Notepad++";
+                displayName = "Notepad++";
+                return true;
             }
 
-            if (compactFullPath.Contains("sublime", StringComparison.OrdinalIgnoreCase))
+            if (compactName == "sublimetext")
             {
-                return "Sublime Text";
+                displayName = "Sublime Text";
+                return true;
             }
 
-            if (compactFullPath.Contains("eclipse", StringComparison.OrdinalIgnoreCase))
+            if (compactName == "eclipse")
             {
-                return "Eclipse";
+                displayName = "Eclipse";
+                return true;
             }
 
-            if (compactFullPath.Contains("netbeans", StringComparison.OrdinalIgnoreCase))
+            if (compactName == "netbeans" || compactName == "netbeans64")
             {
-                return "NetBeans";
+                displayName = "NetBeans";
+                return true;
             }
 
-            if (compactFullPath.Contains("qtcreator", StringComparison.OrdinalIgnoreCase))
+            if (compactName == "qtcreator")
             {
-                return "Qt Creator";
+                displayName = "Qt Creator";
+                return true;
             }
 
-            if (compactFullPath.Contains("codeblocks", StringComparison.OrdinalIgnoreCase))
+            if (compactName == "codeblocks")
             {
-                return "Code::Blocks";
+                displayName = "Code::Blocks";
+                return true;
             }
 
-            if (compactFullPath.Contains("devcpp", StringComparison.OrdinalIgnoreCase))
+            if (compactName == "devcpp")
             {
-                return "Dev-C++";
+                displayName = "Dev-C++";
+                return true;
             }
 
-            if (compactFullPath.Contains("traecn", StringComparison.OrdinalIgnoreCase) ||
-                compactFullPath.Contains("trae", StringComparison.OrdinalIgnoreCase))
+            if (compactName == "trae" || compactName == "traecn")
             {
-                return "Trae CN";
+                displayName = "Trae CN";
+                return true;
             }
 
-            if (compactName == "zed" || compactFullPath.Contains("\\zed\\", StringComparison.OrdinalIgnoreCase))
+            if (compactName == "zed")
             {
-                return "Zed";
+                displayName = "Zed";
+                return true;
             }
 
-            return string.IsNullOrWhiteSpace(rawName) ? string.Empty : rawName;
+            return false;
         }
 
         private static int GetDetectedCodeEditorCandidateScore(string filePath)
@@ -2916,9 +3158,15 @@ namespace DesktopAI
                 return 0;
             }
 
-            string extension = Path.GetExtension(filePath);
+            string normalizedFilePath = NormalizeDetectedCodeEditorCandidatePath(filePath);
+            string extension = Path.GetExtension(normalizedFilePath);
             int score = string.Equals(extension, ".exe", StringComparison.OrdinalIgnoreCase) ? 40 : 25;
-            string compactPath = CompactApplicationToken(filePath);
+            if (File.Exists(normalizedFilePath))
+            {
+                score += 20;
+            }
+
+            string compactPath = CompactApplicationToken(normalizedFilePath);
             if (compactPath.Contains("\\programfiles", StringComparison.OrdinalIgnoreCase) ||
                 compactPath.Contains("/programfiles", StringComparison.OrdinalIgnoreCase))
             {
@@ -2998,6 +3246,63 @@ namespace DesktopAI
             return 20;
         }
 
+        private static CodeEditorOptionData[] MergeDetectedCodeEditorOptions(
+            IReadOnlyCollection<CodeEditorOptionData> directoryCandidates,
+            IReadOnlyCollection<CodeEditorOptionData> shortcutCandidates,
+            IReadOnlyCollection<CodeEditorOptionData> registryCandidates)
+        {
+            var merged = new Dictionary<string, CodeEditorOptionData>(StringComparer.OrdinalIgnoreCase);
+
+            void MergeCollection(IReadOnlyCollection<CodeEditorOptionData> candidates)
+            {
+                if (candidates == null)
+                {
+                    return;
+                }
+
+                foreach (CodeEditorOptionData candidate in candidates)
+                {
+                    MergeDetectedCodeEditorOption(merged, candidate);
+                }
+            }
+
+            MergeCollection(directoryCandidates);
+            MergeCollection(shortcutCandidates);
+            MergeCollection(registryCandidates);
+
+            return merged.Values
+                .OrderBy(option => GetDetectedCodeEditorSortOrder(option.display_name, option.target_path))
+                .ThenBy(option => option.display_name, StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+        }
+
+        private static void MergeDetectedCodeEditorOption(
+            IDictionary<string, CodeEditorOptionData> optionsByKey,
+            CodeEditorOptionData option)
+        {
+            if (optionsByKey == null ||
+                option == null ||
+                string.IsNullOrWhiteSpace(option.target_path) ||
+                !LooksLikeCodeEditorCandidate(option.target_path))
+            {
+                return;
+            }
+
+            string optionKey =
+                $"{PreferredCodeEditors.GetCompactIdentity(option.display_name)}|{GetEquivalentApplicationCandidateIdentity(option.target_path)}";
+            if (optionsByKey.TryGetValue(optionKey, out CodeEditorOptionData existingOption))
+            {
+                int existingScore = GetDetectedCodeEditorCandidateScore(existingOption.target_path);
+                int nextScore = GetDetectedCodeEditorCandidateScore(option.target_path);
+                if (nextScore <= existingScore)
+                {
+                    return;
+                }
+            }
+
+            optionsByKey[optionKey] = option;
+        }
+
         private static string[] GetCommonApplicationRoots(bool includeStartMenuRoots)
         {
             var roots = new List<string>();
@@ -3033,7 +3338,541 @@ namespace DesktopAI
             return roots.ToArray();
         }
 
+        private static string[] GetEditorShortcutRoots()
+        {
+            var roots = new List<string>();
+
+            void AddRoot(string path)
+            {
+                if (string.IsNullOrWhiteSpace(path))
+                {
+                    return;
+                }
+
+                if (roots.Any(existing => string.Equals(existing, path, StringComparison.OrdinalIgnoreCase)))
+                {
+                    return;
+                }
+
+                roots.Add(path);
+            }
+
+            AddRoot(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.StartMenu), "Programs"));
+            AddRoot(Environment.GetFolderPath(Environment.SpecialFolder.Programs));
+            AddRoot(Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms));
+            AddRoot(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory));
+            AddRoot(Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory));
+            return roots.ToArray();
+        }
+
+        private static string TryResolveShortcutTarget(string shortcutPath)
+        {
+            if (string.IsNullOrWhiteSpace(shortcutPath) ||
+                !string.Equals(Path.GetExtension(shortcutPath), ".lnk", StringComparison.OrdinalIgnoreCase))
+            {
+                return string.Empty;
+            }
+
+            object shell = null;
+            object shortcut = null;
+
+            try
+            {
+                Type shellType = Type.GetTypeFromProgID("WScript.Shell");
+                if (shellType == null)
+                {
+                    return string.Empty;
+                }
+
+                shell = Activator.CreateInstance(shellType);
+                MethodInfo createShortcut = shellType.GetMethod("CreateShortcut");
+                if (createShortcut == null)
+                {
+                    return string.Empty;
+                }
+
+                shortcut = createShortcut.Invoke(shell, new object[] { shortcutPath });
+                if (shortcut == null)
+                {
+                    return string.Empty;
+                }
+
+                PropertyInfo targetPathProperty = shortcut.GetType().GetProperty("TargetPath");
+                string targetPath = targetPathProperty?.GetValue(shortcut, null) as string;
+                if (string.IsNullOrWhiteSpace(targetPath))
+                {
+                    object lateBoundTarget = shortcut.GetType().InvokeMember(
+                        "TargetPath",
+                        BindingFlags.GetProperty,
+                        null,
+                        shortcut,
+                        null);
+                    targetPath = lateBoundTarget as string;
+                }
+
+                return NormalizeDetectedCodeEditorCandidatePath(targetPath);
+            }
+            catch
+            {
+                return string.Empty;
+            }
+            finally
+            {
+                ReleaseComObject(shortcut);
+                ReleaseComObject(shell);
+            }
+        }
+
+        private static List<Dictionary<string, string>> EnumerateEditorRegistryCandidateMaps()
+        {
+            var maps = new List<Dictionary<string, string>>();
+            string[] registryRoots =
+            {
+                @"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+                @"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+                @"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+                @"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths",
+                @"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths",
+                @"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths",
+            };
+
+            for (int index = 0; index < registryRoots.Length; index++)
+            {
+                string registryRoot = registryRoots[index];
+                AppendRegistrySubKeyCandidates(
+                    maps,
+                    registryRoot,
+                    includeAppName: registryRoot.IndexOf("App Paths", StringComparison.OrdinalIgnoreCase) >= 0);
+            }
+
+            return maps;
+        }
+
+        private static void AppendRegistrySubKeyCandidates(
+            IList<Dictionary<string, string>> maps,
+            string registryPath,
+            bool includeAppName = false)
+        {
+            if (maps == null || string.IsNullOrWhiteSpace(registryPath))
+            {
+                return;
+            }
+
+            try
+            {
+                foreach (Dictionary<string, string> candidate in ParseRegistryQueryOutput(
+                             ExecuteRegistryQuery(registryPath),
+                             includeAppName))
+                {
+                    if (candidate != null && candidate.Count > 0)
+                    {
+                        maps.Add(candidate);
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore registry hives that are unavailable in the current runtime environment.
+            }
+        }
+
+        private static IEnumerable<Dictionary<string, string>> ParseRegistryQueryOutput(
+            string output,
+            bool includeAppName)
+        {
+            if (string.IsNullOrWhiteSpace(output))
+            {
+                yield break;
+            }
+
+            Dictionary<string, string> current = null;
+            string[] lines = output.Split(new[] { "\r\n", "\n" }, StringSplitOptions.None);
+            for (int index = 0; index < lines.Length; index++)
+            {
+                string line = lines[index];
+                if (string.IsNullOrWhiteSpace(line))
+                {
+                    continue;
+                }
+
+                string trimmed = line.Trim();
+                if (trimmed.StartsWith("HKEY_", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (current != null && current.Count > 0)
+                    {
+                        yield return current;
+                    }
+
+                    current = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["KeyPath"] = trimmed,
+                    };
+
+                    string keyName = trimmed;
+                    int separatorIndex = Math.Max(trimmed.LastIndexOf('\\'), trimmed.LastIndexOf('/'));
+                    if (separatorIndex >= 0 && separatorIndex < trimmed.Length - 1)
+                    {
+                        keyName = trimmed.Substring(separatorIndex + 1);
+                    }
+
+                    current["KeyName"] = keyName;
+                    if (includeAppName)
+                    {
+                        current["AppName"] = Path.GetFileNameWithoutExtension(keyName);
+                    }
+
+                    continue;
+                }
+
+                if (current == null)
+                {
+                    continue;
+                }
+
+                string[] parts = Regex.Split(trimmed, @"\s{2,}");
+                if (parts.Length < 3)
+                {
+                    continue;
+                }
+
+                string valueName = string.IsNullOrWhiteSpace(parts[0]) ? "Default" : parts[0].Trim();
+                string valueData = string.Join(" ", parts.Skip(2)).Trim();
+                if (!string.IsNullOrWhiteSpace(valueData))
+                {
+                    current[valueName] = valueData;
+                }
+            }
+
+            if (current != null && current.Count > 0)
+            {
+                yield return current;
+            }
+        }
+
+        private static string ExecuteRegistryQuery(string registryPath)
+        {
+            if (string.IsNullOrWhiteSpace(registryPath))
+            {
+                return string.Empty;
+            }
+
+            try
+            {
+                var processInfo = new ProcessStartInfo
+                {
+                    FileName = "reg.exe",
+                    Arguments = $"query \"{registryPath}\" /s",
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                };
+
+                using (Process process = Process.Start(processInfo))
+                {
+                    if (process == null)
+                    {
+                        return string.Empty;
+                    }
+
+                    string output = process.StandardOutput.ReadToEnd();
+                    string error = process.StandardError.ReadToEnd();
+                    process.WaitForExit();
+                    return process.ExitCode == 0 || !string.IsNullOrWhiteSpace(output)
+                        ? output
+                        : error;
+                }
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+
+        private static string TryResolveCodeEditorPathFromRegistryValues(
+            IReadOnlyDictionary<string, string> values,
+            string displayName,
+            string appName)
+        {
+            string[] directPathKeys =
+            {
+                "DisplayIcon",
+                "QuietDisplayIcon",
+                "Default",
+                "ExecutablePath",
+                "Path",
+            };
+
+            for (int index = 0; index < directPathKeys.Length; index++)
+            {
+                string normalizedPath = NormalizeDetectedCodeEditorCandidatePath(
+                    TryGetRegistryValue(values, directPathKeys[index]));
+                if (string.IsNullOrWhiteSpace(normalizedPath))
+                {
+                    continue;
+                }
+
+                if (LooksLikeCodeEditorCandidate(normalizedPath))
+                {
+                    return normalizedPath;
+                }
+
+                string guessedPath = TryBuildLikelyCodeEditorExecutablePath(normalizedPath, displayName, appName);
+                if (!string.IsNullOrWhiteSpace(guessedPath) &&
+                    LooksLikeCodeEditorCandidate(guessedPath))
+                {
+                    return guessedPath;
+                }
+            }
+
+            string installLocation = TryGetRegistryValue(values, "InstallLocation");
+            string fallbackPath = TryBuildLikelyCodeEditorExecutablePath(installLocation, displayName, appName);
+            return !string.IsNullOrWhiteSpace(fallbackPath) && LooksLikeCodeEditorCandidate(fallbackPath)
+                ? fallbackPath
+                : string.Empty;
+        }
+
+        private static string TryBuildLikelyCodeEditorExecutablePath(
+            string basePath,
+            params string[] hints)
+        {
+            string normalizedBasePath = NormalizeDetectedCodeEditorCandidatePath(basePath);
+            if (string.IsNullOrWhiteSpace(normalizedBasePath))
+            {
+                return string.Empty;
+            }
+
+            if (string.Equals(Path.GetExtension(normalizedBasePath), ".exe", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(Path.GetExtension(normalizedBasePath), ".appref-ms", StringComparison.OrdinalIgnoreCase))
+            {
+                return normalizedBasePath;
+            }
+
+            string[] candidateExecutableNames = GetLikelyCodeEditorExecutableNames(hints);
+            if (candidateExecutableNames.Length <= 0)
+            {
+                return string.Empty;
+            }
+
+            var searchRoots = new List<string> { normalizedBasePath };
+            if (!normalizedBasePath.EndsWith("\\bin", StringComparison.OrdinalIgnoreCase) &&
+                !normalizedBasePath.EndsWith("/bin", StringComparison.OrdinalIgnoreCase))
+            {
+                searchRoots.Add(Path.Combine(normalizedBasePath, "bin"));
+            }
+
+            string compactBase = CompactApplicationToken(normalizedBasePath);
+            if (!compactBase.Contains("\\current", StringComparison.OrdinalIgnoreCase) &&
+                !compactBase.Contains("/current", StringComparison.OrdinalIgnoreCase))
+            {
+                searchRoots.Add(Path.Combine(normalizedBasePath, "current"));
+            }
+
+            for (int rootIndex = 0; rootIndex < searchRoots.Count; rootIndex++)
+            {
+                string root = searchRoots[rootIndex];
+                for (int fileIndex = 0; fileIndex < candidateExecutableNames.Length; fileIndex++)
+                {
+                    string candidatePath = Path.Combine(root, candidateExecutableNames[fileIndex]);
+                    if (File.Exists(candidatePath) || LooksLikeCodeEditorCandidate(candidatePath))
+                    {
+                        return candidatePath;
+                    }
+                }
+            }
+
+            return Path.Combine(searchRoots[0], candidateExecutableNames[0]);
+        }
+
+        private static string[] GetLikelyCodeEditorExecutableNames(params string[] hints)
+        {
+            string joinedHints = string.Join(" ", hints.Where(hint => !string.IsNullOrWhiteSpace(hint)));
+            string normalized = PreferredCodeEditors.Normalize(joinedHints);
+            switch (normalized)
+            {
+                case PreferredCodeEditors.Cursor:
+                    return new[] { "Cursor.exe" };
+                case PreferredCodeEditors.Windsurf:
+                    return new[] { "Windsurf.exe" };
+                case PreferredCodeEditors.VSCode:
+                    return new[] { "Code.exe", "Code - Insiders.exe" };
+                case PreferredCodeEditors.VisualStudio:
+                    return new[] { "devenv.exe" };
+                case PreferredCodeEditors.AndroidStudio:
+                    return new[] { "studio64.exe", "studio.exe" };
+                case PreferredCodeEditors.IntelliJIdea:
+                    return new[] { "idea64.exe", "idea.exe" };
+                case PreferredCodeEditors.Rider:
+                    return new[] { "rider64.exe", "rider.exe" };
+                case PreferredCodeEditors.PyCharm:
+                    return new[] { "pycharm64.exe", "pycharm.exe" };
+                case PreferredCodeEditors.WebStorm:
+                    return new[] { "webstorm64.exe", "webstorm.exe" };
+                case PreferredCodeEditors.GoLand:
+                    return new[] { "goland64.exe", "goland.exe" };
+                case PreferredCodeEditors.CLion:
+                    return new[] { "clion64.exe", "clion.exe" };
+                case PreferredCodeEditors.PhpStorm:
+                    return new[] { "phpstorm64.exe", "phpstorm.exe" };
+                case PreferredCodeEditors.Fleet:
+                    return new[] { "Fleet.exe" };
+                case PreferredCodeEditors.HBuilderX:
+                    return new[] { "HBuilderX.exe" };
+                case PreferredCodeEditors.DevEcoStudio:
+                    return new[] { "devecostudio64.exe", "devecostudio.exe", "studio64.exe", "studio.exe" };
+                case PreferredCodeEditors.ArduinoIDE:
+                    return new[] { "arduino.exe", "Arduino IDE.exe" };
+                case PreferredCodeEditors.NotepadPlusPlus:
+                    return new[] { "notepad++.exe" };
+                case PreferredCodeEditors.SublimeText:
+                    return new[] { "sublime_text.exe" };
+                case PreferredCodeEditors.Eclipse:
+                    return new[] { "eclipse.exe" };
+                case PreferredCodeEditors.NetBeans:
+                    return new[] { "netbeans64.exe", "netbeans.exe" };
+                case PreferredCodeEditors.QtCreator:
+                    return new[] { "qtcreator.exe" };
+                case PreferredCodeEditors.CodeBlocks:
+                    return new[] { "codeblocks.exe" };
+                case PreferredCodeEditors.DevCpp:
+                    return new[] { "devcpp.exe" };
+                case PreferredCodeEditors.Zed:
+                    return new[] { "Zed.exe" };
+                case PreferredCodeEditors.TraeCN:
+                    return new[] { "Trae.exe", "Trae CN.exe" };
+                default:
+                    return Array.Empty<string>();
+            }
+        }
+
+        private static string TryGetRegistryValue(
+            IReadOnlyDictionary<string, string> values,
+            params string[] keys)
+        {
+            if (values == null || keys == null)
+            {
+                return string.Empty;
+            }
+
+            for (int index = 0; index < keys.Length; index++)
+            {
+                string key = keys[index];
+                if (string.IsNullOrWhiteSpace(key))
+                {
+                    continue;
+                }
+
+                if (values.TryGetValue(key, out string value) && !string.IsNullOrWhiteSpace(value))
+                {
+                    return value.Trim();
+                }
+            }
+
+            return string.Empty;
+        }
+
+        private static bool LooksLikeCodeEditorDisplayName(string displayName)
+        {
+            if (string.IsNullOrWhiteSpace(displayName))
+            {
+                return false;
+            }
+
+            string lowered = displayName.Trim().ToLowerInvariant();
+            string[] excludedTerms =
+            {
+                "installer",
+                "runtime",
+                "language pack",
+                "languagepack",
+                "tools for office",
+                "redistributable",
+                "sdk",
+                "monitor",
+                "telemetry",
+                "uninstall",
+                "update",
+                "driver",
+                "nsight",
+            };
+
+            for (int index = 0; index < excludedTerms.Length; index++)
+            {
+                if (lowered.Contains(excludedTerms[index], StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
+
+            if (lowered.Contains("microsoft visual studio", StringComparison.OrdinalIgnoreCase))
+            {
+                return lowered.Contains("community", StringComparison.OrdinalIgnoreCase) ||
+                       lowered.Contains("professional", StringComparison.OrdinalIgnoreCase) ||
+                       lowered.Contains("enterprise", StringComparison.OrdinalIgnoreCase);
+            }
+
+            return !string.Equals(PreferredCodeEditors.Normalize(displayName), PreferredCodeEditors.Auto, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string NormalizeDetectedCodeEditorCandidatePath(string candidatePath)
+        {
+            if (string.IsNullOrWhiteSpace(candidatePath))
+            {
+                return string.Empty;
+            }
+
+            string normalized = Environment.ExpandEnvironmentVariables(candidatePath.Trim());
+            while (normalized.StartsWith("@", StringComparison.Ordinal))
+            {
+                normalized = normalized.Substring(1).Trim();
+            }
+
+            normalized = normalized.Trim().Trim('"').Trim();
+            string[] supportedExtensions = { ".exe", ".appref-ms", ".lnk" };
+            for (int index = 0; index < supportedExtensions.Length; index++)
+            {
+                string extension = supportedExtensions[index];
+                int extensionIndex = normalized.IndexOf(extension, StringComparison.OrdinalIgnoreCase);
+                if (extensionIndex >= 0)
+                {
+                    return normalized.Substring(0, extensionIndex + extension.Length).Trim().Trim('"');
+                }
+            }
+
+            return normalized.TrimEnd('\\', '/').Trim();
+        }
+
+        private static void ReleaseComObject(object value)
+        {
+            try
+            {
+                if (value != null && Marshal.IsComObject(value))
+                {
+                    Marshal.ReleaseComObject(value);
+                }
+            }
+            catch
+            {
+                // Ignore COM cleanup failures while resolving editor shortcuts.
+            }
+        }
+
         private string ResolvePreferredCodeEditorSelection(string editorValue)
+        {
+            CodeEditorOptionData[] snapshot;
+            lock (detectedCodeEditorsSync)
+            {
+                snapshot = detectedCodeEditors != null && detectedCodeEditors.Length > 0
+                    ? detectedCodeEditors.ToArray()
+                    : Array.Empty<CodeEditorOptionData>();
+            }
+
+            return ResolvePreferredCodeEditorSelectionFromSnapshot(editorValue, snapshot);
+        }
+
+        private static string ResolvePreferredCodeEditorSelectionFromSnapshot(
+            string editorValue,
+            IReadOnlyCollection<CodeEditorOptionData> detectedEditors)
         {
             string normalizedEditor = PreferredCodeEditors.Normalize(editorValue);
             if (PreferredCodeEditors.IsAuto(normalizedEditor))
@@ -3046,10 +3885,13 @@ namespace DesktopAI
                 return normalizedEditor;
             }
 
-            EnsureDetectedCodeEditors();
-            for (int index = 0; index < detectedCodeEditors.Length; index++)
+            if (detectedEditors == null)
             {
-                CodeEditorOptionData option = detectedCodeEditors[index];
+                return normalizedEditor;
+            }
+
+            foreach (CodeEditorOptionData option in detectedEditors)
+            {
                 if (option == null || string.IsNullOrWhiteSpace(option.target_path))
                 {
                     continue;
@@ -4168,11 +5010,23 @@ namespace DesktopAI
             string requestedPath = string.IsNullOrWhiteSpace(command.path) ? command.value : command.path;
             if (!TryResolveSafeWriteTargetPath(requestedPath, out string normalizedPath, out string error))
             {
+                LogLocalWriteFileOutcome(
+                    requestedPath,
+                    command?.editor,
+                    command != null && command.open_in_editor,
+                    openSucceeded: false,
+                    failureReason: error);
                 return (false, error);
             }
 
             if (File.Exists(normalizedPath) && !command.overwrite)
             {
+                LogLocalWriteFileOutcome(
+                    normalizedPath,
+                    command.editor,
+                    command.open_in_editor,
+                    openSucceeded: false,
+                    failureReason: $"overwrite=false for existing file: {normalizedPath}");
                 return (false, $"文件已存在，且 overwrite=false：{normalizedPath}");
             }
 
@@ -4188,16 +5042,41 @@ namespace DesktopAI
             string savedOutput = $"已写入文件: {normalizedPath}";
             if (!command.open_in_editor)
             {
+                LogLocalWriteFileOutcome(
+                    normalizedPath,
+                    command.editor,
+                    openRequested: false,
+                    openSucceeded: false);
                 return (true, savedOutput);
             }
 
             (bool openSucceeded, string openOutput) = OpenWrittenFileInEditor(normalizedPath, command.editor, command.open_in_editor);
+            LogLocalWriteFileOutcome(
+                normalizedPath,
+                command.editor,
+                command.open_in_editor,
+                openSucceeded,
+                openSucceeded ? string.Empty : openOutput);
             if (openSucceeded)
             {
                 return (true, $"{savedOutput}；{openOutput}");
             }
 
             return (true, $"{savedOutput}；{openOutput}");
+        }
+
+        private static void LogLocalWriteFileOutcome(
+            string path,
+            string editorHint,
+            bool openRequested,
+            bool openSucceeded,
+            string failureReason = "")
+        {
+            string normalizedPath = string.IsNullOrWhiteSpace(path) ? string.Empty : path.Trim();
+            string normalizedEditor = NormalizeEditorHint(editorHint);
+            RuntimeDiagnosticLog.AddNote(
+                $"[WriteFile] path={normalizedPath}, editor={normalizedEditor}, openRequested={openRequested}, " +
+                $"openSucceeded={openSucceeded}, failure={(string.IsNullOrWhiteSpace(failureReason) ? "-" : failureReason)}");
         }
 
         private static string GetWorkspaceRootPath()
@@ -5030,6 +5909,7 @@ namespace DesktopAI
                     await RefreshChatModelsAsync(true);
                 }
 
+                EnsureDetectedCodeEditors();
                 await GetPanelBootstrapAsync(false);
                 await ReportBackendHealthWarningsAsync();
             }
@@ -5175,6 +6055,11 @@ namespace DesktopAI
             preferredCodeEditor = settings != null
                 ? ResolvePreferredCodeEditorSelection(settings.preferredCodeEditor)
                 : PreferredCodeEditors.Auto;
+            directFileGenerationEnabled = settings?.fileGenerationPermissions == null || settings.fileGenerationPermissions.enabled;
+            allowOverwriteExistingFilesDirectly =
+                settings?.fileGenerationPermissions != null && settings.fileGenerationPermissions.allowOverwriteExistingFiles;
+            allowMultiFileGenerationDirectly =
+                settings?.fileGenerationPermissions != null && settings.fileGenerationPermissions.allowMultiFileGeneration;
             currentSessionMode = useExperimentalAgentChat ? SessionModes.Coding : SessionModes.Chat;
         }
 
@@ -5219,6 +6104,51 @@ namespace DesktopAI
             }
 
             Debug.Log($"[Backend] Preferred code editor set to {PreferredCodeEditors.ToDisplayName(normalizedEditor)}.");
+            return true;
+        }
+
+        public bool SetDirectFileGenerationEnabled(bool enabled, bool persist = false)
+        {
+            directFileGenerationEnabled = enabled;
+            if (persist)
+            {
+                settings ??= AppSettingsLoader.Load();
+                settings.fileGenerationPermissions ??= new FileGenerationPermissionSettingsData();
+                settings.fileGenerationPermissions.enabled = enabled;
+                AppSettingsLoader.Save(settings);
+            }
+
+            Debug.Log($"[Backend] Direct file generation {(enabled ? "enabled" : "disabled")}.");
+            return true;
+        }
+
+        public bool SetAllowOverwriteExistingFilesDirectly(bool enabled, bool persist = false)
+        {
+            allowOverwriteExistingFilesDirectly = enabled;
+            if (persist)
+            {
+                settings ??= AppSettingsLoader.Load();
+                settings.fileGenerationPermissions ??= new FileGenerationPermissionSettingsData();
+                settings.fileGenerationPermissions.allowOverwriteExistingFiles = enabled;
+                AppSettingsLoader.Save(settings);
+            }
+
+            Debug.Log($"[Backend] Direct overwrite of existing files {(enabled ? "enabled" : "disabled")}.");
+            return true;
+        }
+
+        public bool SetAllowMultiFileGenerationDirectly(bool enabled, bool persist = false)
+        {
+            allowMultiFileGenerationDirectly = enabled;
+            if (persist)
+            {
+                settings ??= AppSettingsLoader.Load();
+                settings.fileGenerationPermissions ??= new FileGenerationPermissionSettingsData();
+                settings.fileGenerationPermissions.allowMultiFileGeneration = enabled;
+                AppSettingsLoader.Save(settings);
+            }
+
+            Debug.Log($"[Backend] Direct multi-file generation {(enabled ? "enabled" : "disabled")}.");
             return true;
         }
 
@@ -6000,24 +6930,34 @@ namespace DesktopAI
             string normalized = deviceName.Trim();
             int score = 0;
 
-            if (ContainsAny(normalized, "earpods", "airpods", "headset", "headphone", "bluetooth", "wireless", "usb", "耳机", "耳麦", "蓝牙"))
-            {
-                score += 500;
-            }
-
             if (ContainsAny(normalized, "麦克风阵列", "microphone array", "array"))
             {
-                score += 160;
+                score += 520;
+            }
+
+            if (ContainsAny(normalized, "microphone", "mic", "麦克风"))
+            {
+                score += 220;
             }
 
             if (ContainsAny(normalized, "realtek"))
             {
-                score += 80;
+                score += 120;
+            }
+
+            if (ContainsAny(normalized, "usb", "external", "外置"))
+            {
+                score += 60;
+            }
+
+            if (ContainsAny(normalized, "earpods", "airpods", "headset", "headphone", "bluetooth", "wireless", "耳机", "耳麦", "蓝牙"))
+            {
+                score += 40;
             }
 
             if (ContainsAny(normalized, "虚拟", "virtual", "网易虚拟音频设备"))
             {
-                score -= 400;
+                score -= 1000;
             }
 
             return score;
@@ -6644,6 +7584,7 @@ namespace DesktopAI
             public bool success;
             public string text;
             public string response;
+            public string spoken_text;
             public CommandInfo[] commands;
             public string error;
             public string code;
@@ -6768,6 +7709,7 @@ namespace DesktopAI
         {
             public bool success;
             public string response;
+            public string spoken_text;
             public CommandInfo[] commands;
             public string error;
             public string code;

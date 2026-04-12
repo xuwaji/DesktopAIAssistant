@@ -9,6 +9,10 @@ from backend_server import (
     _build_editor_command_candidates,
     build_turn_context,
     classify_control_intent,
+    coerce_chat_provider,
+    execute_parsed_commands,
+    is_supported_chat_provider,
+    parse_chat_profile,
     _write_file_local,
     parse_commands,
 )
@@ -30,6 +34,23 @@ class ModeSkillsTests(unittest.TestCase):
         self.assertEqual(normalize_mode("execute"), "coding")
         self.assertEqual(normalize_mode("coding"), "coding")
         self.assertEqual(normalize_mode("unknown"), "chat")
+
+    def test_chat_provider_is_openai_compatible_only(self) -> None:
+        self.assertEqual(coerce_chat_provider("openai"), "openai_compatible")
+        self.assertEqual(coerce_chat_provider("openai-compatible"), "openai_compatible")
+        self.assertFalse(is_supported_chat_provider("anthropic"))
+        profile = parse_chat_profile(
+            {
+                "id": "claude-through-gateway",
+                "name": "Claude via Gateway",
+                "provider": "anthropic",
+                "api_url": "http://127.0.0.1:4000/v1",
+                "model": "claude-sonnet",
+            },
+            1,
+        )
+        self.assertIsNotNone(profile)
+        self.assertEqual(profile.provider, "openai_compatible")
 
     def test_companion_mode_disables_skills(self) -> None:
         self.assertEqual(select_active_skill_ids("帮我解释这个报错", "companion"), [])
@@ -217,6 +238,137 @@ class ModeSkillsTests(unittest.TestCase):
             self.assertTrue(target_path.exists())
             self.assertIn("preferred editor 'cursor' was not available", output)
             fallback_open.assert_not_called()
+
+    def test_build_turn_context_appends_file_generation_policy_for_coding_file_requests(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            settings_path = Path(temp_dir) / "settings.json"
+            settings_path.write_text(
+                json.dumps(
+                    {
+                        "fileGenerationPermissions": {
+                            "enabled": True,
+                            "allowOverwriteExistingFiles": False,
+                            "allowMultiFileGeneration": False,
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with patch("backend_server.APP_SETTINGS_PATH", settings_path):
+                context = build_turn_context("请在 Cursor 里创建一个 hello.py 文件", "coding")
+
+        self.assertEqual(context["mode"], "coding")
+        self.assertTrue(
+            any("file generation policy" in message.lower() for message in context["extra_system_messages"])
+        )
+
+    def test_execute_parsed_commands_requires_confirmation_before_overwriting_existing_file_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            settings_path = Path(temp_dir) / "settings.json"
+            settings_path.write_text(
+                json.dumps(
+                    {
+                        "fileGenerationPermissions": {
+                            "enabled": True,
+                            "allowOverwriteExistingFiles": False,
+                            "allowMultiFileGeneration": False,
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            target_path = Path(temp_dir) / "Scripts" / "hello.py"
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            target_path.write_text("print('old')\n", encoding="utf-8")
+            handler_calls = []
+
+            async def fake_handler(value: str, **_kwargs):
+                handler_calls.append(value)
+                return True, f"Saved file: {value}"
+
+            commands = [
+                (
+                    "write_file",
+                    str(target_path),
+                    fake_handler,
+                    {
+                        "path": str(target_path),
+                        "content": "print('new')\n",
+                        "editor": "cursor",
+                        "open_in_editor": True,
+                        "overwrite": True,
+                    },
+                )
+            ]
+
+            with patch("backend_server.APP_SETTINGS_PATH", settings_path):
+                result = asyncio.run(execute_parsed_commands(commands, mode="coding"))
+
+        self.assertEqual(len(result), 1)
+        self.assertTrue(result[0]["requires_confirmation"])
+        self.assertFalse(result[0]["executed"])
+        self.assertFalse(handler_calls)
+        self.assertTrue(result[0]["request_id"])
+        self.assertIn("overwrite", str(result[0]["output"]).lower())
+
+    def test_execute_parsed_commands_requires_confirmation_for_multiple_generated_files_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            settings_path = Path(temp_dir) / "settings.json"
+            settings_path.write_text(
+                json.dumps(
+                    {
+                        "fileGenerationPermissions": {
+                            "enabled": True,
+                            "allowOverwriteExistingFiles": False,
+                            "allowMultiFileGeneration": False,
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            handler_calls = []
+
+            async def fake_handler(value: str, **_kwargs):
+                handler_calls.append(value)
+                return True, f"Saved file: {value}"
+
+            first_path = Path(temp_dir) / "Generated" / "first.py"
+            second_path = Path(temp_dir) / "Generated" / "second.py"
+            commands = [
+                (
+                    "write_file",
+                    str(first_path),
+                    fake_handler,
+                    {
+                        "path": str(first_path),
+                        "content": "print('first')\n",
+                        "editor": "auto",
+                        "open_in_editor": True,
+                        "overwrite": True,
+                    },
+                ),
+                (
+                    "write_file",
+                    str(second_path),
+                    fake_handler,
+                    {
+                        "path": str(second_path),
+                        "content": "print('second')\n",
+                        "editor": "auto",
+                        "open_in_editor": True,
+                        "overwrite": True,
+                    },
+                ),
+            ]
+
+            with patch("backend_server.APP_SETTINGS_PATH", settings_path):
+                result = asyncio.run(execute_parsed_commands(commands, mode="coding"))
+
+        self.assertEqual(len(result), 2)
+        self.assertTrue(all(item["requires_confirmation"] for item in result))
+        self.assertTrue(all(not item["executed"] for item in result))
+        self.assertEqual(handler_calls, [])
 
     def test_infer_chat_light_actions_extracts_open_and_search(self) -> None:
         actions = infer_chat_light_actions("帮我打开 VS Code 并搜索 error 日志")

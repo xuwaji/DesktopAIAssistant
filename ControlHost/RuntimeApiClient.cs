@@ -254,6 +254,18 @@ public sealed class RuntimeApiClient : IDisposable
     public Task<CharacterProfileListResponse> GetCharacterProfilesAsync() =>
         GetAsync<CharacterProfileListResponse>("character/profiles");
 
+    public Task<RoleSkillListResponse> GetRoleSkillsAsync() =>
+        GetAsync<RoleSkillListResponse>("role/skills");
+
+    public Task<RoleSkillMutationResponse> ImportRoleSkillAsync(object payload) =>
+        SendAsync<RoleSkillMutationResponse>(HttpMethod.Post, "role/skills/import", payload);
+
+    public Task<RoleSkillMutationResponse> ApplyRoleSkillAsync(string skillId, object payload) =>
+        SendAsync<RoleSkillMutationResponse>(HttpMethod.Post, $"role/skills/{Uri.EscapeDataString(skillId)}/apply", payload);
+
+    public Task<RoleSkillMutationResponse> ReloadRoleSkillAsync(string skillId) =>
+        SendAsync<RoleSkillMutationResponse>(HttpMethod.Post, $"role/skills/{Uri.EscapeDataString(skillId)}/reload", new { });
+
     public Task<TaskProfileMutationResponse> CreateTaskProfileAsync(object payload) =>
         SendAsync<TaskProfileMutationResponse>(HttpMethod.Post, "task/profiles", payload);
 
@@ -349,6 +361,14 @@ public sealed class RuntimeApiClient : IDisposable
             case CharacterProfileListResponse characterList:
                 characterList.Success = false;
                 characterList.Error = string.IsNullOrWhiteSpace(characterList.Error) ? raw : characterList.Error;
+                break;
+            case RoleSkillListResponse roleSkillList:
+                roleSkillList.Success = false;
+                roleSkillList.Error = string.IsNullOrWhiteSpace(roleSkillList.Error) ? raw : roleSkillList.Error;
+                break;
+            case RoleSkillMutationResponse roleSkill:
+                roleSkill.Success = false;
+                roleSkill.Error = string.IsNullOrWhiteSpace(roleSkill.Error) ? raw : roleSkill.Error;
                 break;
             case TaskProfileMutationResponse task:
                 task.Success = false;

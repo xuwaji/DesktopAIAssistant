@@ -17,8 +17,8 @@ pending shell 命令确认模块（供 Agent 与后端使用）。
 
 import time  # 取 Unix 时间戳，用于判断条目是否过期
 import uuid  # 生成全局唯一的 request_id（hex 字符串）
-from dataclasses import asdict, dataclass  # 数据类与转 dict，便于 JSON 序列化
-from typing import Dict, List, Optional  # 类型标注，提高可读性与静态检查
+from dataclasses import dataclass, field  # 数据类与默认工厂
+from typing import Any, Dict, List, Optional  # 类型标注，提高可读性与静态检查
 
 # 默认一条「待确认」记录最长保留 600 秒（10 分钟）；创建时可传入 ttl_seconds 覆盖
 DEFAULT_CONFIRMATION_TTL_SECONDS = 600
@@ -40,6 +40,8 @@ class PendingCommandConfirmation:
     command: str  # 用户确认后拟执行的 shell 命令文本
     created_at_unix: int  # 创建时间（秒）
     expires_at_unix: int  # 过期时间（秒），超过则可被清理
+    action_type: str = "command"  # 确认后要执行的动作类型；默认仍为 shell command
+    payload: Dict[str, Any] = field(default_factory=dict)  # 动作的结构化参数（例如写文件 payload）
 
 
 # 内存表：键为 request_id，值为待确认记录；进程重启即清空
@@ -69,6 +71,9 @@ def _cleanup_expired_confirmations() -> None:
 def create_pending_command_confirmation(
     command: str,
     ttl_seconds: int = DEFAULT_CONFIRMATION_TTL_SECONDS,
+    *,
+    action_type: str = "command",
+    payload: Optional[Dict[str, Any]] = None,
 ) -> PendingCommandConfirmation:
     """
     登记一条新的待确认命令，并返回完整记录（含新生成的 request_id）。
@@ -95,6 +100,8 @@ def create_pending_command_confirmation(
         command=str(command or "").strip(),  # 规范化命令字符串，None 变空再 strip
         created_at_unix=now,  # 写入创建时间
         expires_at_unix=now + safe_ttl,  # 过期时间 = 创建时间 + 有效时长
+        action_type=str(action_type or "command").strip() or "command",
+        payload=dict(payload or {}),
     )
     _PENDING_CONFIRMATIONS[confirmation.request_id] = confirmation  # 放入全局字典
     return confirmation  # 返回给调用方（含 id 供前端展示）
@@ -145,4 +152,23 @@ def list_pending_command_confirmations() -> List[dict]:
         _PENDING_CONFIRMATIONS.values(),  # 只取值不取键
         key=lambda confirmation: confirmation.created_at_unix,  # 排序键：创建时间升序
     )
-    return [asdict(confirmation) for confirmation in confirmations]  # 每条转成普通 dict 便于 JSON
+
+    serialized: List[dict] = []
+    for confirmation in confirmations:
+        payload = dict(confirmation.payload or {})
+        content = payload.pop("content", None)
+        if content is not None:
+            payload["content_length"] = len(str(content or ""))
+
+        serialized.append(
+            {
+                "request_id": confirmation.request_id,
+                "command": confirmation.command,
+                "created_at_unix": confirmation.created_at_unix,
+                "expires_at_unix": confirmation.expires_at_unix,
+                "action_type": confirmation.action_type,
+                "payload": payload,
+            }
+        )
+
+    return serialized

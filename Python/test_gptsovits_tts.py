@@ -1,0 +1,163 @@
+from __future__ import annotations
+
+import base64
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, Dict, List
+
+from aiohttp import web
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from tts_service import TTSServiceUnavailableError, build_tts_service
+
+
+class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.requests: List[Dict[str, Any]] = []
+        app = web.Application()
+        app.router.add_post("/json", self._json_tts)
+        app.router.add_post("/binary", self._binary_tts)
+        app.router.add_post("/fail", self._failed_tts)
+        self.runner = web.AppRunner(app)
+        await self.runner.setup()
+        self.site = web.TCPSite(self.runner, "127.0.0.1", 0)
+        await self.site.start()
+        server = self.site._server
+        socket = server.sockets[0]
+        self.base_url = f"http://127.0.0.1:{socket.getsockname()[1]}"
+
+    async def asyncTearDown(self) -> None:
+        await self.runner.cleanup()
+
+    async def _json_tts(self, request: web.Request) -> web.Response:
+        payload = await request.json()
+        self.requests.append(
+            {
+                "path": request.path,
+                "authorization": request.headers.get("Authorization"),
+                "payload": payload,
+            }
+        )
+        return web.json_response(
+            {
+                "success": True,
+                "provider": "gptsovits",
+                "voice": payload.get("voice"),
+                "audio_base64": base64.b64encode(b"json-wav").decode("ascii"),
+                "audio_format": "wav",
+                "duration_seconds": 1.25,
+            }
+        )
+
+    async def _binary_tts(self, request: web.Request) -> web.Response:
+        payload = await request.json()
+        self.requests.append(
+            {
+                "path": request.path,
+                "authorization": request.headers.get("Authorization"),
+                "payload": payload,
+            }
+        )
+        return web.Response(body=b"binary-wav", content_type="audio/wav")
+
+    async def _failed_tts(self, request: web.Request) -> web.Response:
+        self.requests.append(
+            {
+                "path": request.path,
+                "authorization": request.headers.get("Authorization"),
+                "payload": await request.json(),
+            }
+        )
+        return web.json_response({"success": False, "error": "forbidden voice"}, status=403)
+
+    def _build_service(self, route: str = "/json"):
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        root = Path(temp_dir.name)
+        voice_profiles_path = root / "voice_profiles.json"
+        voice_profiles_path.write_text(
+            f"""
+            {{
+              "aili-main": {{
+                "name": "爱莉希雅",
+                "api_url": "{self.base_url}{route}",
+                "output_format": "wav",
+                "text_lang": "zh",
+                "prompt_lang": "zh",
+                "speed": 1.0,
+                "extra_body": {{
+                  "top_k": 15
+                }}
+              }}
+            }}
+            """.strip(),
+            encoding="utf-8",
+        )
+
+        service = build_tts_service(
+            root_dir=root,
+            config={
+                "tts_provider": "gptsovits",
+                "tts_voice": "aili-main",
+                "tts_output_format": "wav",
+                "voice_profiles_path": str(voice_profiles_path),
+                "gptsovits_api_key": "shared-secret",
+                "gptsovits_timeout_seconds": 30,
+            },
+        )
+        self.assertEqual(type(service).__name__, "GptSoVitsService")
+        return service
+
+    async def test_builds_available_gptsovits_service_from_voice_profile(self) -> None:
+        service = self._build_service()
+
+        capabilities = service.capabilities()
+
+        self.assertTrue(capabilities["available"])
+        self.assertEqual(capabilities["provider"], "gptsovits")
+        self.assertEqual(capabilities["default_voice"], "aili-main")
+        self.assertEqual(capabilities["voice_profile_count"], 1)
+        self.assertTrue(capabilities["api_key_configured"])
+        self.assertTrue(capabilities["default_voice_ready"])
+
+    async def test_synthesize_json_payload_uses_shared_bearer_and_voice_defaults(self) -> None:
+        service = self._build_service()
+
+        result = await service.synthesize("你好，我是爱莉希雅。", thread_id="thread-1", user_id="user-1")
+
+        self.assertEqual(result.audio_bytes, b"json-wav")
+        self.assertEqual(result.audio_format, "wav")
+        self.assertEqual(result.duration_seconds, 1.25)
+        self.assertEqual(self.requests[0]["authorization"], "Bearer shared-secret")
+        payload = self.requests[0]["payload"]
+        self.assertEqual(payload["text"], "你好，我是爱莉希雅。")
+        self.assertEqual(payload["voice"], "aili-main")
+        self.assertEqual(payload["output_format"], "wav")
+        self.assertEqual(payload["text_lang"], "zh")
+        self.assertEqual(payload["prompt_lang"], "zh")
+        self.assertEqual(payload["speed"], 1.0)
+        self.assertEqual(payload["top_k"], 15)
+        self.assertEqual(payload["metadata"]["thread_id"], "thread-1")
+        self.assertEqual(payload["metadata"]["user_id"], "user-1")
+
+    async def test_synthesize_accepts_binary_audio_response(self) -> None:
+        service = self._build_service("/binary")
+
+        result = await service.synthesize("二进制音频。")
+
+        self.assertEqual(result.audio_bytes, b"binary-wav")
+        self.assertEqual(result.audio_format, "wav")
+        self.assertEqual(self.requests[0]["authorization"], "Bearer shared-secret")
+
+    async def test_synthesize_turns_upstream_error_into_tts_unavailable(self) -> None:
+        service = self._build_service("/fail")
+
+        with self.assertRaisesRegex(TTSServiceUnavailableError, "HTTP 403.*forbidden voice"):
+            await service.synthesize("这次会失败。")
+
+
+if __name__ == "__main__":
+    unittest.main()

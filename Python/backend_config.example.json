@@ -59,12 +59,11 @@
   "executor_registration_token": "CHANGE_ME_EXECUTOR_REGISTRATION_TOKEN",
   "executor_client_token": "CHANGE_ME_EXECUTOR_CLIENT_TOKEN",
   "executor_lease_seconds": 300,
-  "tts_provider": "indextts",
+  "tts_provider": "gptsovits",
   "tts_output_format": "wav",
   "tts_voice": "aili-main",
   "voice_profiles_path": "voice_profiles.json",
-  "indextts_api_url": "https://YOUR-CLOUDSTUDIO-TTS-ENDPOINT/tts",
-  "indextts_api_key": "YOUR_CLOUDSTUDIO_TTS_API_KEY",
-  "indextts_timeout_seconds": 90,
-  "indextts_auth_scheme": "bearer"
+  "gptsovits_api_key": "YOUR_GPTSOVITS_API_KEY",
+  "gptsovits_timeout_seconds": 90,
+  "gptsovits_auth_scheme": "bearer"
 }

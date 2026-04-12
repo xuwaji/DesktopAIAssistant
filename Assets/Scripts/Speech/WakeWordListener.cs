@@ -1026,21 +1026,26 @@ namespace DesktopAI
                             {
                                 string recoveryDetails = string.Empty;
                                 bool recoveredOutput = RuntimeAudioRecovery.TryRecoverOutputDevice("[WakeWord]", out recoveryDetails);
+                                int recoveryMicrophoneDeviceCount = RuntimeAudioRecovery.GetAvailableMicrophoneDeviceCount();
                                 if (recoveredOutput || RuntimeAudioRecovery.IsOutputDeviceInitializationFailure(recoveryDetails))
                                 {
+                                    bool canTryAdditionalDevicesAfterRecovery =
+                                        CanTryAdditionalMonitoringDevicesAfterOutputRecovery(
+                                            hasAdditionalDeviceCandidates,
+                                            recoveryMicrophoneDeviceCount);
                                     ArmMonitoringOutputRecoveryCooldown(recoveredOutput, recoveryDetails);
                                     BlockMonitoringDevice(candidateDeviceName, $"output recovery on start at {sampleRate}Hz");
                                     Debug.LogWarning(
                                         $"[WakeWord] Monitoring microphone returned null on start. Device={candidateDeviceName}, " +
                                         $"sampleRate={sampleRate}Hz. " +
-                                        (hasAdditionalDeviceCandidates
+                                        (canTryAdditionalDevicesAfterRecovery
                                             ? "Trying the next available microphone after Unity audio recovery. "
                                             : "Waiting for Unity audio recovery before the next monitoring attempt. ") +
                                         recoveryDetails);
                                     monitoringRestartNotBefore = Mathf.Max(
                                         monitoringRestartNotBefore,
                                         Time.unscaledTime + MonitoringRestartSettleSeconds);
-                                    if (hasAdditionalDeviceCandidates)
+                                    if (canTryAdditionalDevicesAfterRecovery)
                                     {
                                         encounteredImmediateStartFailure = true;
                                         break;
@@ -1100,6 +1105,7 @@ namespace DesktopAI
                             bool recoveredOutput =
                                 RuntimeAudioRecovery.IsOutputDeviceInitializationFailure(exception) &&
                                 RuntimeAudioRecovery.TryRecoverOutputDevice("[WakeWord]", out recoveryDetails);
+                            int recoveryMicrophoneDeviceCount = RuntimeAudioRecovery.GetAvailableMicrophoneDeviceCount();
 
                             if (RuntimeAudioRecovery.IsOutputDeviceInitializationFailure(exception))
                             {
@@ -1114,7 +1120,9 @@ namespace DesktopAI
                             Debug.LogWarning(
                                 $"[WakeWord] Continuous microphone start failed. Device={candidateDeviceName}, sampleRate={sampleRate}Hz. {exception.Message}" +
                                 (recoveredOutput
-                                    ? (hasAdditionalDeviceCandidates
+                                    ? (CanTryAdditionalMonitoringDevicesAfterOutputRecovery(
+                                            hasAdditionalDeviceCandidates,
+                                            recoveryMicrophoneDeviceCount)
                                         ? $" Trying the next available microphone after Unity audio recovery. {recoveryDetails}"
                                         : $" Waiting for Unity audio recovery before the next monitoring attempt. {recoveryDetails}")
                                     : string.Empty));
@@ -1130,7 +1138,9 @@ namespace DesktopAI
 
                             if (recoveredOutput)
                             {
-                                if (hasAdditionalDeviceCandidates)
+                                if (CanTryAdditionalMonitoringDevicesAfterOutputRecovery(
+                                        hasAdditionalDeviceCandidates,
+                                        recoveryMicrophoneDeviceCount))
                                 {
                                     encounteredImmediateStartFailure = true;
                                     break;
@@ -3280,27 +3290,44 @@ namespace DesktopAI
             string normalized = deviceName.Trim();
             int score = 0;
 
-            if (ContainsAny(normalized, "earpods", "airpods", "headset", "headphone", "bluetooth", "wireless", "usb", "耳机", "耳麦", "蓝牙"))
-            {
-                score += 500;
-            }
-
             if (ContainsAny(normalized, "麦克风阵列", "microphone array", "array"))
             {
-                score += 160;
+                score += 520;
+            }
+
+            if (ContainsAny(normalized, "microphone", "mic", "麦克风"))
+            {
+                score += 220;
             }
 
             if (ContainsAny(normalized, "realtek"))
             {
-                score += 80;
+                score += 120;
+            }
+
+            if (ContainsAny(normalized, "usb", "external", "外置"))
+            {
+                score += 60;
+            }
+
+            if (ContainsAny(normalized, "earpods", "airpods", "headset", "headphone", "bluetooth", "wireless", "耳机", "耳麦", "蓝牙"))
+            {
+                score += 40;
             }
 
             if (ContainsAny(normalized, "虚拟", "virtual", "网易虚拟音频设备"))
             {
-                score -= 400;
+                score -= 1000;
             }
 
             return score;
+        }
+
+        private static bool CanTryAdditionalMonitoringDevicesAfterOutputRecovery(
+            bool hasAdditionalDeviceCandidates,
+            int availableMicrophoneDeviceCount)
+        {
+            return hasAdditionalDeviceCandidates && availableMicrophoneDeviceCount > 0;
         }
 
         private static bool ContainsAny(string text, params string[] fragments)

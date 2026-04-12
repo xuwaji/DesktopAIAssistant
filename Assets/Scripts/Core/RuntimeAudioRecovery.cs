@@ -88,7 +88,7 @@ namespace DesktopAI
             }
         }
 
-        private static int GetAvailableMicrophoneDeviceCount()
+        public static int GetAvailableMicrophoneDeviceCount()
         {
             try
             {
