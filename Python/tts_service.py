@@ -130,6 +130,7 @@ PRIMARY_STREAM_SEGMENT_PATTERN = re.compile(r'.+?(?:[。！？!?；;]+["”’�
 SECONDARY_STREAM_SEGMENT_PATTERN = re.compile(r'.+?(?:[，,、：:]+["”’」』）)\]]*|$)', re.S)
 MAX_STREAM_SEGMENT_CHARACTERS = 80
 TTS_AUDIO_HEADROOM_PEAK = 0.92
+WAV_DECLIP_THRESHOLD = 0.999
 
 
 def split_text_for_streaming(text: str) -> List[str]:
@@ -295,21 +296,60 @@ def _normalize_wav_headroom(audio_bytes: bytes, audio_format: str) -> bytes:
 
     pcm = array("h")
     pcm.frombytes(frames)
+    declip_changed = _declip_flat_topped_pcm_runs(pcm)
     peak = max((abs(sample) for sample in pcm), default=0)
     if peak <= 0:
         return audio_bytes
 
     target_peak = int(round(32767 * TTS_AUDIO_HEADROOM_PEAK))
-    if peak <= target_peak:
+    if peak <= target_peak and not declip_changed:
         return audio_bytes
 
-    scale = target_peak / float(peak)
-    normalized_pcm = array("h", (int(round(sample * scale)) for sample in pcm))
+    normalized_pcm = pcm
+    if peak > target_peak:
+        scale = target_peak / float(peak)
+        normalized_pcm = array("h", (int(round(sample * scale)) for sample in pcm))
     output = io.BytesIO()
     with wave.open(output, "wb") as target:
         target.setparams(params)
         target.writeframes(normalized_pcm.tobytes())
     return output.getvalue()
+
+
+def _declip_flat_topped_pcm_runs(pcm: array) -> bool:
+    limit = int(round(32767 * WAV_DECLIP_THRESHOLD))
+    changed = False
+    index = 0
+    total = len(pcm)
+
+    while index < total:
+        sample = pcm[index]
+        if abs(sample) < limit:
+            index += 1
+            continue
+
+        start = index
+        sign = 1 if sample >= 0 else -1
+        while index < total:
+            current = pcm[index]
+            if abs(current) < limit or (1 if current >= 0 else -1) != sign:
+                break
+            index += 1
+
+        left_index = start - 1
+        right_index = index
+        left_value = pcm[left_index] if left_index >= 0 else 0
+        right_value = pcm[right_index] if right_index < total else 0
+        span = max(1, right_index - left_index)
+
+        for clipped_index in range(start, right_index):
+            blend = (clipped_index - left_index) / float(span)
+            replacement = int(round(left_value + (right_value - left_value) * blend))
+            if replacement != pcm[clipped_index]:
+                pcm[clipped_index] = replacement
+                changed = True
+
+    return changed
 
 
 def build_tts_service(root_dir: Path, config: Dict[str, Any]):

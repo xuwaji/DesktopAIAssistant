@@ -36,6 +36,30 @@ def wav_peak(wav_bytes: bytes) -> int:
     return max(abs(sample) for sample in pcm)
 
 
+def wav_samples(wav_bytes: bytes) -> List[int]:
+    with wave.open(io.BytesIO(wav_bytes), "rb") as wav_file:
+        frames = wav_file.readframes(wav_file.getnframes())
+    pcm = array.array("h")
+    pcm.frombytes(frames)
+    return list(pcm)
+
+
+def longest_identical_hot_run(samples: List[int], threshold: int) -> int:
+    max_run = 0
+    current_run = 0
+    previous = None
+
+    for sample in samples:
+        if abs(sample) >= threshold and sample == previous:
+            current_run += 1
+        else:
+            current_run = 1
+        previous = sample
+        max_run = max(max_run, current_run)
+
+    return max_run
+
+
 class RemovedIndexTTSProviderTests(unittest.TestCase):
     def test_indextts_provider_is_no_longer_supported(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -62,6 +86,7 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
         app.router.add_post("/json", self._json_tts)
         app.router.add_post("/binary", self._binary_tts)
         app.router.add_post("/hot_json_wav", self._hot_json_wav_tts)
+        app.router.add_post("/flat_top_json_wav", self._flat_top_json_wav_tts)
         app.router.add_post("/quiet_json_wav", self._quiet_json_wav_tts)
         app.router.add_post("/fail", self._failed_tts)
         self.runner = web.AppRunner(app)
@@ -136,6 +161,26 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
             }
         )
         wav_bytes = make_wav([0, 8192, -8192])
+        return web.json_response(
+            {
+                "success": True,
+                "provider": "gptsovits",
+                "voice": payload.get("voice"),
+                "audio_base64": base64.b64encode(wav_bytes).decode("ascii"),
+                "audio_format": "wav",
+            }
+        )
+
+    async def _flat_top_json_wav_tts(self, request: web.Request) -> web.Response:
+        payload = await request.json()
+        self.requests.append(
+            {
+                "path": request.path,
+                "authorization": request.headers.get("Authorization"),
+                "payload": payload,
+            }
+        )
+        wav_bytes = make_wav([0, 12000, 32767, 32767, 32767, 4000, 0, -12000, -32768, -32768, -6000, 0])
         return web.json_response(
             {
                 "success": True,
@@ -248,6 +293,15 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
         result = await service.synthesize("安静音频。")
 
         self.assertLessEqual(wav_peak(result.audio_bytes), 8192)
+
+    async def test_synthesize_json_wav_smooths_flat_topped_clipping_runs(self) -> None:
+        service = self._build_service("/flat_top_json_wav")
+
+        result = await service.synthesize("去削波音频。")
+
+        samples = wav_samples(result.audio_bytes)
+        self.assertLessEqual(wav_peak(result.audio_bytes), 30147)
+        self.assertLessEqual(longest_identical_hot_run(samples, 28000), 1)
 
     async def test_synthesize_turns_upstream_error_into_tts_unavailable(self) -> None:
         service = self._build_service("/fail")
