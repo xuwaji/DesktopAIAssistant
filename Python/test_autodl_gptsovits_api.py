@@ -12,6 +12,31 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from autodl_gptsovits_api import _extract_bearer_token, _resolve_tts_run_output, _samples_to_wav_bytes
 
 
+def wav_samples(wav_bytes: bytes) -> list[int]:
+    with wave.open(io.BytesIO(wav_bytes), "rb") as wav_file:
+        frames = wav_file.readframes(wav_file.getnframes())
+
+    values = array.array("h")
+    values.frombytes(frames)
+    return list(values)
+
+
+def longest_identical_hot_run(samples: list[int], threshold: int) -> int:
+    max_run = 0
+    current_run = 0
+    previous = None
+
+    for sample in samples:
+        if abs(sample) >= threshold and sample == previous:
+            current_run += 1
+        else:
+            current_run = 1
+        previous = sample
+        max_run = max(max_run, current_run)
+
+    return max_run
+
+
 class AutoDlGptSoVitsApiTests(unittest.TestCase):
     def test_extract_bearer_token_accepts_only_bearer_scheme(self) -> None:
         self.assertEqual(_extract_bearer_token("Bearer shared-secret"), "shared-secret")
@@ -63,6 +88,15 @@ class AutoDlGptSoVitsApiTests(unittest.TestCase):
         peak = max(abs(sample) for sample in values)
 
         self.assertLessEqual(peak, 8192)
+
+    def test_samples_to_wav_bytes_smooths_flat_topped_pcm_runs(self) -> None:
+        wav_bytes = _samples_to_wav_bytes([0, 12000, 32767, 32767, 32767, 4000, 0, -12000, -32768, -32768, -6000, 0], 32000)
+
+        samples = wav_samples(wav_bytes)
+        peak = max(abs(sample) for sample in samples)
+
+        self.assertLessEqual(peak, 30147)
+        self.assertLessEqual(longest_identical_hot_run(samples, 28000), 1)
 
     def test_resolve_tts_run_output_accepts_single_chunk_generator(self) -> None:
         def run_output():

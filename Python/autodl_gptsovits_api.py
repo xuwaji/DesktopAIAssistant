@@ -41,6 +41,7 @@ PASSTHROUGH_FIELDS = {
 
 PCM_HEADROOM_PEAK = 0.92
 PCM_FLOAT_OVERSHOOT_THRESHOLD = 16.0
+PCM_DECLIP_THRESHOLD = 0.999
 
 
 def _extract_bearer_token(authorization: str) -> str:
@@ -195,14 +196,58 @@ def _prepare_samples_for_pcm(samples: Iterable[Any]) -> array:
     else:
         normalized_samples = [sample / 32768.0 for sample in raw_samples]
 
-    normalized_peak = max((abs(sample) for sample in normalized_samples), default=0.0)
-    scale = min(1.0, PCM_HEADROOM_PEAK / normalized_peak) if normalized_peak > 0 else 1.0
-
     pcm = array("h")
     for sample in normalized_samples:
-        normalized = max(-1.0, min(1.0, sample * scale))
+        normalized = max(-1.0, min(1.0, sample))
         pcm.append(max(-32768, min(32767, int(round(normalized * 32767.0)))))
+
+    _declip_flat_topped_pcm_runs(pcm)
+    peak = max((abs(sample) for sample in pcm), default=0)
+    target_peak = int(round(32767 * PCM_HEADROOM_PEAK))
+    if peak > target_peak and peak > 0:
+        rescaled = array("h")
+        multiplier = target_peak / float(peak)
+        for sample in pcm:
+            rescaled.append(max(-32768, min(32767, int(round(sample * multiplier)))))
+        return rescaled
+
     return pcm
+
+
+def _declip_flat_topped_pcm_runs(pcm: array) -> bool:
+    limit = int(round(32767 * PCM_DECLIP_THRESHOLD))
+    changed = False
+    index = 0
+    total = len(pcm)
+
+    while index < total:
+        sample = pcm[index]
+        if abs(sample) < limit:
+            index += 1
+            continue
+
+        start = index
+        sign = 1 if sample >= 0 else -1
+        while index < total:
+            current = pcm[index]
+            if abs(current) < limit or (1 if current >= 0 else -1) != sign:
+                break
+            index += 1
+
+        left_index = start - 1
+        right_index = index
+        left_value = pcm[left_index] if left_index >= 0 else 0
+        right_value = pcm[right_index] if right_index < total else 0
+        span = max(1, right_index - left_index)
+
+        for clipped_index in range(start, right_index):
+            blend = (clipped_index - left_index) / float(span)
+            replacement = int(round(left_value + (right_value - left_value) * blend))
+            if replacement != pcm[clipped_index]:
+                pcm[clipped_index] = replacement
+                changed = True
+
+    return changed
 
 
 class GptSoVitsRuntime:
