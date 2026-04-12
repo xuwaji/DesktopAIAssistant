@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import array
 import io
 import sys
 import unittest
@@ -26,6 +27,42 @@ class AutoDlGptSoVitsApiTests(unittest.TestCase):
             self.assertEqual(wav_file.getsampwidth(), 2)
             self.assertEqual(wav_file.getframerate(), 32000)
             self.assertEqual(wav_file.getnframes(), 3)
+
+    def test_samples_to_wav_bytes_leaves_headroom_for_full_scale_audio(self) -> None:
+        wav_bytes = _samples_to_wav_bytes([0.0, 1.0, -1.0, 0.25], 32000)
+
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wav_file:
+            frames = wav_file.readframes(wav_file.getnframes())
+
+        values = array.array("h")
+        values.frombytes(frames)
+        peak = max(abs(sample) for sample in values)
+
+        self.assertLessEqual(peak, 30147)
+
+    def test_samples_to_wav_bytes_normalizes_pcm_scale_audio_with_headroom(self) -> None:
+        wav_bytes = _samples_to_wav_bytes([0, 32767, -32768, 8192], 32000)
+
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wav_file:
+            frames = wav_file.readframes(wav_file.getnframes())
+
+        values = array.array("h")
+        values.frombytes(frames)
+        peak = max(abs(sample) for sample in values)
+
+        self.assertLessEqual(peak, 30147)
+
+    def test_samples_to_wav_bytes_preserves_quiet_pcm_scale_audio(self) -> None:
+        wav_bytes = _samples_to_wav_bytes([0, 8192, -8192], 32000)
+
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wav_file:
+            frames = wav_file.readframes(wav_file.getnframes())
+
+        values = array.array("h")
+        values.frombytes(frames)
+        peak = max(abs(sample) for sample in values)
+
+        self.assertLessEqual(peak, 8192)
 
     def test_resolve_tts_run_output_accepts_single_chunk_generator(self) -> None:
         def run_output():

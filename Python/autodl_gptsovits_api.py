@@ -8,6 +8,7 @@ import hmac
 import io
 import json
 import logging
+import math
 import os
 import sys
 import threading
@@ -37,6 +38,9 @@ PASSTHROUGH_FIELDS = {
     "top_k",
     "top_p",
 }
+
+PCM_HEADROOM_PEAK = 0.92
+PCM_FLOAT_OVERSHOOT_THRESHOLD = 16.0
 
 
 def _extract_bearer_token(authorization: str) -> str:
@@ -69,17 +73,7 @@ def _iter_scalar_samples(value: Any) -> Iterable[Any]:
 
 
 def _samples_to_wav_bytes(samples: Any, sample_rate: int) -> bytes:
-    pcm = array("h")
-    for sample in _iter_scalar_samples(samples):
-        try:
-            numeric = float(sample)
-        except (TypeError, ValueError):
-            numeric = 0.0
-
-        if -1.0 <= numeric <= 1.0:
-            numeric *= 32767.0
-        numeric = max(-32768.0, min(32767.0, numeric))
-        pcm.append(int(numeric))
+    pcm = _prepare_samples_for_pcm(_iter_scalar_samples(samples))
 
     buffer = io.BytesIO()
     with wave.open(buffer, "wb") as wav_file:
@@ -173,6 +167,42 @@ def _resolve_gptsovits_root(configured_root: str) -> Path:
     raise FileNotFoundError(
         "Unable to locate GPT-SoVITS. Pass --gpt-sovits-root pointing at the repository root."
     )
+
+
+def _coerce_audio_sample(value: Any) -> float:
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+    return numeric if math.isfinite(numeric) else 0.0
+
+
+def _prepare_samples_for_pcm(samples: Iterable[Any]) -> array:
+    raw_samples = []
+    saw_non_integer_sample = False
+    for sample in samples:
+        raw_samples.append(_coerce_audio_sample(sample))
+        if not isinstance(sample, int):
+            saw_non_integer_sample = True
+
+    peak = max((abs(sample) for sample in raw_samples), default=0.0)
+    if peak <= 0:
+        return array("h", [0 for _ in raw_samples])
+
+    if peak <= 1.0 or (saw_non_integer_sample and peak <= PCM_FLOAT_OVERSHOOT_THRESHOLD):
+        normalized_samples = raw_samples
+    else:
+        normalized_samples = [sample / 32768.0 for sample in raw_samples]
+
+    normalized_peak = max((abs(sample) for sample in normalized_samples), default=0.0)
+    scale = min(1.0, PCM_HEADROOM_PEAK / normalized_peak) if normalized_peak > 0 else 1.0
+
+    pcm = array("h")
+    for sample in normalized_samples:
+        normalized = max(-1.0, min(1.0, sample * scale))
+        pcm.append(max(-32768, min(32767, int(round(normalized * 32767.0)))))
+    return pcm
 
 
 class GptSoVitsRuntime:

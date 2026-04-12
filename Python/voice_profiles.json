@@ -5,6 +5,19 @@
     "output_format": "wav",
     "text_lang": "zh",
     "prompt_lang": "zh",
-    "speed": 1.0
+    "speed": 1.0,
+    "extra_body": {
+      "batch_size": 40,
+      "fragment_interval": 0.3,
+      "top_k": 5,
+      "top_p": 0.9,
+      "temperature": 0.9,
+      "repetition_penalty": 1.35,
+      "parallel_infer": true,
+      "split_bucket": true,
+      "text_split_method": "cut1",
+      "seed": -1,
+      "prompt_text": "晚安,不要不要偷偷看女孩子的睡颜啊."
+    }
   }
 }
