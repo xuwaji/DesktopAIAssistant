@@ -21,7 +21,7 @@ class ProbeError(RuntimeError):
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Probe the deployed Desktop AI runtime endpoints for mixed CloudStudio TTS validation."
+        description="Probe the deployed Desktop AI runtime endpoints for AutoDL GPT-SoVITS validation."
     )
     parser.add_argument("--base-url", required=True, help="Base URL of the main backend, for example https://example.com")
     parser.add_argument("--timeout", type=int, default=30, help="Request timeout in seconds")
@@ -151,8 +151,8 @@ def probe_health(base_url: str, timeout: int) -> None:
         raise ProbeError("/health did not return status=ok")
     if not data.get("chat_configured", False):
         raise ProbeError("/health reported chat_configured=false")
-    if str(data.get("tts_provider", "") or "").strip().lower() != "indextts":
-        raise ProbeError("/health did not report tts_provider=indextts")
+    if str(data.get("tts_provider", "") or "").strip().lower() != "gptsovits":
+        raise ProbeError("/health did not report tts_provider=gptsovits")
 
     print_pass(
         "GET /health",
@@ -167,8 +167,8 @@ def probe_capabilities(base_url: str, timeout: int, voice: str) -> None:
     tts = runtime.get("tts") or {}
     if not storage.get("ready", False):
         raise ProbeError("/runtime/capabilities reported storage.ready=false")
-    if str(tts.get("provider", "") or "").strip().lower() != "indextts":
-        raise ProbeError("/runtime/capabilities did not report tts.provider=indextts")
+    if str(tts.get("provider", "") or "").strip().lower() != "gptsovits":
+        raise ProbeError("/runtime/capabilities did not report tts.provider=gptsovits")
     if not tts.get("available", False):
         raise ProbeError("/runtime/capabilities reported tts.available=false")
     if not tts.get("default_voice_ready", False):

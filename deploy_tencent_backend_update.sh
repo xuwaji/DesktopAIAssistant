@@ -11,9 +11,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 FILES=(
   "Python/backend_server.py"
+  "Python/tts_service.py"
+  "Python/autodl_gptsovits_api.py"
   "Python/runtime_context.py"
   "Python/runtime_store.py"
   "Python/role_skills.py"
+  "Python/voice_profiles.json"
   "Python/character_profiles.json"
   "Python/task_profiles.json"
   "Python/bundles.json"
@@ -58,10 +61,11 @@ read -r -d '' REMOTE_COMMAND <<EOF || true
 set -e
 cd ${REMOTE_ROOT}
 source .venv/bin/activate
-python3 -m py_compile Python/backend_server.py Python/runtime_context.py Python/runtime_store.py Python/role_skills.py
+python3 -m py_compile Python/backend_server.py Python/tts_service.py Python/autodl_gptsovits_api.py Python/runtime_context.py Python/runtime_store.py Python/role_skills.py
 ${restart_command}
 sleep 2
 curl -fsS http://127.0.0.1:9876/health
+curl -fsS http://127.0.0.1:9876/runtime/capabilities
 curl -fsS http://127.0.0.1:9876/character/profiles
 curl -fsS http://127.0.0.1:9876/role/skills
 curl -fsS http://127.0.0.1:9876/task/profiles
@@ -73,4 +77,4 @@ ssh -t "${USER_NAME}@${HOST}" "bash -lc '${REMOTE_COMMAND}'"
 
 echo
 echo "Backend update finished."
-echo "If /tts still fails, check the CloudStudio IndexTTS workspace status."
+echo "If /tts still fails, check the AutoDL GPT-SoVITS API and gptsovits settings."

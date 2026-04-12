@@ -11,9 +11,12 @@ $repoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 $files = @(
     "Python/backend_server.py",
+    "Python/tts_service.py",
+    "Python/autodl_gptsovits_api.py",
     "Python/runtime_context.py",
     "Python/runtime_store.py",
     "Python/role_skills.py",
+    "Python/voice_profiles.json",
     "Python/character_profiles.json",
     "Python/task_profiles.json",
     "Python/bundles.json"
@@ -48,9 +51,10 @@ foreach ($relativePath in $directories) {
     & scp -r $localPath $remotePath
 }
 
-$pythonFiles = "Python/backend_server.py Python/runtime_context.py Python/runtime_store.py Python/role_skills.py"
+$pythonFiles = "Python/backend_server.py Python/tts_service.py Python/autodl_gptsovits_api.py Python/runtime_context.py Python/runtime_store.py Python/role_skills.py"
 $healthChecks = @(
     "curl -fsS http://127.0.0.1:9876/health",
+    "curl -fsS http://127.0.0.1:9876/runtime/capabilities",
     "curl -fsS http://127.0.0.1:9876/character/profiles",
     "curl -fsS http://127.0.0.1:9876/role/skills",
     "curl -fsS http://127.0.0.1:9876/task/profiles",
@@ -78,4 +82,4 @@ Write-Host "Running remote validation on $ServerHost ..."
 
 Write-Host ""
 Write-Host "Backend update finished."
-Write-Host "If /tts still fails, check your CloudStudio IndexTTS workspace status."
+Write-Host "If /tts still fails, check the AutoDL GPT-SoVITS API and gptsovits settings."

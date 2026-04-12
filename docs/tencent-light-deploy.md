@@ -6,8 +6,11 @@ cloud backend.
 ## Included components
 
 - `Python/backend_server.py`
+- `Python/tts_service.py`
+- `Python/autodl_gptsovits_api.py`
 - `Python/runtime_context.py`
 - `Python/runtime_store.py`
+- `Python/voice_profiles.json`
 - `Python/character_profiles.json`
 - `Python/task_profiles.json`
 - `Python/bundles.json`
@@ -17,7 +20,6 @@ cloud backend.
 - `Python/agent_tools.py`
 - `Python/backend.env.example`
 - `Python/backend_config.example.json`
-- `Python/voice_profiles.json`
 
 The Unity project, Windows executor client, local config files, logs, and test
 files are intentionally excluded from this deployment repository.
@@ -37,8 +39,8 @@ build and has not picked up the new ControlHost v6 profile routes yet.
 
 Also note:
 
-- `POST /tts` currently fails because the upstream IndexTTS workspace reports `403`
-- The error message returned by the live backend is `工作空间已停止`
+- `POST /tts` depends on the AutoDL GPT-SoVITS API staying online.
+- If `/runtime/capabilities` reports an unexpected TTS provider, restart the backend after updating `Python/backend_config.json`.
 
 ## Target environment
 
@@ -78,15 +80,14 @@ At minimum, set:
 
 - `DESKTOP_AI_DASHSCOPE_API_KEY`
 - `DESKTOP_AI_TTS_VOICE=aili-main`
-- `DESKTOP_AI_INDEXTTS_API_URL`
-- `DESKTOP_AI_INDEXTTS_API_KEY`
+- `DESKTOP_AI_TTS_PROVIDER=gptsovits`
+- `DESKTOP_AI_GPTSOVITS_API_KEY`
 - `DESKTOP_AI_EXECUTOR_REGISTRATION_TOKEN`
 - `DESKTOP_AI_EXECUTOR_CLIENT_TOKEN`
 
-If you are using the mixed deployment topology, set `DESKTOP_AI_INDEXTTS_API_URL`
-to the CloudStudio-hosted wrapper endpoint such as
-`https://YOUR-CLOUDSTUDIO-TTS-ENDPOINT/tts` instead of a local service on the
-backend server.
+If you are using the mixed deployment topology, set `Python/voice_profiles.json`
+so `aili-main.api_url` points at the AutoDL GPT-SoVITS endpoint, for example
+`https://YOUR-AUTODL-6008-ENDPOINT/tts`.
 
 Do not commit `Python/backend.env` or `Python/backend_config.json`.
 
@@ -114,30 +115,27 @@ python backend_server.py
 The backend listens on `127.0.0.1:9876` by default and should be exposed
 through Nginx instead of opening port `9876` to the public internet.
 
-## Mixed deployment with CloudStudio TTS
+## Mixed Deployment With AutoDL GPT-SoVITS
 
 Recommended topology for the current project:
 
 - Main backend on Lighthouse
 - Qwen / DashScope chat and STT on the backend
-- IndexTTS service kept on CloudStudio
+- GPT-SoVITS service kept on AutoDL
 - Unity connected only to the Lighthouse backend URL
 
 After filling `backend.env`, also update `Python/voice_profiles.json` on the
-server so `aili-main` points at the CloudStudio-side prompt audio, for example:
+server so `aili-main` points at the AutoDL `/tts` API, for example:
 
 ```json
 {
   "aili-main": {
-    "name": "Aili Main",
+    "name": "爱莉希雅",
+    "api_url": "https://YOUR-AUTODL-6008-ENDPOINT/tts",
     "output_format": "wav",
-    "speed": 1.0,
-    "emotion": "gentle",
-    "extra_body": {
-      "spk_audio_prompt": "/workspace/index-tts/examples/voice_01.wav",
-      "emo_alpha": 0.65,
-      "stream": false
-    }
+    "text_lang": "zh",
+    "prompt_lang": "zh",
+    "speed": 1.0
   }
 }
 ```
@@ -204,8 +202,11 @@ If you prefer Bash, Git Bash, WSL, or a Linux local terminal:
 The script uploads:
 
 - `Python/backend_server.py`
+- `Python/tts_service.py`
+- `Python/autodl_gptsovits_api.py`
 - `Python/runtime_context.py`
 - `Python/runtime_store.py`
+- `Python/voice_profiles.json`
 - `Python/character_profiles.json`
 - `Python/task_profiles.json`
 - `Python/bundles.json`
@@ -215,6 +216,7 @@ Then it runs:
 - `python3 -m py_compile ...`
 - `sudo systemctl restart desktop-ai-backend`
 - `curl http://127.0.0.1:9876/health`
+- `curl http://127.0.0.1:9876/runtime/capabilities`
 - `curl http://127.0.0.1:9876/character/profiles`
 - `curl http://127.0.0.1:9876/task/profiles`
 - `curl http://127.0.0.1:9876/bundles`
@@ -241,10 +243,11 @@ the backend after files are in place, run these commands on the server:
 ```bash
 cd /opt/desktop-ai/app
 source .venv/bin/activate
-python3 -m py_compile Python/backend_server.py Python/runtime_context.py Python/runtime_store.py
+python3 -m py_compile Python/backend_server.py Python/tts_service.py Python/autodl_gptsovits_api.py Python/runtime_context.py Python/runtime_store.py
 sudo systemctl restart desktop-ai-backend
 sleep 2
 curl -fsS http://127.0.0.1:9876/health
+curl -fsS http://127.0.0.1:9876/runtime/capabilities
 curl -fsS http://127.0.0.1:9876/character/profiles
 curl -fsS http://127.0.0.1:9876/task/profiles
 curl -fsS http://127.0.0.1:9876/bundles

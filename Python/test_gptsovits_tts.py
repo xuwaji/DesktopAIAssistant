@@ -14,6 +14,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from tts_service import TTSServiceUnavailableError, build_tts_service
 
 
+class RemovedIndexTTSProviderTests(unittest.TestCase):
+    def test_indextts_provider_is_no_longer_supported(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            service = build_tts_service(
+                root_dir=Path(temp_dir),
+                config={
+                    "tts_provider": "indextts",
+                    "tts_output_format": "wav",
+                    "tts_voice": "aili-main",
+                },
+            )
+
+        capabilities = service.capabilities()
+
+        self.assertEqual(type(service).__name__, "PlaceholderTTSService")
+        self.assertFalse(capabilities["available"])
+        self.assertEqual(capabilities["provider"], "none")
+
+
 class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.requests: List[Dict[str, Any]] = []

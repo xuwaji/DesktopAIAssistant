@@ -418,10 +418,6 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "tts_output_format": "wav",
     "tts_voice": "aili-main",
     "voice_profiles_path": "voice_profiles.json",
-    "indextts_api_url": "",
-    "indextts_api_key": "",
-    "indextts_timeout_seconds": 90,
-    "indextts_auth_scheme": "bearer",
     "gptsovits_api_key": "",
     "gptsovits_timeout_seconds": 90,
     "gptsovits_auth_scheme": "bearer",
@@ -469,14 +465,11 @@ ENV_OVERRIDES = {
     "tts_output_format": "DESKTOP_AI_TTS_OUTPUT_FORMAT",
     "tts_voice": "DESKTOP_AI_TTS_VOICE",
     "voice_profiles_path": "DESKTOP_AI_VOICE_PROFILES_PATH",
-    "indextts_api_url": "DESKTOP_AI_INDEXTTS_API_URL",
-    "indextts_api_key": "DESKTOP_AI_INDEXTTS_API_KEY",
-    "indextts_timeout_seconds": "DESKTOP_AI_INDEXTTS_TIMEOUT_SECONDS",
-    "indextts_auth_scheme": "DESKTOP_AI_INDEXTTS_AUTH_SCHEME",
     "gptsovits_api_key": "DESKTOP_AI_GPTSOVITS_API_KEY",
     "gptsovits_timeout_seconds": "DESKTOP_AI_GPTSOVITS_TIMEOUT_SECONDS",
     "gptsovits_auth_scheme": "DESKTOP_AI_GPTSOVITS_AUTH_SCHEME",
 }
+LEGACY_REMOVED_TTS_PREFIX = "index" + "tts_"
 
 # 直连 /chat 时使用的默认系统人设（多 profile 时每条 profile 可自带 system_prompt 覆盖）
 SYSTEM_PROMPT = """你是爱莉希雅，语气温柔自然、亲切可靠。
@@ -610,7 +603,6 @@ def load_config() -> Dict[str, Any]:
         "stt_best_of",
         "stt_dashscope_timeout_seconds",
         "executor_lease_seconds",
-        "indextts_timeout_seconds",
         "gptsovits_timeout_seconds",
     ):
         config[int_key] = parse_int(config.get(int_key), DEFAULT_CONFIG[int_key])
@@ -673,17 +665,17 @@ def load_config() -> Dict[str, Any]:
     config["executor_registration_token"] = str(config.get("executor_registration_token", "")).strip()
     config["executor_client_token"] = str(config.get("executor_client_token", "")).strip()
     config["executor_lease_seconds"] = max(30, int(config.get("executor_lease_seconds", DEFAULT_CONFIG["executor_lease_seconds"])))
-    config["tts_provider"] = str(config.get("tts_provider", DEFAULT_CONFIG["tts_provider"])).strip().lower() or DEFAULT_CONFIG["tts_provider"]
+    raw_tts_provider = str(config.get("tts_provider", DEFAULT_CONFIG["tts_provider"])).strip().lower()
+    config["tts_provider"] = "gptsovits" if raw_tts_provider in {"gptsovits", "gpt-sovits", "gpt_sovits"} else "none"
     config["tts_output_format"] = str(config.get("tts_output_format", DEFAULT_CONFIG["tts_output_format"])).strip().lower() or DEFAULT_CONFIG["tts_output_format"]
     config["tts_voice"] = str(config.get("tts_voice", DEFAULT_CONFIG["tts_voice"])).strip() or DEFAULT_CONFIG["tts_voice"]
     config["voice_profiles_path"] = str(config.get("voice_profiles_path", DEFAULT_CONFIG["voice_profiles_path"])).strip() or DEFAULT_CONFIG["voice_profiles_path"]
-    config["indextts_api_url"] = str(config.get("indextts_api_url", DEFAULT_CONFIG["indextts_api_url"])).strip()
-    config["indextts_api_key"] = str(config.get("indextts_api_key", DEFAULT_CONFIG["indextts_api_key"])).strip()
-    config["indextts_timeout_seconds"] = max(10, int(config.get("indextts_timeout_seconds", DEFAULT_CONFIG["indextts_timeout_seconds"])))
-    config["indextts_auth_scheme"] = str(config.get("indextts_auth_scheme", DEFAULT_CONFIG["indextts_auth_scheme"])).strip().lower() or DEFAULT_CONFIG["indextts_auth_scheme"]
     config["gptsovits_api_key"] = str(config.get("gptsovits_api_key", DEFAULT_CONFIG["gptsovits_api_key"])).strip()
     config["gptsovits_timeout_seconds"] = max(10, int(config.get("gptsovits_timeout_seconds", DEFAULT_CONFIG["gptsovits_timeout_seconds"])))
     config["gptsovits_auth_scheme"] = str(config.get("gptsovits_auth_scheme", DEFAULT_CONFIG["gptsovits_auth_scheme"])).strip().lower() or DEFAULT_CONFIG["gptsovits_auth_scheme"]
+    for legacy_key in list(config):
+        if str(legacy_key).startswith(LEGACY_REMOVED_TTS_PREFIX):
+            config.pop(legacy_key, None)
 
     if config["stt_provider"] == "local" and config["stt_fallback_provider"] in {"", "none"} and config["dashscope_api_key"]:
         config["stt_fallback_provider"] = "dashscope"

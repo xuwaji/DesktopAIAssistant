@@ -19,7 +19,7 @@ DesktopAIAssistant 是一个完整的桌面 AI 助手工程，当前仓库同时
 - Python Runtime：提供 `/health`、`/chat`、`/stt`、`/tts`、`/one_shot`、`/panel/*`、`/history/*` 等接口。
 - Agent 能力：基于 LangChain / LangGraph 封装桌面工具，可执行打开应用、打开网页、搜索文件、命令确认等操作。
 - 会话与任务持久化：基于 SQLite 存储 session、message、task、memory、executor 设备与任务数据。
-- TTS 可扩展：当前支持 IndexTTS 接入与分句流式播报能力，便于本地/云端混合部署。
+- TTS 可扩展：当前支持 AutoDL GPT-SoVITS 接入与分句流式播报能力，便于主后端转发到 GPU 语音服务。
 - 原生控制面板：`ControlHost` 提供历史会话、模式切换、模型管理、角色预设等入口。
 
 ## 架构概览
@@ -56,7 +56,7 @@ DesktopAIAssistant/
 - 后端：Python、FastAPI、aiohttp
 - Agent：LangChain、LangGraph、langchain-openai
 - 存储：SQLite
-- 语音：Whisper / DashScope STT、IndexTTS
+- 语音：Whisper / DashScope STT、GPT-SoVITS
 - 控制台：WPF、.NET 8
 
 ## 环境要求
@@ -83,7 +83,7 @@ pip install -r Python\requirements-agent.txt
 - 如果使用环境变量方式，参考 `Python/backend.env.example`
 - 当前常见配置组合是：
   - Chat / STT：DashScope / Qwen
-  - TTS：CloudStudio 托管的 IndexTTS
+  - TTS：AutoDL 托管的 GPT-SoVITS
 
 ### 3. 确认桌面端连接方式
 
@@ -148,7 +148,7 @@ dotnet build .\ControlHost\DesktopAIAssistant.ControlHost.csproj
 
 - FastAPI 服务入口 `backend_server.py`
 - Agent Runtime 与工具封装
-- TTS 服务与 CloudStudio IndexTTS 包装层
+- TTS 服务与 AutoDL GPT-SoVITS 包装层
 - 执行器客户端与探针脚本
 - 配置模板与语音配置文件
 
@@ -165,8 +165,6 @@ dotnet build .\ControlHost\DesktopAIAssistant.ControlHost.csproj
 当前仓库仍然保留云端部署与混合拓扑文档：
 
 - [docs/tencent-light-deploy.md](docs/tencent-light-deploy.md)
-- [docs/aliyun-ecs-indextts-deployment.md](docs/aliyun-ecs-indextts-deployment.md)
-- [docs/cloudstudio-tts-hybrid-deploy.md](docs/cloudstudio-tts-hybrid-deploy.md)
 - [docs/cloudstudio-nosleep.md](docs/cloudstudio-nosleep.md)
 
 这些文档主要描述“后端部署子集”，用于服务器部署和 TTS 混合拓扑，不代表仓库只包含后端代码。

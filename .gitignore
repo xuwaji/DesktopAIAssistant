@@ -6,8 +6,6 @@
 !deploy_tencent_backend_update.sh
 !docs/
 docs/*
-!docs/aliyun-ecs-indextts-deployment.md
-!docs/cloudstudio-tts-hybrid-deploy.md
 !docs/cloudstudio-nosleep.md
 !docs/tencent-light-deploy.md
 !Python/
@@ -19,7 +17,6 @@ Python/*
 !Python/backend_config.example.json
 !Python/backend_server.py
 !Python/autodl_gptsovits_api.py
-!Python/cloudstudio_indextts_api.py
 !Python/probe_remote_runtime.py
 !Python/requirements-agent.txt
 !Python/requirements-web.txt
