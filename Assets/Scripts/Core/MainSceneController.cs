@@ -2509,12 +2509,24 @@ namespace DesktopAI
                 inputSource,
                 NormalizeWakeWordCommand(displayText));
 
+            if (wakeWordListener != null && ShouldSuspendWakeWordListeningForInputSource(turn.Source))
+            {
+                // Typed turns do not need live wake-word barge-in, and pausing
+                // monitoring avoids microphone/output-device churn during TTS playback.
+                wakeWordListener.SuspendListening(30f);
+            }
+
             bool hadPendingWork = HasPendingConversationWork();
             pendingConversationTurns.Enqueue(turn);
             AppendUserConversationLine(turn, string.IsNullOrWhiteSpace(turn.DisplayText) ? normalizedCommand : turn.DisplayText);
             isProcessing = true;
             UpdateStatus(hadPendingWork ? BuildQueuedConversationAcceptedStatus() : BuildConversationProcessingStatus());
             _ = ProcessPendingConversationTurnsAsync();
+        }
+
+        private static bool ShouldSuspendWakeWordListeningForInputSource(string inputSource)
+        {
+            return string.Equals(inputSource, ConversationInputSourceTyped, StringComparison.OrdinalIgnoreCase);
         }
 
         private async Task ProcessPendingConversationTurnsAsync()

@@ -16,6 +16,16 @@ namespace DesktopAI.Tests.Editor
             return method;
         }
 
+        private static MethodInfo GetRequiredMainSceneControllerMethod(string name)
+        {
+            MethodInfo method = typeof(MainSceneController).GetMethod(
+                name,
+                BindingFlags.NonPublic | BindingFlags.Static);
+
+            Assert.NotNull(method, $"Expected MainSceneController.{name} to exist.");
+            return method;
+        }
+
         [Test]
         public void MonitoringPriority_PrefersPhysicalArrayMic_OverEarbudsAndVirtualDevices()
         {
@@ -37,6 +47,17 @@ namespace DesktopAI.Tests.Editor
             Assert.False((bool)method.Invoke(null, new object[] { true, 0 }));
             Assert.True((bool)method.Invoke(null, new object[] { true, 2 }));
             Assert.False((bool)method.Invoke(null, new object[] { false, 2 }));
+        }
+
+        [Test]
+        public void TypedTurns_SuspendWakeWordListeningDuringPlayback()
+        {
+            MethodInfo method = GetRequiredMainSceneControllerMethod("ShouldSuspendWakeWordListeningForInputSource");
+
+            Assert.True((bool)method.Invoke(null, new object[] { "typed" }));
+            Assert.True((bool)method.Invoke(null, new object[] { "Typed" }));
+            Assert.False((bool)method.Invoke(null, new object[] { "voice" }));
+            Assert.False((bool)method.Invoke(null, new object[] { null }));
         }
     }
 }
