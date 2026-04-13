@@ -37,6 +37,7 @@ PROMPT_AUDIO_PROFILE_FIELDS = (
     "reference_audio_path",
     "reference_audio",
 )
+PROMPT_TEXT_PROFILE_FIELDS = ("prompt_text",)
 
 
 class TTSServiceUnavailableError(RuntimeError):
@@ -549,18 +550,30 @@ class GptSoVitsService:
                 continue
 
             extra_body = raw_profile.get("extra_body")
+            normalized_extra_body = dict(extra_body) if isinstance(extra_body, dict) else {}
+            for field_name in PROMPT_AUDIO_PROFILE_FIELDS + PROMPT_TEXT_PROFILE_FIELDS:
+                raw_value = raw_profile.get(field_name)
+                if raw_value is None:
+                    continue
+                if isinstance(raw_value, str):
+                    normalized_value = raw_value.strip()
+                    if not normalized_value:
+                        continue
+                    normalized_extra_body.setdefault(field_name, normalized_value)
+                elif raw_value:
+                    normalized_extra_body.setdefault(field_name, raw_value)
             profiles[normalized_voice_id] = VoiceProfile(
                 voice_id=normalized_voice_id,
                 name=str(raw_profile.get("name", normalized_voice_id) or normalized_voice_id).strip() or normalized_voice_id,
                 api_url=str(raw_profile.get("api_url", "") or "").strip(),
                 model_id=str(raw_profile.get("model_id", "") or "").strip(),
-                speaker_id=str(raw_profile.get("speaker_id", raw_profile.get("voice_id", "")) or "").strip(),
+                speaker_id=str(raw_profile.get("speaker_id", "") or "").strip(),
                 output_format=_normalize_output_format(raw_profile.get("output_format", self.output_format), self.output_format),
                 speed=_coerce_float(raw_profile.get("speed")),
                 emotion=str(raw_profile.get("emotion", "") or "").strip(),
                 text_lang=str(raw_profile.get("text_lang", "zh") or "zh").strip() or "zh",
                 prompt_lang=str(raw_profile.get("prompt_lang", "zh") or "zh").strip() or "zh",
-                extra_body=dict(extra_body) if isinstance(extra_body, dict) else {},
+                extra_body=normalized_extra_body,
             )
         return profiles
 
@@ -629,6 +642,11 @@ class GptSoVitsService:
             payload["emotion"] = requested_emotion
         elif voice_profile.emotion:
             payload["emotion"] = voice_profile.emotion
+
+        if voice_profile.model_id:
+            payload["model_id"] = voice_profile.model_id
+        if voice_profile.speaker_id:
+            payload["speaker_id"] = voice_profile.speaker_id
 
         for key, value in voice_profile.extra_body.items():
             if key not in payload and value is not None:

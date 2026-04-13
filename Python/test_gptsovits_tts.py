@@ -3,12 +3,13 @@ from __future__ import annotations
 import array
 import base64
 import io
+import json
 import sys
 import tempfile
 import unittest
 import wave
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from aiohttp import web
 
@@ -201,27 +202,27 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
         )
         return web.json_response({"success": False, "error": "forbidden voice"}, status=403)
 
-    def _build_service(self, route: str = "/json"):
+    def _build_service(self, route: str = "/json", profile_overrides: Optional[Dict[str, Any]] = None):
         temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(temp_dir.cleanup)
         root = Path(temp_dir.name)
         voice_profiles_path = root / "voice_profiles.json"
+        profile: Dict[str, Any] = {
+            "name": "爱莉希雅",
+            "api_url": f"{self.base_url}{route}",
+            "output_format": "wav",
+            "text_lang": "zh",
+            "prompt_lang": "zh",
+            "speed": 1.0,
+            "extra_body": {
+                "top_k": 15,
+            },
+        }
+        if isinstance(profile_overrides, dict):
+            profile.update(profile_overrides)
+
         voice_profiles_path.write_text(
-            f"""
-            {{
-              "aili-main": {{
-                "name": "爱莉希雅",
-                "api_url": "{self.base_url}{route}",
-                "output_format": "wav",
-                "text_lang": "zh",
-                "prompt_lang": "zh",
-                "speed": 1.0,
-                "extra_body": {{
-                  "top_k": 15
-                }}
-              }}
-            }}
-            """.strip(),
+            json.dumps({"aili-main": profile}, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
 
@@ -270,6 +271,38 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["top_k"], 15)
         self.assertEqual(payload["metadata"]["thread_id"], "thread-1")
         self.assertEqual(payload["metadata"]["user_id"], "user-1")
+
+    async def test_synthesize_json_payload_includes_model_and_speaker_when_configured(self) -> None:
+        service = self._build_service(profile_overrides={"model_id": "aili-model-v2", "speaker_id": "aili-speaker"})
+
+        await service.synthesize("固定音色。")
+
+        payload = self.requests[0]["payload"]
+        self.assertEqual(payload["model_id"], "aili-model-v2")
+        self.assertEqual(payload["speaker_id"], "aili-speaker")
+
+    async def test_synthesize_json_payload_omits_speaker_id_when_not_configured(self) -> None:
+        service = self._build_service(profile_overrides={"model_id": "aili-model-v2"})
+
+        await service.synthesize("仅模型。")
+
+        payload = self.requests[0]["payload"]
+        self.assertEqual(payload["model_id"], "aili-model-v2")
+        self.assertNotIn("speaker_id", payload)
+
+    async def test_synthesize_json_payload_accepts_top_level_prompt_conditioning_fields(self) -> None:
+        service = self._build_service(
+            profile_overrides={
+                "prompt_text": "晚安,不要不要偷看女孩子的睡颜啊.",
+                "reference_audio_path": "/opt/desktop-ai/voices/aili.wav",
+            }
+        )
+
+        await service.synthesize("继续说话。")
+
+        payload = self.requests[0]["payload"]
+        self.assertEqual(payload["prompt_text"], "晚安,不要不要偷看女孩子的睡颜啊.")
+        self.assertEqual(payload["reference_audio_path"], "/opt/desktop-ai/voices/aili.wav")
 
     async def test_synthesize_accepts_binary_audio_response(self) -> None:
         service = self._build_service("/binary")
