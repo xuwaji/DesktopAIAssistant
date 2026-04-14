@@ -5,6 +5,7 @@ import binascii
 import io
 import json
 import logging
+import math
 import re
 import wave
 from array import array
@@ -132,6 +133,15 @@ SECONDARY_STREAM_SEGMENT_PATTERN = re.compile(r'.+?(?:[，,、：:]+["”’」�
 MAX_STREAM_SEGMENT_CHARACTERS = 80
 TTS_AUDIO_HEADROOM_PEAK = 0.92
 WAV_DECLIP_THRESHOLD = 0.999
+WAV_NOISE_GATE_FRAME_SECONDS = 0.01
+WAV_NOISE_GATE_ACTIVATION_RATIO = 0.35
+WAV_NOISE_GATE_MIN_RMS = 0.0035
+WAV_NOISE_GATE_MIN_THRESHOLD = 56
+WAV_NOISE_GATE_MAX_THRESHOLD = 240
+WAV_NOISE_GATE_PEAK_RATIO = 0.006
+WAV_NOISE_GATE_SOFT_KNEE_MULTIPLIER = 3.0
+WAV_NOISE_GATE_FLOOR_GAIN = 0.22
+WAV_HIGHPASS_CUTOFF_HZ = 45.0
 
 
 def split_text_for_streaming(text: str) -> List[str]:
@@ -289,6 +299,7 @@ def _normalize_wav_headroom(audio_bytes: bytes, audio_format: str) -> bytes:
     try:
         with wave.open(io.BytesIO(audio_bytes), "rb") as source:
             params = source.getparams()
+            sample_rate = source.getframerate()
             if source.getsampwidth() != 2 or source.getcomptype() != "NONE":
                 return audio_bytes
             frames = source.readframes(source.getnframes())
@@ -298,12 +309,15 @@ def _normalize_wav_headroom(audio_bytes: bytes, audio_format: str) -> bytes:
     pcm = array("h")
     pcm.frombytes(frames)
     declip_changed = _declip_flat_topped_pcm_runs(pcm)
+    dc_changed = _remove_dc_offset_pcm(pcm)
+    highpass_changed = _highpass_pcm16(pcm, sample_rate, WAV_HIGHPASS_CUTOFF_HZ)
+    noise_gate_changed = _suppress_noise_floor_pcm(pcm, sample_rate)
     peak = max((abs(sample) for sample in pcm), default=0)
     if peak <= 0:
         return audio_bytes
 
     target_peak = int(round(32767 * TTS_AUDIO_HEADROOM_PEAK))
-    if peak <= target_peak and not declip_changed:
+    if peak <= target_peak and not (declip_changed or dc_changed or highpass_changed or noise_gate_changed):
         return audio_bytes
 
     normalized_pcm = pcm
@@ -315,6 +329,109 @@ def _normalize_wav_headroom(audio_bytes: bytes, audio_format: str) -> bytes:
         target.setparams(params)
         target.writeframes(normalized_pcm.tobytes())
     return output.getvalue()
+
+
+def _remove_dc_offset_pcm(pcm: array) -> bool:
+    total = len(pcm)
+    if total <= 0:
+        return False
+
+    dc_offset = int(round(sum(pcm) / float(total)))
+    if abs(dc_offset) <= 1:
+        return False
+
+    changed = False
+    for index, sample in enumerate(pcm):
+        corrected = max(-32768, min(32767, sample - dc_offset))
+        if corrected != sample:
+            pcm[index] = corrected
+            changed = True
+    return changed
+
+
+def _highpass_pcm16(pcm: array, sample_rate: int, cutoff_hz: float) -> bool:
+    if len(pcm) < 3 or sample_rate <= 0 or cutoff_hz <= 0:
+        return False
+
+    dt = 1.0 / float(sample_rate)
+    rc = 1.0 / (2.0 * math.pi * cutoff_hz)
+    alpha = rc / (rc + dt)
+    if not (0.0 < alpha < 1.0):
+        return False
+
+    previous_x = float(pcm[0])
+    previous_y = float(pcm[0])
+    changed = False
+    for index in range(1, len(pcm)):
+        x = float(pcm[index])
+        y = alpha * (previous_y + x - previous_x)
+        filtered = max(-32768, min(32767, int(round(y))))
+        if filtered != pcm[index]:
+            pcm[index] = filtered
+            changed = True
+        previous_x = x
+        previous_y = y
+    return changed
+
+
+def _suppress_noise_floor_pcm(pcm: array, sample_rate: int) -> bool:
+    total = len(pcm)
+    if total <= 0 or sample_rate <= 0:
+        return False
+
+    peak = max((abs(sample) for sample in pcm), default=0)
+    if peak <= 0:
+        return False
+
+    frame_size = max(1, int(round(sample_rate * WAV_NOISE_GATE_FRAME_SECONDS)))
+    frame_rms: List[float] = []
+    frame_spans: List[Tuple[int, int]] = []
+    for start in range(0, total, frame_size):
+        end = min(total, start + frame_size)
+        span = end - start
+        if span <= 0:
+            continue
+        energy = 0.0
+        for sample in pcm[start:end]:
+            normalized = sample / 32768.0
+            energy += normalized * normalized
+        frame_rms.append((energy / float(span)) ** 0.5)
+        frame_spans.append((start, end))
+
+    if not frame_rms:
+        return False
+
+    sorted_rms = sorted(frame_rms)
+    median_rms = sorted_rms[len(sorted_rms) // 2]
+    activation_rms = max(WAV_NOISE_GATE_MIN_RMS, median_rms * WAV_NOISE_GATE_ACTIVATION_RATIO)
+    sample_threshold = int(round(peak * WAV_NOISE_GATE_PEAK_RATIO))
+    sample_threshold = max(WAV_NOISE_GATE_MIN_THRESHOLD, min(WAV_NOISE_GATE_MAX_THRESHOLD, sample_threshold))
+    soft_knee = max(sample_threshold + 1, int(round(sample_threshold * WAV_NOISE_GATE_SOFT_KNEE_MULTIPLIER)))
+    floor_gain = max(0.0, min(1.0, WAV_NOISE_GATE_FLOOR_GAIN))
+    if sample_threshold <= 0 or floor_gain >= 1.0:
+        return False
+
+    changed = False
+    for frame_index, (start, end) in enumerate(frame_spans):
+        if frame_rms[frame_index] > activation_rms:
+            continue
+        for sample_index in range(start, end):
+            sample = pcm[sample_index]
+            magnitude = abs(sample)
+            if magnitude <= sample_threshold:
+                adjusted_magnitude = int(round(magnitude * floor_gain))
+            elif magnitude < soft_knee:
+                blend = (magnitude - sample_threshold) / float(soft_knee - sample_threshold)
+                gain = floor_gain + (1.0 - floor_gain) * blend
+                adjusted_magnitude = int(round(magnitude * gain))
+            else:
+                continue
+
+            adjusted_sample = -adjusted_magnitude if sample < 0 else adjusted_magnitude
+            if adjusted_sample != sample:
+                pcm[sample_index] = adjusted_sample
+                changed = True
+    return changed
 
 
 def _declip_flat_topped_pcm_runs(pcm: array) -> bool:
