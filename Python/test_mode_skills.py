@@ -7,6 +7,8 @@ from unittest.mock import patch
 
 from backend_server import (
     _build_editor_command_candidates,
+    _ensure_file_request_materialization_response,
+    _synthesize_write_file_command_from_response,
     build_turn_context,
     classify_control_intent,
     coerce_chat_provider,
@@ -209,6 +211,21 @@ class ModeSkillsTests(unittest.TestCase):
         self.assertGreaterEqual(len(candidates), 1)
         self.assertEqual(candidates[0][0], "code")
 
+    def test_requested_editor_candidates_prefer_saved_explicit_matching_editor_path(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            settings_path = Path(temp_dir) / "settings.json"
+            cursor_path = str(Path(temp_dir) / "Cursor" / "Cursor.exe")
+            settings_path.write_text(
+                json.dumps({"preferredCodeEditor": cursor_path}),
+                encoding="utf-8",
+            )
+
+            with patch("backend_server.APP_SETTINGS_PATH", settings_path):
+                candidates = _build_editor_command_candidates("src/sample.py", "cursor")
+
+        self.assertGreaterEqual(len(candidates), 1)
+        self.assertEqual(candidates[0][0], cursor_path)
+
     def test_write_file_local_does_not_fallback_when_pinned_editor_is_missing(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             settings_path = Path(temp_dir) / "settings.json"
@@ -238,6 +255,79 @@ class ModeSkillsTests(unittest.TestCase):
             self.assertTrue(target_path.exists())
             self.assertIn("preferred editor 'cursor' was not available", output)
             fallback_open.assert_not_called()
+
+    def test_write_file_local_reports_verified_readback_when_editor_open_is_disabled(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            target_path = Path(temp_dir) / "Generated" / "hello.py"
+
+            with patch(
+                "backend_server._resolve_safe_local_write_target_path",
+                return_value=(str(target_path), ""),
+            ):
+                success, output = asyncio.run(
+                    _write_file_local(
+                        {
+                            "path": "Generated/hello.py",
+                            "content": "print('hello')\n",
+                            "editor": "cursor",
+                            "open_in_editor": False,
+                            "overwrite": True,
+                        }
+                    )
+                )
+
+            self.assertTrue(success)
+            self.assertTrue(target_path.exists())
+            self.assertIn("verified readback", output.lower())
+
+    def test_synthesize_write_file_command_from_response_uses_explicit_requested_file(self) -> None:
+        command = _synthesize_write_file_command_from_response(
+            "请在 Cursor 里帮我创建一个 hello.py 文件",
+            "我已经准备好了代码。\n```python\nprint('hello')\n```",
+        )
+
+        self.assertIsNotNone(command)
+        self.assertEqual(command[0], "write_file")
+        self.assertEqual(command[1], "hello.py")
+        self.assertEqual(command[3]["editor"], "cursor")
+        self.assertIn("print('hello')", command[3]["content"])
+
+    def test_ensure_file_request_materialization_response_retries_when_missing_writefile(self) -> None:
+        turn_context = {
+            "mode": "coding",
+            "extra_system_messages": [
+                "In coding mode, if the user wants a real file, emit WRITEFILE."
+            ],
+        }
+
+        async def fake_chat_with_ai(_user_message, **_kwargs):
+            return (
+                "已经补成真实文件了。\n"
+                "[WRITEFILE:hello.py|editor=cursor|open=true|overwrite=true]\n"
+                "print('hello from retry')\n"
+                "[/WRITEFILE]",
+                None,
+                None,
+                None,
+            )
+
+        with patch("backend_server.chat_with_ai", side_effect=fake_chat_with_ai):
+            response_text, commands, _profile, _error_code, repaired = asyncio.run(
+                _ensure_file_request_materialization_response(
+                    "请在 Cursor 里帮我创建一个 hello.py 文件",
+                    "我来帮你创建这个文件。",
+                    "coding-main",
+                    "thread-1",
+                    "user-1",
+                    turn_context,
+                )
+            )
+
+        self.assertTrue(repaired)
+        self.assertIn("真实文件", response_text)
+        self.assertEqual(len(commands), 1)
+        self.assertEqual(commands[0][0], "write_file")
+        self.assertEqual(commands[0][3]["editor"], "cursor")
 
     def test_build_turn_context_appends_file_generation_policy_for_coding_file_requests(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

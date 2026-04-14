@@ -5115,9 +5115,12 @@ def _build_file_generation_policy_system_message() -> str:
 
 
 def _normalize_editor_hint(editor_hint: str) -> str:
-    lowered = str(editor_hint or "").strip().lower()
+    raw_value = str(editor_hint or "").strip()
+    lowered = raw_value.lower()
     if not lowered or lowered == "auto":
         return "auto"
+    if _looks_like_editor_target_path(raw_value):
+        return raw_value
     if lowered in {"vscode", "vs code", "visual studio code"}:
         return "vscode"
     if lowered in {"cursor", "cursor editor"}:
@@ -5127,7 +5130,20 @@ def _normalize_editor_hint(editor_hint: str) -> str:
     return lowered
 
 
-def _load_preferred_code_editor_hint() -> str:
+def _looks_like_editor_target_path(value: str) -> bool:
+    raw_value = str(value or "").strip()
+    if not raw_value:
+        return False
+
+    lowered = raw_value.lower()
+    return (
+        "\\" in raw_value
+        or "/" in raw_value
+        or lowered.endswith((".exe", ".cmd", ".bat", ".app"))
+    )
+
+
+def _load_preferred_code_editor_setting() -> str:
     try:
         if not APP_SETTINGS_PATH.exists():
             return "auto"
@@ -5135,20 +5151,93 @@ def _load_preferred_code_editor_hint() -> str:
     except Exception:
         return "auto"
 
-    return _normalize_editor_hint(str(data.get("preferredCodeEditor", "auto") or "auto"))
+    return str(data.get("preferredCodeEditor", "auto") or "auto").strip() or "auto"
+
+
+def _load_preferred_code_editor_hint() -> str:
+    return _normalize_editor_hint(_load_preferred_code_editor_setting())
+
+
+def _infer_editor_family(editor_hint: str) -> str:
+    normalized_hint = _normalize_editor_hint(editor_hint)
+    if normalized_hint in {"auto", "cursor", "vscode", "androidstudio"}:
+        return normalized_hint
+
+    lowered = normalized_hint.lower()
+    if "cursor" in lowered:
+        return "cursor"
+    if any(token in lowered for token in ("code.exe", "code.cmd", "\\code", "/code", "visual studio code", "vscode")):
+        return "vscode"
+    if "studio" in lowered:
+        return "androidstudio"
+    return lowered
+
+
+def _append_editor_command_candidates(candidates: List[List[str]], editor_name: str, normalized_path: str) -> None:
+    if not editor_name:
+        return
+
+    if _looks_like_editor_target_path(editor_name):
+        candidates.append([editor_name, normalized_path])
+        return
+
+    if editor_name == "cursor":
+        candidates.extend(
+            [
+                ["cursor", normalized_path],
+                ["cursor.exe", normalized_path],
+                ["Cursor.exe", normalized_path],
+            ]
+        )
+        return
+
+    if editor_name == "vscode":
+        candidates.extend(
+            [
+                ["code", normalized_path],
+                ["code.cmd", normalized_path],
+                ["Code.exe", normalized_path],
+            ]
+        )
+        return
+
+    if editor_name == "androidstudio":
+        candidates.extend(
+            [
+                ["studio64.exe", normalized_path],
+                ["studio.exe", normalized_path],
+                ["android-studio", normalized_path],
+            ]
+        )
+        return
+
+    candidates.append([editor_name, normalized_path])
 
 
 def _build_editor_command_candidates(path_value: str, editor_hint: str) -> List[List[str]]:
-    normalized_hint = _normalize_editor_hint(editor_hint)
-    if normalized_hint == "auto":
-        normalized_hint = _load_preferred_code_editor_hint()
     normalized_path = str(path_value or "").strip()
     lowered_path = normalized_path.lower()
     looks_like_android_project_file = lowered_path.endswith((".kt", ".kts", ".java", ".gradle")) or "app\\src\\" in lowered_path or "app/src/" in lowered_path
+    requested_hint = _normalize_editor_hint(editor_hint)
+    configured_editor_setting = _load_preferred_code_editor_setting()
+    configured_editor_hint = _normalize_editor_hint(configured_editor_setting)
+    configured_editor_family = _infer_editor_family(configured_editor_hint)
 
     preferred_editors: List[str]
-    if normalized_hint != "auto":
-        preferred_editors = [normalized_hint]
+    if requested_hint != "auto":
+        preferred_editors = []
+        requested_family = _infer_editor_family(requested_hint)
+        if (
+            requested_hint in {"cursor", "vscode", "androidstudio"}
+            and _looks_like_editor_target_path(configured_editor_hint)
+            and requested_family == configured_editor_family
+        ):
+            preferred_editors.append(configured_editor_hint)
+        preferred_editors.append(requested_hint)
+    elif configured_editor_hint != "auto":
+        preferred_editors = [configured_editor_hint]
+        if _looks_like_editor_target_path(configured_editor_hint) and configured_editor_family in {"cursor", "vscode", "androidstudio"}:
+            preferred_editors.append(configured_editor_family)
     elif looks_like_android_project_file:
         preferred_editors = ["androidstudio", "cursor", "vscode"]
     else:
@@ -5156,34 +5245,18 @@ def _build_editor_command_candidates(path_value: str, editor_hint: str) -> List[
 
     candidates: List[List[str]] = []
     for editor_name in preferred_editors:
-        if editor_name == "cursor":
-            candidates.extend(
-                [
-                    ["cursor", normalized_path],
-                    ["cursor.exe", normalized_path],
-                    ["Cursor.exe", normalized_path],
-                ]
-            )
-        elif editor_name == "vscode":
-            candidates.extend(
-                [
-                    ["code", normalized_path],
-                    ["code.cmd", normalized_path],
-                    ["Code.exe", normalized_path],
-                ]
-            )
-        elif editor_name == "androidstudio":
-            candidates.extend(
-                [
-                    ["studio64.exe", normalized_path],
-                    ["studio.exe", normalized_path],
-                    ["android-studio", normalized_path],
-                ]
-            )
-        else:
-            candidates.append([editor_name, normalized_path])
+        _append_editor_command_candidates(candidates, editor_name, normalized_path)
 
-    return candidates
+    unique_candidates: List[List[str]] = []
+    seen = set()
+    for command in candidates:
+        signature = tuple(command)
+        if signature in seen:
+            continue
+        seen.add(signature)
+        unique_candidates.append(command)
+
+    return unique_candidates
 
 
 def _open_file_with_default_editor(path_value: str) -> Tuple[bool, str]:
@@ -5219,6 +5292,193 @@ def _log_write_file_result(
     )
 
 
+def _read_text_preserve_newlines(path_value: str) -> str:
+    with open(path_value, "r", encoding="utf-8", newline="") as handle:
+        return handle.read()
+
+
+def _create_write_file_command_payload(
+    path_value: str,
+    content: str,
+    *,
+    editor: str,
+    open_in_editor: bool,
+    overwrite: bool,
+) -> Dict[str, Any]:
+    return {
+        "path": str(path_value or "").strip(),
+        "content": str(content or ""),
+        "editor": _normalize_editor_hint(editor),
+        "open_in_editor": bool(open_in_editor),
+        "overwrite": bool(overwrite),
+    }
+
+
+def _create_write_file_command(payload: Dict[str, Any]):
+    command_payload = _create_write_file_command_payload(
+        payload.get("path", ""),
+        payload.get("content", ""),
+        editor=str(payload.get("editor", "auto") or "auto"),
+        open_in_editor=bool(payload.get("open_in_editor", True)),
+        overwrite=bool(payload.get("overwrite", True)),
+    )
+
+    async def write_file_handler(
+        _value: str,
+        device_id: Optional[str] = None,
+        requested_by: Optional[str] = None,
+        thread_id: Optional[str] = None,
+        *,
+        _payload: Dict[str, Any] = command_payload,
+    ) -> Tuple[bool, str]:
+        return await write_file(
+            _payload,
+            device_id=device_id,
+            requested_by=requested_by,
+            thread_id=thread_id,
+        )
+
+    return ("write_file", command_payload["path"], write_file_handler, command_payload)
+
+
+def _extract_requested_file_path(user_message: str) -> str:
+    text = str(user_message or "")
+    if not text:
+        return ""
+
+    patterns = (
+        re.compile(r"`([^`\r\n]+\.[A-Za-z0-9_+-]+)`"),
+        re.compile(r"([A-Za-z]:[\\/][^\s\"'`<>|?*]+\.[A-Za-z0-9_+-]+)"),
+        re.compile(r"((?:[A-Za-z0-9_.\-]+[\\/])*[A-Za-z0-9_.\-]+\.[A-Za-z0-9_+-]+)"),
+    )
+
+    for pattern in patterns:
+        for match in pattern.finditer(text):
+            candidate = str(match.group(1) or "").strip().strip("\"'`<>[](){}，。！？,.;；：:")
+            if not candidate:
+                continue
+            lowered = candidate.lower()
+            if lowered.startswith(("http://", "https://")):
+                continue
+            return candidate.replace("\\\\", "\\")
+
+    return ""
+
+
+def _infer_requested_editor_hint_from_text(text: str) -> str:
+    lowered = str(text or "").strip().lower()
+    if "cursor" in lowered:
+        return "cursor"
+    if "vs code" in lowered or "vscode" in lowered or "visual studio code" in lowered:
+        return "vscode"
+    if "android studio" in lowered or "androidstudio" in lowered:
+        return "androidstudio"
+    return "auto"
+
+
+def _extract_first_fenced_code_block(response_text: str) -> str:
+    match = re.search(r"```[^\n`]*\n(.*?)```", str(response_text or ""), re.DOTALL)
+    if not match:
+        return ""
+
+    return _normalize_write_file_content(match.group(0))
+
+
+def _prepend_file_materialization_note(visible_response: str, note: str) -> str:
+    normalized_note = str(note or "").strip()
+    normalized_response = sanitize_model_response(visible_response) or ""
+    if not normalized_note:
+        return normalized_response or "……"
+    if not normalized_response:
+        return normalized_note
+    if normalized_note in normalized_response:
+        return normalized_response
+    return f"{normalized_note}\n\n{normalized_response}"
+
+
+def _synthesize_write_file_command_from_response(user_message: str, response_text: str):
+    requested_path = _extract_requested_file_path(user_message)
+    if not requested_path:
+        return None
+
+    code_content = _extract_first_fenced_code_block(response_text)
+    if not code_content.strip():
+        return None
+
+    payload = _create_write_file_command_payload(
+        requested_path,
+        code_content,
+        editor=_infer_requested_editor_hint_from_text(user_message),
+        open_in_editor=True,
+        overwrite=True,
+    )
+    return _create_write_file_command(payload)
+
+
+async def _ensure_file_request_materialization_response(
+    user_message: str,
+    response_text: str,
+    model_id: Optional[str],
+    thread_id: Optional[str],
+    user_id: Optional[str],
+    turn_context: Dict[str, Any],
+) -> Tuple[str, List[Tuple[Any, ...]], Optional[Any], Optional[str], bool]:
+    clean_response, parsed_commands = parse_commands(response_text)
+    visible_response = clean_response or "……"
+    if turn_context.get("mode") != "coding" or not looks_like_code_file_request(user_message):
+        return visible_response, parsed_commands, None, None, False
+
+    if any(command[0] == "write_file" for command in parsed_commands):
+        return visible_response, parsed_commands, None, None, False
+
+    synthesized_command = _synthesize_write_file_command_from_response(user_message, response_text)
+    if synthesized_command is not None:
+        synthesized_response = _prepend_file_materialization_note(
+            visible_response,
+            "已根据上面的代码补成真实文件，并会按当前编辑器设置打开。",
+        )
+        return synthesized_response, [*parsed_commands, synthesized_command], None, None, True
+
+    repair_messages = list(turn_context.get("extra_system_messages") or [])
+    repair_messages.append(
+        "Repair instruction: the user requested a real editable file in coding mode. "
+        "Reply with a [WRITEFILE:path|editor=...|open=true|overwrite=true] block for the requested file. "
+        "Do not merely describe the code."
+    )
+
+    repaired_response, repair_error, repair_profile, repair_error_code = await chat_with_ai(
+        user_message,
+        model_id=model_id,
+        thread_id=thread_id,
+        user_id=user_id,
+        extra_system_messages=repair_messages,
+    )
+    if repair_error:
+        failure_response = _prepend_file_materialization_note(
+            visible_response,
+            "这次还没有生成真实文件，我没有把文件假装成已经创建成功。",
+        )
+        return failure_response, parsed_commands, repair_profile, repair_error_code, False
+
+    repaired_clean_response, repaired_commands = parse_commands(repaired_response)
+    repaired_visible_response = _prepend_file_materialization_note(
+        repaired_clean_response or "……",
+        "已补成真实文件，并准备写入你当前选定的编辑器。",
+    )
+    if any(command[0] == "write_file" for command in repaired_commands):
+        return repaired_visible_response, repaired_commands, repair_profile, repair_error_code, True
+
+    synthesized_repair_command = _synthesize_write_file_command_from_response(user_message, repaired_response)
+    if synthesized_repair_command is not None:
+        return repaired_visible_response, [*repaired_commands, synthesized_repair_command], repair_profile, repair_error_code, True
+
+    failure_response = _prepend_file_materialization_note(
+        repaired_clean_response or visible_response,
+        "这次还没有生成真实文件，我不会把它当作已经落盘成功。",
+    )
+    return failure_response, repaired_commands, repair_profile, repair_error_code, False
+
+
 async def _write_file_local(payload: Dict[str, Any]) -> Tuple[bool, str]:
     requested_path = str(payload.get("path", "") or "").strip()
     normalized_path, path_error = _resolve_safe_local_write_target_path(requested_path)
@@ -5239,7 +5499,18 @@ async def _write_file_local(payload: Dict[str, Any]) -> Tuple[bool, str]:
         logging.exception("[WriteFile] Failed to save file")
         return False, str(exception)
 
-    saved_message = f"Saved file: {normalized_path}"
+    expected_content = str(payload.get("content", "") or "")
+    try:
+        verified_content = _read_text_preserve_newlines(normalized_path)
+    except Exception as exception:
+        logging.exception("[WriteFile] Verified readback failed")
+        return False, f"Saved file but verified readback failed: {exception}"
+
+    if verified_content != expected_content:
+        logging.warning("[WriteFile] Verified readback mismatch. path=%s", normalized_path)
+        return False, f"Saved file but verified readback mismatched: {normalized_path}"
+
+    saved_message = f"Saved file: {normalized_path}; verified readback ({len(verified_content)} chars)"
     if not bool(payload.get("open_in_editor", True)):
         _log_write_file_result(
             normalized_path,
@@ -5532,30 +5803,15 @@ def extract_write_file_commands(text: str):
             continue
 
         content = _normalize_write_file_content(match.group(2))
-        command_payload = {
-            "path": header_payload["path"],
-            "content": content,
-            "editor": header_payload["editor"],
-            "open_in_editor": header_payload["open_in_editor"],
-            "overwrite": header_payload["overwrite"],
-        }
+        command_payload = _create_write_file_command_payload(
+            header_payload["path"],
+            content,
+            editor=header_payload["editor"],
+            open_in_editor=header_payload["open_in_editor"],
+            overwrite=header_payload["overwrite"],
+        )
 
-        async def write_file_handler(
-            _value: str,
-            device_id: Optional[str] = None,
-            requested_by: Optional[str] = None,
-            thread_id: Optional[str] = None,
-            *,
-            _payload: Dict[str, Any] = command_payload,
-        ) -> Tuple[bool, str]:
-            return await write_file(
-                _payload,
-                device_id=device_id,
-                requested_by=requested_by,
-                thread_id=thread_id,
-            )
-
-        results.append(("write_file", command_payload["path"], write_file_handler, command_payload))
+        results.append(_create_write_file_command(command_payload))
         last_end = match.end()
 
     cleaned_parts.append(source_text[last_end:])
@@ -5856,8 +6112,23 @@ async def run_direct_chat_turn(
         status = 503 if get_configuration_error(effective_model_id) == error else 500
         return None, error, status, error_code
 
-    clean_response, parsed_commands = parse_commands(response)
-    visible_response = clean_response or "……"
+    if turn_context.get("mode") == "coding" and looks_like_code_file_request(user_message):
+        visible_response, parsed_commands, repaired_profile, repaired_error_code, _repaired = await _ensure_file_request_materialization_response(
+            user_message,
+            response,
+            effective_model_id,
+            thread_id,
+            user_id,
+            turn_context,
+        )
+        if repaired_profile is not None:
+            profile = repaired_profile
+        if repaired_error_code is not None:
+            error_code = repaired_error_code
+    else:
+        clean_response, parsed_commands = parse_commands(response)
+        visible_response = clean_response or "……"
+
     resolved_model_id = profile.profile_id if profile else effective_model_id or DEFAULT_CHAT_PROFILE_ID
     persist_conversation_turn(
         resolved_model_id,
