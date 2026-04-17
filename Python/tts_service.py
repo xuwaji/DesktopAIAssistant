@@ -142,6 +142,7 @@ WAV_NOISE_GATE_PEAK_RATIO = 0.006
 WAV_NOISE_GATE_SOFT_KNEE_MULTIPLIER = 3.0
 WAV_NOISE_GATE_FLOOR_GAIN = 0.22
 WAV_HIGHPASS_CUTOFF_HZ = 45.0
+WAV_DEBUZZ_LOWPASS_CUTOFF_HZ = 7200.0
 
 
 def split_text_for_streaming(text: str) -> List[str]:
@@ -311,13 +312,14 @@ def _normalize_wav_headroom(audio_bytes: bytes, audio_format: str) -> bytes:
     declip_changed = _declip_flat_topped_pcm_runs(pcm)
     dc_changed = _remove_dc_offset_pcm(pcm)
     highpass_changed = _highpass_pcm16(pcm, sample_rate, WAV_HIGHPASS_CUTOFF_HZ)
+    lowpass_changed = _lowpass_pcm16(pcm, sample_rate, WAV_DEBUZZ_LOWPASS_CUTOFF_HZ)
     noise_gate_changed = _suppress_noise_floor_pcm(pcm, sample_rate)
     peak = max((abs(sample) for sample in pcm), default=0)
     if peak <= 0:
         return audio_bytes
 
     target_peak = int(round(32767 * TTS_AUDIO_HEADROOM_PEAK))
-    if peak <= target_peak and not (declip_changed or dc_changed or highpass_changed or noise_gate_changed):
+    if peak <= target_peak and not (declip_changed or dc_changed or highpass_changed or lowpass_changed or noise_gate_changed):
         return audio_bytes
 
     normalized_pcm = pcm
@@ -371,6 +373,46 @@ def _highpass_pcm16(pcm: array, sample_rate: int, cutoff_hz: float) -> bool:
             changed = True
         previous_x = x
         previous_y = y
+    return changed
+
+
+def _lowpass_pcm16(pcm: array, sample_rate: int, cutoff_hz: float) -> bool:
+    if len(pcm) < 3 or sample_rate <= 0 or cutoff_hz <= 0:
+        return False
+
+    nyquist = sample_rate / 2.0
+    resolved_cutoff = min(float(cutoff_hz), nyquist * 0.82)
+    if resolved_cutoff <= 0.0 or resolved_cutoff >= nyquist:
+        return False
+
+    omega = 2.0 * math.pi * resolved_cutoff / float(sample_rate)
+    sin_omega = math.sin(omega)
+    cos_omega = math.cos(omega)
+    q = math.sqrt(0.5)
+    alpha = sin_omega / (2.0 * q)
+    a0 = 1.0 + alpha
+    if a0 == 0.0:
+        return False
+
+    b0 = ((1.0 - cos_omega) / 2.0) / a0
+    b1 = (1.0 - cos_omega) / a0
+    b2 = b0
+    a1 = (-2.0 * cos_omega) / a0
+    a2 = (1.0 - alpha) / a0
+
+    x1 = x2 = y1 = y2 = 0.0
+    changed = False
+    for index, sample in enumerate(pcm):
+        x0 = float(sample)
+        y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+        filtered = max(-32768, min(32767, int(round(y0))))
+        if filtered != sample:
+            pcm[index] = filtered
+            changed = True
+        x2 = x1
+        x1 = x0
+        y2 = y1
+        y1 = y0
     return changed
 
 

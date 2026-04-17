@@ -4,6 +4,7 @@ import array
 import base64
 import io
 import json
+import math
 import sys
 import tempfile
 import unittest
@@ -69,6 +70,26 @@ def frame_rms(samples: List[int], start: int, end: int) -> float:
     return energy**0.5
 
 
+def high_frequency_energy_ratio(samples: List[int], sample_rate: int, cutoff_hz: float) -> float:
+    try:
+        import numpy as np
+    except Exception:
+        return 1.0
+
+    values = np.array(samples, dtype=np.float64) / 32768.0
+    if values.size == 0:
+        return 0.0
+
+    spectrum = np.fft.rfft(values * np.hanning(values.size))
+    power = np.abs(spectrum) ** 2
+    total_power = float(power.sum())
+    if total_power <= 0.0:
+        return 0.0
+
+    frequencies = np.fft.rfftfreq(values.size, d=1.0 / float(sample_rate))
+    return float(power[frequencies >= cutoff_hz].sum()) / total_power
+
+
 class RemovedIndexTTSProviderTests(unittest.TestCase):
     def test_indextts_provider_is_no_longer_supported(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -98,6 +119,7 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
         app.router.add_post("/flat_top_json_wav", self._flat_top_json_wav_tts)
         app.router.add_post("/quiet_json_wav", self._quiet_json_wav_tts)
         app.router.add_post("/noisy_floor_json_wav", self._noisy_floor_json_wav_tts)
+        app.router.add_post("/buzz_json_wav", self._buzz_json_wav_tts)
         app.router.add_post("/fail", self._failed_tts)
         self.runner = web.AppRunner(app)
         await self.runner.setup()
@@ -210,9 +232,39 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
                 "payload": payload,
             }
         )
+        sample_rate = 32000
         quiet_frame = [120 if index % 2 == 0 else -120 for index in range(320)]
-        speech_frame = [7200 if index % 2 == 0 else -7100 for index in range(320)]
-        wav_bytes = make_wav(quiet_frame + speech_frame)
+        speech_frame = [
+            int(round(9000 * math.sin(2.0 * math.pi * 360.0 * index / sample_rate)))
+            for index in range(320)
+        ]
+        wav_bytes = make_wav(quiet_frame + speech_frame, sample_rate)
+        return web.json_response(
+            {
+                "success": True,
+                "provider": "gptsovits",
+                "voice": payload.get("voice"),
+                "audio_base64": base64.b64encode(wav_bytes).decode("ascii"),
+                "audio_format": "wav",
+            }
+        )
+
+    async def _buzz_json_wav_tts(self, request: web.Request) -> web.Response:
+        payload = await request.json()
+        self.requests.append(
+            {
+                "path": request.path,
+                "authorization": request.headers.get("Authorization"),
+                "payload": payload,
+            }
+        )
+        sample_rate = 32000
+        samples: List[int] = []
+        for index in range(1024):
+            voice = 7200 * math.sin(2.0 * math.pi * 360.0 * index / sample_rate)
+            buzz = 2600 * math.sin(2.0 * math.pi * 11000.0 * index / sample_rate)
+            samples.append(int(round(voice + buzz)))
+        wav_bytes = make_wav(samples, sample_rate)
         return web.json_response(
             {
                 "success": True,
@@ -368,6 +420,15 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
         speech_rms = frame_rms(samples, 320, 640)
         self.assertLess(quiet_rms, 0.0045)
         self.assertGreater(speech_rms, 0.16)
+
+    async def test_synthesize_json_wav_reduces_high_frequency_buzz_during_speech(self) -> None:
+        service = self._build_service("/buzz_json_wav")
+
+        result = await service.synthesize("电流滋滋音。")
+
+        samples = wav_samples(result.audio_bytes)
+        self.assertLess(high_frequency_energy_ratio(samples, 32000, 7000.0), 0.035)
+        self.assertGreater(frame_rms(samples, 0, len(samples)), 0.12)
 
     async def test_synthesize_json_wav_smooths_flat_topped_clipping_runs(self) -> None:
         service = self._build_service("/flat_top_json_wav")
