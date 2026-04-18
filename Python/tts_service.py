@@ -147,6 +147,13 @@ WAV_QUIET_GAP_MIN_SPEECH_RMS = 0.04
 WAV_QUIET_GAP_THRESHOLD_RATIO = 0.1
 WAV_QUIET_GAP_MAX_THRESHOLD = 0.022
 WAV_QUIET_GAP_FADE_SECONDS = 0.003
+WAV_TRAILING_BUZZ_MAX_SECONDS = 0.018
+WAV_TRAILING_BUZZ_MIN_SAMPLES = 24
+WAV_TRAILING_BUZZ_MAX_RMS_RATIO = 0.24
+WAV_TRAILING_BUZZ_MAX_PEAK_RATIO = 0.14
+WAV_TRAILING_BUZZ_MIN_ZERO_CROSSING_RATIO = 0.22
+WAV_TRAILING_BUZZ_MIN_DC_RATIO = 0.65
+WAV_TRAILING_BUZZ_FADE_SECONDS = 0.0025
 
 
 def split_text_for_streaming(text: str) -> List[str]:
@@ -319,6 +326,7 @@ def _normalize_wav_headroom(audio_bytes: bytes, audio_format: str) -> bytes:
     lowpass_changed = _lowpass_pcm16(pcm, sample_rate, WAV_DEBUZZ_LOWPASS_CUTOFF_HZ)
     noise_gate_changed = _suppress_noise_floor_pcm(pcm, sample_rate)
     quiet_gap_changed = _suppress_quiet_gap_artifacts_pcm(pcm, sample_rate)
+    trailing_buzz_changed = _suppress_short_trailing_buzz_pcm(pcm, sample_rate)
     peak = max((abs(sample) for sample in pcm), default=0)
     if peak <= 0:
         return audio_bytes
@@ -330,7 +338,8 @@ def _normalize_wav_headroom(audio_bytes: bytes, audio_format: str) -> bytes:
         highpass_changed or
         lowpass_changed or
         noise_gate_changed or
-        quiet_gap_changed
+        quiet_gap_changed or
+        trailing_buzz_changed
     ):
         return audio_bytes
 
@@ -579,6 +588,111 @@ def _suppress_quiet_gap_artifacts_pcm(pcm: array, sample_rate: int) -> bool:
                     if adjusted != pcm[sample_index]:
                         pcm[sample_index] = adjusted
                         changed = True
+
+    return changed
+
+
+def _suppress_short_trailing_buzz_pcm(pcm: array, sample_rate: int) -> bool:
+    total = len(pcm)
+    if total < 64 or sample_rate <= 0:
+        return False
+
+    frame_size = max(1, int(round(sample_rate * WAV_NOISE_GATE_FRAME_SECONDS)))
+    frame_rms: List[float] = []
+    for start in range(0, total, frame_size):
+        end = min(total, start + frame_size)
+        span = end - start
+        if span <= 0:
+            continue
+        energy = 0.0
+        for sample in pcm[start:end]:
+            normalized = sample / 32768.0
+            energy += normalized * normalized
+        frame_rms.append((energy / float(span)) ** 0.5)
+
+    if not frame_rms:
+        return False
+
+    max_frame_rms = max(frame_rms)
+    if max_frame_rms < WAV_QUIET_GAP_MIN_SPEECH_RMS:
+        return False
+
+    max_tail_samples = min(
+        max(WAV_TRAILING_BUZZ_MIN_SAMPLES, int(round(sample_rate * WAV_TRAILING_BUZZ_MAX_SECONDS))),
+        total // 3,
+    )
+    if max_tail_samples < WAV_TRAILING_BUZZ_MIN_SAMPLES:
+        return False
+
+    min_tail_samples = min(max_tail_samples, WAV_TRAILING_BUZZ_MIN_SAMPLES)
+    search_start = max(0, total - max_tail_samples)
+    search_end = total - min_tail_samples
+    if search_end < search_start:
+        return False
+
+    peak_limit = int(round(32767 * WAV_TRAILING_BUZZ_MAX_PEAK_RATIO))
+    rms_limit = max(WAV_NOISE_GATE_MIN_RMS * 1.2, max_frame_rms * WAV_TRAILING_BUZZ_MAX_RMS_RATIO)
+
+    trailing_start = -1
+    for start in range(search_end, search_start - 1, -1):
+        segment = pcm[start:total]
+        segment_length = len(segment)
+        if segment_length < min_tail_samples:
+            continue
+
+        peak = max(abs(sample) for sample in segment)
+        if peak <= 0 or peak > peak_limit:
+            continue
+
+        energy = 0.0
+        for sample in segment:
+            normalized = sample / 32768.0
+            energy += normalized * normalized
+        rms = (energy / float(segment_length)) ** 0.5
+        if rms > rms_limit:
+            continue
+
+        previous_sign = 0
+        zero_crossings = 0
+        for sample in segment:
+            sign = -1 if sample < 0 else (1 if sample > 0 else 0)
+            if sign == 0:
+                continue
+            if previous_sign != 0 and sign != previous_sign:
+                zero_crossings += 1
+            previous_sign = sign
+        zero_crossing_ratio = zero_crossings / float(max(1, segment_length - 1))
+        mean = sum(segment) / float(segment_length)
+        dc_ratio = abs(mean) / float((rms * 32768.0) + 1e-6)
+        if (
+            zero_crossing_ratio < WAV_TRAILING_BUZZ_MIN_ZERO_CROSSING_RATIO
+            and dc_ratio < WAV_TRAILING_BUZZ_MIN_DC_RATIO
+        ):
+            continue
+
+        trailing_start = start
+
+    if trailing_start < 0:
+        return False
+
+    fade_samples = max(12, int(round(sample_rate * WAV_TRAILING_BUZZ_FADE_SECONDS)))
+    fade_start = max(0, trailing_start - fade_samples)
+    fade_length = trailing_start - fade_start
+    changed = False
+
+    if fade_length > 0:
+        for offset in range(fade_length):
+            sample_index = fade_start + offset
+            gain = (fade_length - (offset + 1)) / float(fade_length)
+            adjusted = int(round(pcm[sample_index] * gain))
+            if adjusted != pcm[sample_index]:
+                pcm[sample_index] = adjusted
+                changed = True
+
+    for sample_index in range(trailing_start, total):
+        if pcm[sample_index] != 0:
+            pcm[sample_index] = 0
+            changed = True
 
     return changed
 

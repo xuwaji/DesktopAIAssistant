@@ -121,6 +121,7 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
         app.router.add_post("/noisy_floor_json_wav", self._noisy_floor_json_wav_tts)
         app.router.add_post("/buzz_json_wav", self._buzz_json_wav_tts)
         app.router.add_post("/pause_buzz_json_wav", self._pause_buzz_json_wav_tts)
+        app.router.add_post("/ending_buzz_json_wav", self._ending_buzz_json_wav_tts)
         app.router.add_post("/fail", self._failed_tts)
         self.runner = web.AppRunner(app)
         await self.runner.setup()
@@ -309,6 +310,35 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
             }
         )
 
+    async def _ending_buzz_json_wav_tts(self, request: web.Request) -> web.Response:
+        payload = await request.json()
+        self.requests.append(
+            {
+                "path": request.path,
+                "authorization": request.headers.get("Authorization"),
+                "payload": payload,
+            }
+        )
+        sample_rate = 32000
+        leading_speech = [
+            int(round(9000 * math.sin(2.0 * math.pi * 330.0 * index / sample_rate)))
+            for index in range(640)
+        ]
+        trailing_buzz = [
+            int(round(520 * math.sin(2.0 * math.pi * 9800.0 * index / sample_rate)))
+            for index in range(120)
+        ]
+        wav_bytes = make_wav(leading_speech + trailing_buzz, sample_rate)
+        return web.json_response(
+            {
+                "success": True,
+                "provider": "gptsovits",
+                "voice": payload.get("voice"),
+                "audio_base64": base64.b64encode(wav_bytes).decode("ascii"),
+                "audio_format": "wav",
+            }
+        )
+
     async def _failed_tts(self, request: web.Request) -> web.Response:
         self.requests.append(
             {
@@ -474,6 +504,16 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(max(abs(sample) for sample in samples[640:960]), 900)
         self.assertGreater(frame_rms(samples, 0, 640), 0.14)
         self.assertGreater(frame_rms(samples, 960, 1600), 0.13)
+
+    async def test_synthesize_json_wav_suppresses_sentence_ending_buzz(self) -> None:
+        service = self._build_service("/ending_buzz_json_wav")
+
+        result = await service.synthesize("句尾不要有电流音。")
+
+        samples = wav_samples(result.audio_bytes)
+        self.assertLess(frame_rms(samples, 640, 760), 0.0065)
+        self.assertLess(max(abs(sample) for sample in samples[640:760]), 900)
+        self.assertGreater(frame_rms(samples, 0, 640), 0.14)
 
     async def test_synthesize_json_wav_smooths_flat_topped_clipping_runs(self) -> None:
         service = self._build_service("/flat_top_json_wav")

@@ -205,7 +205,7 @@ namespace DesktopAI
                 ApplyStageGeometry();
                 if (panelRoot != null)
                 {
-                    LayoutRebuilder.ForceRebuildLayoutImmediate(panelRoot);
+                    RequestPanelLayoutRebuild();
                 }
             }
 
@@ -237,7 +237,7 @@ namespace DesktopAI
             ApplyStageGeometry();
             if (layoutStateChanged && panelRoot != null)
             {
-                LayoutRebuilder.ForceRebuildLayoutImmediate(panelRoot);
+                RequestPanelLayoutRebuild();
             }
 
             if (layoutStateChanged || anchorChanged)
@@ -272,7 +272,7 @@ namespace DesktopAI
             ApplyStageGeometry();
             if (panelRoot != null)
             {
-                LayoutRebuilder.ForceRebuildLayoutImmediate(panelRoot);
+                RequestPanelLayoutRebuild();
             }
 
             inlineFocusCardKey = resolvedCardKey;
@@ -627,7 +627,10 @@ namespace DesktopAI
 
             panelRoot.sizeDelta = panelSize;
             singleColumnStageLayout = ShouldUseSingleColumnStageLayout(stageDetailExpanded, panelSize.x);
-            SetGameObjectActive(sidebarSection != null ? sidebarSection.gameObject : null, !singleColumnStageLayout);
+            bool showSidebarInStage = !singleColumnStageLayout || stageDetailExpanded;
+            bool showContentInStage = !singleColumnStageLayout || !stageDetailExpanded;
+            SetGameObjectActive(sidebarSection != null ? sidebarSection.gameObject : null, showSidebarInStage);
+            SetGameObjectActive(contentSection != null ? contentSection.gameObject : null, showContentInStage);
 
             if (layout != null)
             {
@@ -640,8 +643,17 @@ namespace DesktopAI
 
             if (singleColumnStageLayout)
             {
-                SetFixedWidth(sidebarSection, 0f);
-                SetFixedWidth(contentSection, Mathf.Max(0f, panelSize.x - 14f));
+                if (stageDetailExpanded)
+                {
+                    // Narrow stage-dock detail mode shows the control sidebar (editor/settings/history) as a focused page.
+                    SetFixedWidth(sidebarSection, Mathf.Max(0f, panelSize.x - 14f));
+                    SetFixedWidth(contentSection, 0f);
+                }
+                else
+                {
+                    SetFixedWidth(sidebarSection, 0f);
+                    SetFixedWidth(contentSection, Mathf.Max(0f, panelSize.x - 14f));
+                }
             }
             else
             {
@@ -2094,25 +2106,32 @@ namespace DesktopAI
                     .Select(option => $"{option.display_name}>{option.target_path}"));
         }
 
-        private void UpdatePreferredEditorContainerLayout()
+        private bool UpdatePreferredEditorContainerLayout()
         {
             if (preferredEditorDropdownContainer == null ||
                 preferredEditorDropdownContent == null)
             {
-                return;
+                return false;
             }
 
             LayoutElement layout = preferredEditorDropdownContainer.GetComponent<LayoutElement>();
             if (layout == null)
             {
-                return;
+                return false;
             }
+
+            float previousMinHeight = layout.minHeight;
+            float previousPreferredHeight = layout.preferredHeight;
+            float previousFlexibleHeight = layout.flexibleHeight;
 
             if (!preferredEditorDropdownExpanded || preferredEditorDropdownContent.childCount <= 0)
             {
                 layout.minHeight = 0f;
                 layout.preferredHeight = 0f;
-                return;
+                layout.flexibleHeight = 0f;
+                return Mathf.Abs(previousMinHeight - layout.minHeight) > 0.01f ||
+                       Mathf.Abs(previousPreferredHeight - layout.preferredHeight) > 0.01f ||
+                       Mathf.Abs(previousFlexibleHeight - layout.flexibleHeight) > 0.01f;
             }
 
             StabilizeScrollableContent(preferredEditorDropdownContent);
@@ -2128,6 +2147,9 @@ namespace DesktopAI
             layout.minHeight = resolvedHeight;
             layout.preferredHeight = resolvedHeight;
             layout.flexibleHeight = 0f;
+            return Mathf.Abs(previousMinHeight - layout.minHeight) > 0.01f ||
+                   Mathf.Abs(previousPreferredHeight - layout.preferredHeight) > 0.01f ||
+                   Mathf.Abs(previousFlexibleHeight - layout.flexibleHeight) > 0.01f;
         }
 
         private bool UpdateMeasuredSidebarHeights()
@@ -2249,6 +2271,7 @@ namespace DesktopAI
                               preferredEditorDropdownContent.childCount > 0;
             bool wasVisible = preferredEditorDropdownVisible;
             preferredEditorDropdownVisible = shouldShow;
+            bool visibilityChanged = shouldShow != wasVisible;
 
             Image background = preferredEditorDropdownContainer.GetComponent<Image>();
             if (background != null)
@@ -2266,17 +2289,33 @@ namespace DesktopAI
                 canvasGroup.blocksRaycasts = shouldShow;
             }
 
-            UpdatePreferredEditorContainerLayout();
+            bool containerLayoutChanged = UpdatePreferredEditorContainerLayout();
+            bool scrollStateChanged = false;
             if (preferredEditorDropdownScrollRect != null)
             {
+                bool previousScrollEnabled = preferredEditorDropdownScrollRect.enabled;
                 preferredEditorDropdownScrollRect.enabled = shouldShow;
+                scrollStateChanged = previousScrollEnabled != shouldShow;
                 if (shouldShow && !wasVisible)
                 {
                     preferredEditorDropdownScrollRect.verticalNormalizedPosition = 1f;
                 }
             }
 
-            RefreshPreferredEditorDropdownLayout();
+            if (visibilityChanged || containerLayoutChanged || scrollStateChanged)
+            {
+                RefreshPreferredEditorDropdownLayout();
+            }
+        }
+
+        private void RequestPanelLayoutRebuild()
+        {
+            if (panelRoot == null)
+            {
+                return;
+            }
+
+            LayoutRebuilder.MarkLayoutForRebuild(panelRoot);
         }
 
         private IEnumerable<CodeEditorOptionData> GetAvailableCodeEditorOptions()
@@ -3125,6 +3164,9 @@ namespace DesktopAI
 
             bool singleColumnStageLayout = stageDockEnabled &&
                                            ShouldUseSingleColumnStageLayout(stageDetailExpanded, panelRoot.rect.width);
+            bool singleColumnDetailSidebarLayout = stageDockEnabled &&
+                                                   singleColumnStageLayout &&
+                                                   stageDetailExpanded;
             if (stageDockEnabled)
             {
                 changed |= SetStageRootLayout(rootLayout, singleColumnStageLayout);
@@ -3135,7 +3177,7 @@ namespace DesktopAI
                 panelRoot.rect.width - rootLayout.padding.left - rootLayout.padding.right);
             float sidebarWidth = stageDockEnabled
                 ? (singleColumnStageLayout
-                    ? 0f
+                    ? (singleColumnDetailSidebarLayout ? availablePanelWidth : 0f)
                     : Mathf.Clamp(Mathf.Floor(availablePanelWidth * 0.34f), 132f, 150f))
                 : Mathf.Clamp(availablePanelWidth * 0.285f, 228f, 320f);
             float contentWidth = Mathf.Max(
@@ -3146,9 +3188,16 @@ namespace DesktopAI
                 : Mathf.Clamp(contentWidth, 0f, 320f);
 
             changed |= SetFixedWidth(sidebarSection, sidebarWidth);
-            changed |= singleColumnStageLayout
-                ? SetFixedWidth(contentSection, contentMinimumWidth)
-                : SetMinimumWidth(contentSection, contentMinimumWidth);
+            if (singleColumnDetailSidebarLayout)
+            {
+                changed |= SetFixedWidth(contentSection, 0f);
+            }
+            else
+            {
+                changed |= singleColumnStageLayout
+                    ? SetFixedWidth(contentSection, contentMinimumWidth)
+                    : SetMinimumWidth(contentSection, contentMinimumWidth);
+            }
             Canvas.ForceUpdateCanvases();
             LayoutRebuilder.ForceRebuildLayoutImmediate(panelRoot);
 

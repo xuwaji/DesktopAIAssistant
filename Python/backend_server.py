@@ -272,6 +272,13 @@ WAKE_FOLLOWUP_FILLER_TOKENS = (
     "诶",
     "哎",
 )
+GENERAL_STT_NOISE_SUFFIX_TOKENS = tuple(sorted(set(WAKE_FOLLOWUP_FILLER_TOKENS), key=len, reverse=True))
+GENERAL_STT_NOISE_SUFFIX_REGEX = re.compile(
+    r"(?:[\s,，。.!！?？、：:；;\-]*(?:"
+    + "|".join(re.escape(token) for token in GENERAL_STT_NOISE_SUFFIX_TOKENS)
+    + r")){2,}[\s,，。.!！?？、：:；;\-]*$",
+    re.IGNORECASE,
+)
 WAKE_FOLLOWUP_ALLOWED_MIXED_SCRIPT_TOKENS = (
     "coding",
     "agent",
@@ -3968,6 +3975,8 @@ def _normalize_stt_text(text: str, diagnostics: Optional[Dict[str, Any]] = None)
     original = normalized
     if _is_wake_followup_purpose((diagnostics or {}).get("stt_purpose")):
         normalized = _clean_wake_followup_transcript(normalized, diagnostics=diagnostics)
+    else:
+        normalized = _strip_general_stt_noise_suffix(normalized, diagnostics=diagnostics)
 
     if PYTHON_CORRECTION_REGEX.search(normalized) and _looks_like_technical_python_request(normalized):
         normalized = PYTHON_CORRECTION_REGEX.sub("Python", normalized)
@@ -3975,6 +3984,26 @@ def _normalize_stt_text(text: str, diagnostics: Optional[Dict[str, Any]] = None)
     if diagnostics is not None and normalized != original:
         corrections = diagnostics.setdefault("text_corrections", [])
         corrections.append({"from": original, "to": normalized})
+
+    return normalized
+
+
+def _strip_general_stt_noise_suffix(text: str, diagnostics: Optional[Dict[str, Any]] = None) -> str:
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return ""
+
+    if _count_cjk_characters(cleaned) < 3:
+        if diagnostics is not None:
+            diagnostics["general_noise_suffix_trimmed"] = False
+        return cleaned
+
+    normalized = GENERAL_STT_NOISE_SUFFIX_REGEX.sub("", cleaned).strip(" ,，。.!！?？、：:；;")
+    if not normalized:
+        normalized = cleaned
+
+    if diagnostics is not None:
+        diagnostics["general_noise_suffix_trimmed"] = normalized != cleaned
 
     return normalized
 

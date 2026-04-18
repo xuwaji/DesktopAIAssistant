@@ -62,6 +62,20 @@ class WakeFollowUpSttTests(unittest.TestCase):
         self.assertEqual(cleaned, "帮我打开QQ Music")
         self.assertFalse(diagnostics.get("wake_followup_tail_truncated", False))
 
+    def test_general_stt_cleanup_strips_repetitive_noise_suffix(self) -> None:
+        diagnostics = {"stt_purpose": ""}
+        cleaned = _normalize_stt_text("帮我打开历史面板 oh ah 嗯", diagnostics)
+
+        self.assertEqual(cleaned, "帮我打开历史面板")
+        self.assertTrue(diagnostics.get("general_noise_suffix_trimmed"))
+
+    def test_general_stt_cleanup_preserves_single_english_app_name(self) -> None:
+        diagnostics = {"stt_purpose": ""}
+        cleaned = _normalize_stt_text("帮我打开QQ Music", diagnostics)
+
+        self.assertEqual(cleaned, "帮我打开QQ Music")
+        self.assertFalse(diagnostics.get("general_noise_suffix_trimmed", False))
+
     def test_dashscope_asr_options_do_not_force_chinese_for_wake_followup(self) -> None:
         self.assertNotIn("language", _build_dashscope_asr_options(WAKE_FOLLOWUP_PURPOSE))
         self.assertNotIn("language", _build_dashscope_asr_options(None))
