@@ -2,9 +2,24 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
+using Coffee.UIEffects;
 using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
+using UnityEngine.UI.Extensions;
+using WenZi = TMPro.TextMeshProUGUI;
+using ShuRuKuang = TMPro.TMP_InputField;
+using AnNiu = UnityEngine.UI.Button;
+using TuPian = UnityEngine.UI.Image;
+using GunDong = UnityEngine.UI.ScrollRect;
+using BuJu = UnityEngine.UI.LayoutElement;
+using JuXing = UnityEngine.RectTransform;
+using XianYinZu = UnityEngine.CanvasGroup;
+using HuaBu = UnityEngine.Canvas;
+using DuiXiang = UnityEngine.GameObject;
+using JieDian = UnityEngine.Transform;
+using YanSe = UnityEngine.Color;
+using ErWei = UnityEngine.Vector2;
 
 namespace DesktopAI
 {
@@ -19,8 +34,26 @@ namespace DesktopAI
         private const float SidebarSessionListMinHeight = 120f;
         private const float SidebarSessionListMaxHeight = 260f;
         private const float SidebarSessionListDefaultHeight = 168f;
-        private const float ConversationDisplayMinHeight = 96f;
+        private const float ConversationDisplayMinHeight = 144f;
+        private const float ConversationCardMinHeight = 232f;
         private const int SidebarSessionTitleMaxCharacters = 18;
+        private const float UiFontScale = 0.88f;
+        private const float UiHeightScale = 0.86f;
+        private const float StageDockSideGap = 260f;
+        private const float StageDockEdgeMargin = 16f;
+        private const float StageDockCompactWidth = 276f;
+        private const float StageDockCompactHeight = 500f;
+        private const float StageDockCompactMinWidth = 252f;
+        private const float StageDockCompactMinHeight = 360f;
+        private const float StageDockDetailWidth = 320f;
+        private const float StageDockDetailHeight = 500f;
+        private const float StageDockDetailMinWidth = 272f;
+        private const float StageDockDetailMinHeight = 360f;
+        private const float StageDockDetailTwoColumnMinWidth = 420f;
+        private const float StageDockCompactWidthFractionLimit = 0.28f;
+        private const float StageDockDetailWidthFractionLimit = 0.30f;
+        private const float StageDockHeightFractionLimit = 0.80f;
+        private const float StageDockOpenSideHysteresisPixels = 48f;
         private static readonly Color ShellBackdropColor = new Color(0.07f, 0.08f, 0.12f, 0.42f);
         private static readonly Color ShellSidebarColor = new Color(0.14f, 0.12f, 0.16f, 0.28f);
         private static readonly Color ShellContentColor = new Color(0.11f, 0.12f, 0.17f, 0.3f);
@@ -35,77 +68,85 @@ namespace DesktopAI
         private static readonly Color GlassBadgeColor = new Color(1f, 0.95f, 0.9f, 0.16f);
         private static readonly Color TextPrimaryColor = new Color(0.98f, 0.97f, 0.95f, 1f);
         private static readonly Color TextSecondaryColor = new Color(0.95f, 0.93f, 0.9f, 0.82f);
+        private static readonly Color ConversationSurfaceColor = new Color(1f, 1f, 1f, 0.58f);
+        private static readonly Color ConversationTextColor = new Color(0.08f, 0.08f, 0.08f, 0.96f);
         private static readonly Color InputSurfaceColor = new Color(0.09f, 0.1f, 0.15f, 0.56f);
         private static readonly Color InputSelectionColor = new Color(1f, 0.83f, 0.72f, 0.28f);
         private static readonly Color ScrollSurfaceColor = new Color(0.09f, 0.1f, 0.14f, 0.34f);
         private static readonly Color MaskHitAreaColor = new Color(1f, 1f, 1f, 0.0025f);
+        private static readonly Color FocusedShellCardColor = new Color(0.94f, 0.72f, 0.68f, 0.74f);
+        private const string ConversationCardKey = "ConversationCard";
+        private const string HistoryCardKey = "RecentSessionsCard";
+        private const string EditorCardKey = "EditorCard";
+        private const string ModeCardKey = "ModeCard";
 
-        [SerializeField] private Canvas targetCanvas;
+        [SerializeField] private HuaBu targetCanvas;
 
         private MainSceneController controller;
-        private RectTransform panelRoot;
-        private RectTransform sidebarSection;
-        private RectTransform sidebarViewport;
-        private RectTransform sidebarContentRoot;
-        private ScrollRect sidebarScrollRect;
-        private RectTransform contentSection;
-        private RectTransform overviewCard;
-        private RectTransform modeCard;
-        private RectTransform editorCard;
-        private RectTransform actionsCard;
-        private RectTransform historyCard;
-        private RectTransform conversationCard;
-        private RectTransform composerCard;
-        private CanvasGroup canvasGroup;
+        private JuXing panelRoot;
+        private JuXing sidebarSection;
+        private JuXing sidebarViewport;
+        private JuXing sidebarContentRoot;
+        private GunDong sidebarScrollRect;
+        private JuXing contentSection;
+        private JuXing overviewCard;
+        private JuXing modeCard;
+        private JuXing editorCard;
+        private JuXing actionsCard;
+        private JuXing historyCard;
+        private JuXing conversationCard;
+        private JuXing composerCard;
+        private XianYinZu canvasGroup;
         private GridLayoutGroup modeButtonGrid;
         private GridLayoutGroup actionsButtonGrid;
         private GridLayoutGroup composerButtonGrid;
-        private TextMeshProUGUI modeCardTitle;
-        private TextMeshProUGUI editorCardTitle;
-        private TextMeshProUGUI actionsCardTitle;
-        private TextMeshProUGUI historyCardTitle;
-        private TextMeshProUGUI statusLabel;
-        private TextMeshProUGUI threadLabel;
-        private TextMeshProUGUI modeLabel;
-        private TextMeshProUGUI modelLabel;
-        private TextMeshProUGUI preferredEditorLabel;
-        private TextMeshProUGUI fileGenerationPermissionLabel;
-        private TextMeshProUGUI conversationText;
-        private ScrollRect conversationScrollRect;
-        private RectTransform conversationContent;
-        private RectTransform conversationViewport;
-        private TextMeshProUGUI emptySessionsLabel;
-        private TMP_InputField inputField;
-        private Button recordButton;
-        private Button sendButton;
-        private Button newConversationButton;
-        private Button returnCurrentButton;
-        private readonly List<Button> modeButtons = new List<Button>();
-        private readonly List<TextMeshProUGUI> modeButtonLabels = new List<TextMeshProUGUI>();
-        private readonly List<Button> preferredEditorButtons = new List<Button>();
-        private readonly List<TextMeshProUGUI> preferredEditorButtonLabels = new List<TextMeshProUGUI>();
-        private readonly List<TextMeshProUGUI> preferredEditorButtonCheckmarks = new List<TextMeshProUGUI>();
+        private SegmentedControl modeSegmentedControl;
+        private WenZi modeCardTitle;
+        private WenZi editorCardTitle;
+        private WenZi actionsCardTitle;
+        private WenZi historyCardTitle;
+        private WenZi statusLabel;
+        private WenZi threadLabel;
+        private WenZi modeLabel;
+        private WenZi modelLabel;
+        private WenZi preferredEditorLabel;
+        private WenZi fileGenerationPermissionLabel;
+        private WenZi conversationText;
+        private GunDong conversationScrollRect;
+        private JuXing conversationContent;
+        private JuXing conversationViewport;
+        private WenZi emptySessionsLabel;
+        private ShuRuKuang inputField;
+        private AnNiu recordButton;
+        private AnNiu sendButton;
+        private AnNiu newConversationButton;
+        private AnNiu returnCurrentButton;
+        private readonly List<AnNiu> modeButtons = new List<AnNiu>();
+        private readonly List<WenZi> modeButtonLabels = new List<WenZi>();
+        private readonly List<AnNiu> preferredEditorButtons = new List<AnNiu>();
+        private readonly List<WenZi> preferredEditorButtonLabels = new List<WenZi>();
+        private readonly List<WenZi> preferredEditorButtonCheckmarks = new List<WenZi>();
         private readonly List<string> preferredEditorButtonValues = new List<string>();
-        private Button preferredEditorSelectorButton;
-        private Button preferredEditorDropdownBackdrop;
-        private TextMeshProUGUI preferredEditorSelectorBadge;
-        private TextMeshProUGUI preferredEditorSelectorText;
-        private TextMeshProUGUI preferredEditorSelectorChevron;
-        private RectTransform preferredEditorDropdownContainer;
-        private RectTransform preferredEditorDropdownContent;
-        private ScrollRect preferredEditorDropdownScrollRect;
+        private AnNiu preferredEditorSelectorButton;
+        private AnNiu preferredEditorDropdownBackdrop;
+        private WenZi preferredEditorSelectorBadge;
+        private WenZi preferredEditorSelectorText;
+        private WenZi preferredEditorSelectorChevron;
+        private JuXing preferredEditorDropdownContainer;
+        private JuXing preferredEditorDropdownContent;
+        private GunDong preferredEditorDropdownScrollRect;
         private bool preferredEditorDropdownExpanded;
         private bool preferredEditorDropdownVisible;
         private string lastPreferredEditorSignature = string.Empty;
-        private Button directFileGenerationPermissionButton;
-        private Button overwriteExistingFilesPermissionButton;
-        private Button multiFileGenerationPermissionButton;
-        private TextMeshProUGUI directFileGenerationPermissionButtonLabel;
-        private TextMeshProUGUI overwriteExistingFilesPermissionButtonLabel;
-        private TextMeshProUGUI multiFileGenerationPermissionButtonLabel;
-        private readonly List<Button> sessionButtons = new List<Button>();
-        private readonly List<TextMeshProUGUI> sessionButtonLabels = new List<TextMeshProUGUI>();
-        private RectTransform sessionListContainer;
+        private AnNiu directFileGenerationPermissionButton;
+        private AnNiu overwriteExistingFilesPermissionButton;
+        private AnNiu multiFileGenerationPermissionButton;
+        private WenZi directFileGenerationPermissionButtonLabel;
+        private WenZi overwriteExistingFilesPermissionButtonLabel;
+        private WenZi multiFileGenerationPermissionButtonLabel;
+        private readonly List<AnNiu> sessionButtons = new List<AnNiu>();
+        private readonly List<WenZi> sessionButtonLabels = new List<WenZi>();
+        private JuXing sessionListContainer;
         private ConversationSessionSummary[] recentSessions = Array.Empty<ConversationSessionSummary>();
         private float nextRefreshAt;
         private float nextSessionRefreshAt;
@@ -118,6 +159,25 @@ namespace DesktopAI
         private bool keepConversationPinnedToBottom = true;
         private bool suppressConversationScrollTracking;
         private TMP_FontAsset fontOverride;
+        private bool stageDockEnabled;
+        private bool stageDockPinned;
+        private bool stageDetailExpanded;
+        private Vector2 stageDockViewportAnchor = new Vector2(0.66f, 0.52f);
+        private bool stageDockOpenToRight = true;
+        private bool stageDockOpenSideResolved;
+        private string inlineFocusCardKey = ConversationCardKey;
+
+        private readonly struct StageDockPlacement
+        {
+            public StageDockPlacement(Vector2 pivot, Vector2 anchoredPosition)
+            {
+                Pivot = pivot;
+                AnchoredPosition = anchoredPosition;
+            }
+
+            public Vector2 Pivot { get; }
+            public Vector2 AnchoredPosition { get; }
+        }
 
         public void Bind(MainSceneController value)
         {
@@ -135,11 +195,54 @@ namespace DesktopAI
         {
             RebuildPanelIfLegacyLayoutDetected();
             EnsureBuilt();
+            if (visible)
+            {
+                if (!stageDockEnabled)
+                {
+                    stageDockEnabled = true;
+                }
+
+                ApplyStageGeometry();
+                if (panelRoot != null)
+                {
+                    LayoutRebuilder.ForceRebuildLayoutImmediate(panelRoot);
+                }
+            }
+
             if (canvasGroup != null)
             {
                 canvasGroup.alpha = visible ? 1f : 0f;
                 canvasGroup.interactable = visible;
                 canvasGroup.blocksRaycasts = visible;
+            }
+        }
+
+        public void SetStageState(bool visible, bool pinned, bool detailExpanded, Vector2 dockViewportAnchor)
+        {
+            Vector2 clampedAnchor = new Vector2(
+                Mathf.Clamp(dockViewportAnchor.x, 0.03f, 0.97f),
+                Mathf.Clamp(dockViewportAnchor.y, 0.06f, 0.94f));
+            bool layoutStateChanged =
+                stageDockEnabled != visible ||
+                stageDockPinned != pinned ||
+                stageDetailExpanded != detailExpanded;
+            bool anchorChanged = Vector2.Distance(stageDockViewportAnchor, clampedAnchor) > 0.0001f;
+
+            stageDockEnabled = visible;
+            stageDockPinned = pinned;
+            stageDetailExpanded = detailExpanded;
+            stageDockViewportAnchor = clampedAnchor;
+
+            SetVisible(visible);
+            ApplyStageGeometry();
+            if (layoutStateChanged && panelRoot != null)
+            {
+                LayoutRebuilder.ForceRebuildLayoutImmediate(panelRoot);
+            }
+
+            if (layoutStateChanged || anchorChanged)
+            {
+                RefreshInlineFocusVisuals();
             }
         }
 
@@ -149,6 +252,34 @@ namespace DesktopAI
             EnsureBuilt();
             nextRefreshAt = Time.unscaledTime + RefreshIntervalSeconds;
             RefreshUi();
+        }
+
+        public bool StageDetailExpanded => stageDetailExpanded;
+
+        public void FocusInlinePanel(string panel, string section = null)
+        {
+            RebuildPanelIfLegacyLayoutDetected();
+            EnsureBuilt();
+
+            string resolvedCardKey = ResolveInlineFocusCardKey(panel, section);
+            if (!string.Equals(resolvedCardKey, ConversationCardKey, StringComparison.Ordinal))
+            {
+                stageDetailExpanded = true;
+            }
+
+            stageDockEnabled = true;
+            SetVisible(true);
+            ApplyStageGeometry();
+            if (panelRoot != null)
+            {
+                LayoutRebuilder.ForceRebuildLayoutImmediate(panelRoot);
+            }
+
+            inlineFocusCardKey = resolvedCardKey;
+            RefreshInlineFocusVisuals();
+
+            RectTransform targetCard = ResolveInlineFocusCard(resolvedCardKey);
+            ScrollInlineFocusCardIntoView(targetCard);
         }
 
         public void ApplyFont(TMP_FontAsset fontAsset)
@@ -191,7 +322,7 @@ namespace DesktopAI
 
         private void Update()
         {
-            if (controller == null)
+            if (!TryResolveController())
             {
                 return;
             }
@@ -201,6 +332,11 @@ namespace DesktopAI
             if (panelRoot == null)
             {
                 return;
+            }
+
+            if (stageDockEnabled)
+            {
+                ApplyStageGeometry();
             }
 
             if (Time.unscaledTime >= nextRefreshAt)
@@ -282,6 +418,7 @@ namespace DesktopAI
             modeButtonGrid = null;
             actionsButtonGrid = null;
             composerButtonGrid = null;
+            modeSegmentedControl = null;
             modeCardTitle = null;
             editorCardTitle = null;
             actionsCardTitle = null;
@@ -399,10 +536,340 @@ namespace DesktopAI
             BuildSidebar(sidebarContentRoot);
             BuildContent(contentSection);
             RebuildPreferredEditorButtons(forceRebuild: true);
+            ApplyStageGeometry();
             ApplyFont(fontOverride);
             RefreshUi();
+            RefreshInlineFocusVisuals();
             RefreshSidebarLayout(snapToTop: true);
             LayoutRebuilder.ForceRebuildLayoutImmediate(panelRoot);
+        }
+
+        private void ApplyStageGeometry()
+        {
+            if (panelRoot == null)
+            {
+                return;
+            }
+
+            HorizontalLayoutGroup layout = panelRoot.GetComponent<HorizontalLayoutGroup>();
+            Image rootImage = panelRoot.GetComponent<Image>();
+            if (!stageDockEnabled)
+            {
+                stageDockOpenSideResolved = false;
+                panelRoot.anchorMin = new Vector2(0.03f, 0.04f);
+                panelRoot.anchorMax = new Vector2(0.97f, 0.96f);
+                panelRoot.pivot = new Vector2(0.5f, 0.5f);
+                panelRoot.offsetMin = Vector2.zero;
+                panelRoot.offsetMax = Vector2.zero;
+                panelRoot.sizeDelta = Vector2.zero;
+                panelRoot.anchoredPosition = Vector2.zero;
+                if (layout != null)
+                {
+                    layout.spacing = 18f;
+                    layout.padding = new RectOffset(22, 22, 22, 22);
+                    layout.childForceExpandWidth = true;
+                }
+
+                SetFixedWidth(sidebarSection, 320f);
+                SetMinimumWidth(contentSection, 420f);
+                if (rootImage != null)
+                {
+                    rootImage.color = ShellBackdropColor;
+                }
+
+                return;
+            }
+
+            Vector2 anchor = stageDockViewportAnchor;
+            panelRoot.anchorMin = anchor;
+            panelRoot.anchorMax = anchor;
+            Vector2 panelSize = stageDetailExpanded
+                ? new Vector2(StageDockDetailWidth, StageDockDetailHeight)
+                : new Vector2(StageDockCompactWidth, StageDockCompactHeight);
+            bool singleColumnStageLayout = !stageDetailExpanded;
+            RectTransform canvasRect = panelRoot.parent as RectTransform;
+            if (canvasRect != null)
+            {
+                panelSize = ComputeStageDockPanelSize(canvasRect.rect, stageDetailExpanded, StageDockEdgeMargin);
+                float anchorLocalX = (stageDockViewportAnchor.x - canvasRect.pivot.x) * canvasRect.rect.width;
+                float canvasLeft = -canvasRect.pivot.x * canvasRect.rect.width;
+                float canvasRight = canvasLeft + canvasRect.rect.width;
+                float roomToRight = (canvasRight - StageDockEdgeMargin) - (anchorLocalX + StageDockSideGap);
+                float roomToLeft = (anchorLocalX - StageDockSideGap) - (canvasLeft + StageDockEdgeMargin);
+                bool preferredOpenToRight = stageDockOpenSideResolved
+                    ? stageDockOpenToRight
+                    : stageDockViewportAnchor.x <= 0.5f;
+                stageDockOpenToRight = ResolveStageDockOpenSide(
+                    preferredOpenToRight,
+                    roomToRight,
+                    roomToLeft,
+                    panelSize.x,
+                    StageDockOpenSideHysteresisPixels);
+                stageDockOpenSideResolved = true;
+
+                StageDockPlacement placement = ComputeStageDockPlacement(
+                    canvasRect.rect,
+                    canvasRect.pivot,
+                    anchor,
+                    panelSize,
+                    StageDockSideGap,
+                    StageDockEdgeMargin,
+                    stageDockOpenToRight);
+                panelRoot.pivot = placement.Pivot;
+                panelRoot.anchoredPosition = SnapStageDockAnchoredPosition(placement.AnchoredPosition);
+            }
+            else
+            {
+                panelRoot.pivot = new Vector2(stageDockOpenToRight ? 0f : 1f, 0.5f);
+                panelRoot.anchoredPosition = SnapStageDockAnchoredPosition(
+                    new Vector2(stageDockOpenToRight ? StageDockSideGap : -StageDockSideGap, 0f));
+            }
+
+            panelRoot.sizeDelta = panelSize;
+            singleColumnStageLayout = ShouldUseSingleColumnStageLayout(stageDetailExpanded, panelSize.x);
+            SetGameObjectActive(sidebarSection != null ? sidebarSection.gameObject : null, !singleColumnStageLayout);
+
+            if (layout != null)
+            {
+                layout.spacing = singleColumnStageLayout ? 4f : 10f;
+                layout.padding = singleColumnStageLayout
+                    ? new RectOffset(8, 6, 8, 8)
+                    : new RectOffset(12, 12, 12, 12);
+                layout.childForceExpandWidth = !singleColumnStageLayout;
+            }
+
+            if (singleColumnStageLayout)
+            {
+                SetFixedWidth(sidebarSection, 0f);
+                SetFixedWidth(contentSection, Mathf.Max(0f, panelSize.x - 14f));
+            }
+            else
+            {
+                SetFixedWidth(sidebarSection, 150f);
+                SetMinimumWidth(contentSection, 236f);
+            }
+
+            if (rootImage != null)
+            {
+                rootImage.color = stageDockPinned
+                    ? new Color(ShellBackdropColor.r, ShellBackdropColor.g, ShellBackdropColor.b, 0.72f)
+                    : new Color(ShellBackdropColor.r, ShellBackdropColor.g, ShellBackdropColor.b, 0.58f);
+            }
+        }
+
+        private static StageDockPlacement ComputeStageDockPlacement(
+            Rect canvasRect,
+            Vector2 canvasPivot,
+            Vector2 dockViewportAnchor,
+            Vector2 panelSize,
+            float sideGap,
+            float edgeMargin,
+            bool openToRight)
+        {
+            float canvasLeft = -canvasPivot.x * canvasRect.width;
+            float canvasRight = canvasLeft + canvasRect.width;
+            float canvasBottom = -canvasPivot.y * canvasRect.height;
+            float canvasTop = canvasBottom + canvasRect.height;
+
+            float anchorLocalX = (dockViewportAnchor.x - canvasPivot.x) * canvasRect.width;
+            float anchorLocalY = (dockViewportAnchor.y - canvasPivot.y) * canvasRect.height;
+
+            float pivotX = openToRight ? 0f : 1f;
+            float desiredPivotX = anchorLocalX + (openToRight ? sideGap : -sideGap);
+            float minPivotX = canvasLeft + edgeMargin + pivotX * panelSize.x;
+            float maxPivotX = canvasRight - edgeMargin - (1f - pivotX) * panelSize.x;
+            float clampedPivotX = ClampBetweenBounds(desiredPivotX, minPivotX, maxPivotX);
+
+            const float PivotY = 0.5f;
+            float desiredPivotY = anchorLocalY;
+            float minPivotY = canvasBottom + edgeMargin + PivotY * panelSize.y;
+            float maxPivotY = canvasTop - edgeMargin - (1f - PivotY) * panelSize.y;
+            float clampedPivotY = ClampBetweenBounds(desiredPivotY, minPivotY, maxPivotY);
+
+            Vector2 pivot = new Vector2(pivotX, PivotY);
+            Vector2 anchoredPosition = new Vector2(
+                clampedPivotX - anchorLocalX,
+                clampedPivotY - anchorLocalY);
+            return new StageDockPlacement(pivot, anchoredPosition);
+        }
+
+        private static Vector2 ComputeStageDockPanelSize(Rect canvasRect, bool detailExpanded, float edgeMargin)
+        {
+            float idealWidth = detailExpanded ? StageDockDetailWidth : StageDockCompactWidth;
+            float idealHeight = detailExpanded ? StageDockDetailHeight : StageDockCompactHeight;
+            float minWidth = detailExpanded ? StageDockDetailMinWidth : StageDockCompactMinWidth;
+            float minHeight = detailExpanded ? StageDockDetailMinHeight : StageDockCompactMinHeight;
+            float availableWidth = Mathf.Max(minWidth, canvasRect.width - edgeMargin * 2f - 36f);
+            float availableHeight = Mathf.Max(minHeight, canvasRect.height - edgeMargin * 2f);
+            float widthLimit = canvasRect.width * (detailExpanded
+                ? StageDockDetailWidthFractionLimit
+                : StageDockCompactWidthFractionLimit);
+            float heightLimit = canvasRect.height * StageDockHeightFractionLimit;
+
+            return new Vector2(
+                ResolveStageDockDimension(idealWidth, minWidth, availableWidth, widthLimit),
+                ResolveStageDockDimension(idealHeight, minHeight, availableHeight, heightLimit));
+        }
+
+        private static float ResolveStageDockDimension(float ideal, float min, float available, float limit)
+        {
+            if (available <= 0.01f)
+            {
+                return ideal;
+            }
+
+            float lowerBound = Mathf.Min(min, available);
+            float upperBound = Mathf.Max(lowerBound, Mathf.Min(ideal, available));
+            float target = Mathf.Min(ideal, available, Mathf.Max(lowerBound, limit));
+            return Mathf.Clamp(target, lowerBound, upperBound);
+        }
+
+        private static bool ResolveStageDockOpenSide(
+            bool currentOpenToRight,
+            float roomToRight,
+            float roomToLeft,
+            float panelWidth,
+            float switchHysteresisPixels)
+        {
+            bool rightFits = roomToRight >= panelWidth;
+            bool leftFits = roomToLeft >= panelWidth;
+
+            if (currentOpenToRight)
+            {
+                if (rightFits)
+                {
+                    return !leftFits || roomToLeft < roomToRight + switchHysteresisPixels;
+                }
+
+                if (leftFits)
+                {
+                    return false;
+                }
+
+                return roomToRight >= roomToLeft - switchHysteresisPixels;
+            }
+
+            if (leftFits)
+            {
+                return rightFits && roomToRight > roomToLeft + switchHysteresisPixels;
+            }
+
+            if (rightFits)
+            {
+                return true;
+            }
+
+            return roomToRight > roomToLeft + switchHysteresisPixels;
+        }
+
+        private static bool ShouldUseSingleColumnStageLayout(bool detailExpanded, float resolvedPanelWidth)
+        {
+            return !detailExpanded || resolvedPanelWidth < StageDockDetailTwoColumnMinWidth;
+        }
+
+        private static Vector2 SnapStageDockAnchoredPosition(Vector2 anchoredPosition)
+        {
+            return new Vector2(
+                Mathf.Round(anchoredPosition.x),
+                Mathf.Round(anchoredPosition.y));
+        }
+
+        private static float ClampBetweenBounds(float value, float min, float max)
+        {
+            float lower = Mathf.Min(min, max);
+            float upper = Mathf.Max(min, max);
+            if (Mathf.Abs(upper - lower) < 0.001f)
+            {
+                return lower;
+            }
+
+            return Mathf.Clamp(value, lower, upper);
+        }
+
+        private static string ResolveInlineFocusCardKey(string panel, string section)
+        {
+            string normalizedPanel = string.IsNullOrWhiteSpace(panel) ? "conversation" : panel.Trim().ToLowerInvariant();
+            string normalizedSection = string.IsNullOrWhiteSpace(section) ? string.Empty : section.Trim().ToLowerInvariant();
+
+            return normalizedPanel switch
+            {
+                "history" => HistoryCardKey,
+                "settings" => EditorCardKey,
+                "tasks" => ModeCardKey,
+                "conversation" => ConversationCardKey,
+                _ when normalizedSection == "avatar" => EditorCardKey,
+                _ => ConversationCardKey,
+            };
+        }
+
+        private RectTransform ResolveInlineFocusCard(string cardKey)
+        {
+            return cardKey switch
+            {
+                HistoryCardKey => historyCard,
+                EditorCardKey => editorCard,
+                ModeCardKey => modeCard,
+                ConversationCardKey => conversationCard,
+                _ => conversationCard,
+            };
+        }
+
+        private void RefreshInlineFocusVisuals()
+        {
+            ApplyInlineFocusColor(overviewCard, ShellCardStrongColor, false);
+            ApplyInlineFocusColor(editorCard, ShellCardColor, string.Equals(inlineFocusCardKey, EditorCardKey, StringComparison.Ordinal));
+            ApplyInlineFocusColor(modeCard, ShellCardColor, string.Equals(inlineFocusCardKey, ModeCardKey, StringComparison.Ordinal));
+            ApplyInlineFocusColor(actionsCard, ShellCardColor, false);
+            ApplyInlineFocusColor(historyCard, ShellCardColor, string.Equals(inlineFocusCardKey, HistoryCardKey, StringComparison.Ordinal));
+            ApplyInlineFocusColor(conversationCard, ShellCardStrongColor, string.Equals(inlineFocusCardKey, ConversationCardKey, StringComparison.Ordinal));
+            ApplyInlineFocusColor(composerCard, ShellCardStrongColor, false);
+        }
+
+        private static void ApplyInlineFocusColor(RectTransform card, Color baseColor, bool focused)
+        {
+            if (card == null)
+            {
+                return;
+            }
+
+            Image image = card.GetComponent<Image>();
+            if (image == null)
+            {
+                return;
+            }
+
+            image.color = focused ? FocusedShellCardColor : baseColor;
+        }
+
+        private void ScrollInlineFocusCardIntoView(RectTransform targetCard)
+        {
+            if (targetCard == null)
+            {
+                return;
+            }
+
+            Canvas.ForceUpdateCanvases();
+            if (sidebarContentRoot != null)
+            {
+                LayoutRebuilder.ForceRebuildLayoutImmediate(sidebarContentRoot);
+            }
+
+            if (sidebarViewport != null)
+            {
+                LayoutRebuilder.ForceRebuildLayoutImmediate(sidebarViewport);
+            }
+
+            if (sidebarContentRoot != null && targetCard.IsChildOf(sidebarContentRoot))
+            {
+                float desiredOffset = Mathf.Max(0f, -targetCard.anchoredPosition.y - 12f);
+                SetSidebarScrollOffset(desiredOffset);
+                return;
+            }
+
+            if (string.Equals(inlineFocusCardKey, ConversationCardKey, StringComparison.Ordinal))
+            {
+                ScrollConversationToBottom();
+            }
         }
 
         private void ResolveCanvas()
@@ -599,11 +1066,11 @@ namespace DesktopAI
                 16,
                 10f);
             modeCardTitle = CreateLabel(modeCard, "模式切换", 20f, FontStyles.Bold);
-            RectTransform modeContainer = CreateHorizontalScrollButtonRow(modeCard, "ModeButtons", 96f, 42f);
+            RectTransform modeContainer = CreateModeSegmentedControl(modeCard).transform as RectTransform;
             modeButtonGrid = null;
-            CreateModeButton(modeContainer, "陪伴", SessionModes.Companion);
-            CreateModeButton(modeContainer, "聊天", SessionModes.Chat);
-            CreateModeButton(modeContainer, "编程", SessionModes.Coding);
+            CreateModeButton(modeContainer, "陪伴", SessionModes.Companion, segmented: true);
+            CreateModeButton(modeContainer, "聊天", SessionModes.Chat, segmented: true);
+            CreateModeButton(modeContainer, "编程", SessionModes.Coding, segmented: true);
 
             actionsCard = CreateSectionCard(
                 parent,
@@ -639,28 +1106,40 @@ namespace DesktopAI
                 parent,
                 "ConversationCard",
                 ShellCardStrongColor,
-                18,
-                18,
-                14f,
-                minHeight: 220f,
+                16,
+                16,
+                12f,
+                minHeight: ConversationCardMinHeight,
                 flexibleHeight: 1f);
-            CreateLabel(conversationCard, "当前对话", 28f, FontStyles.Bold);
+            TextMeshProUGUI conversationTitle = CreateLabel(conversationCard, "当前对话", 20f, FontStyles.Bold);
+            conversationTitle.color = ConversationTextColor;
             conversationText = CreateConversationDisplay(conversationCard);
 
             composerCard = CreateSectionCard(
                 parent,
                 "ComposerCard",
                 ShellCardStrongColor,
-                18,
-                18,
-                12f);
-            CreateLabel(composerCard, "输入与操作", 20f, FontStyles.Bold);
+                16,
+                16,
+                10f);
+            CreateLabel(composerCard, "输入与操作", 18f, FontStyles.Bold);
             inputField = CreateInputField(composerCard, "和爱莉聊聊，或说“打开历史 / 切到编程模式”");
 
-            RectTransform buttonRow = CreateGridButtonRow(composerCard, "InputButtons", 3, 128f, 44f, 1);
+            RectTransform buttonRow = CreateGridButtonRow(composerCard, "InputButtons", 3, 116f, 38f, 1);
             composerButtonGrid = buttonRow.GetComponent<GridLayoutGroup>();
             recordButton = CreateActionButton(buttonRow, "开始录音", async () => await controller.ToggleRecordingFromShellAsync());
-            sendButton = CreateActionButton(buttonRow, "发送", async () =>
+            // faSongJieMian: 发送按钮界面包装类，隐藏 Button/TextMeshProUGUI 等难懂类型细节。
+            FaSongAnNiuJieMian faSongJieMian = new FaSongAnNiuJieMian();
+            sendButton = faSongJieMian.Create(
+                buttonRow,
+                "发送",
+                new Vector2(152f, 38f),
+                new Color(1f, 0.78f, 0.87f, 0.24f),
+                new Color(1f, 0.82f, 0.9f, 0.34f),
+                new Color(1f, 0.7f, 0.84f, 0.46f),
+                TextPrimaryColor,
+                ShellStrokeColor,
+                async () =>
             {
                 string text = inputField != null ? inputField.text : string.Empty;
                 if (inputField != null)
@@ -675,7 +1154,7 @@ namespace DesktopAI
 
         private void RefreshUi()
         {
-            if (controller == null)
+            if (!TryResolveController())
             {
                 return;
             }
@@ -804,6 +1283,7 @@ namespace DesktopAI
                 preservedConversationScrollOffset = GetConversationScrollOffset();
                 shouldRestoreConversationScroll = !shouldAutoScrollConversation && IsConversationScrollable();
 
+                // controller 提供的是“当前对话”的完整字符串；这里只负责把它灌进面板文本。
                 string transcript = controller.CurrentConversationPanelText;
                 string nextText = string.IsNullOrWhiteSpace(transcript) ? "当前会话还没有内容。" : transcript;
                 if (!string.Equals(lastRenderedConversationText, nextText, StringComparison.Ordinal))
@@ -814,6 +1294,8 @@ namespace DesktopAI
                     conversationChanged = true;
                 }
 
+                // 文本内容或可用宽度发生变化时，需要重新计算文本占用高度，
+                // 否则 ScrollRect 的 content 高度会不准。
                 float conversationLayoutWidth = GetConversationLayoutWidth();
                 if (conversationChanged ||
                     Mathf.Abs(lastConversationLayoutWidth - conversationLayoutWidth) > 0.5f)
@@ -850,6 +1332,26 @@ namespace DesktopAI
                 if (label != null)
                 {
                     label.color = selected ? new Color(0.16f, 0.12f, 0.1f, 1f) : TextPrimaryColor;
+                }
+            }
+
+            if (modeSegmentedControl != null)
+            {
+                int selectedIndex = -1;
+                for (int index = 0; index < modeButtons.Count; index++)
+                {
+                    ConversationModeMarker marker = modeButtons[index].GetComponent<ConversationModeMarker>();
+                    if (marker != null &&
+                        string.Equals(controller.CurrentSessionMode, marker.Mode, StringComparison.OrdinalIgnoreCase))
+                    {
+                        selectedIndex = index;
+                        break;
+                    }
+                }
+
+                if (selectedIndex >= 0)
+                {
+                    modeSegmentedControl.selectedSegmentIndex = selectedIndex;
                 }
             }
 
@@ -1026,14 +1528,44 @@ namespace DesktopAI
             };
         }
 
-        private void CreateModeButton(RectTransform parent, string label, string mode)
+        private void CreateModeButton(RectTransform parent, string label, string mode, bool segmented = false)
         {
             Button button = CreateSimpleButton(parent, label, 86f, 40f);
+            if (segmented && button.GetComponent<Segment>() == null)
+            {
+                button.gameObject.AddComponent<Segment>();
+            }
+
             ConversationModeMarker marker = button.gameObject.AddComponent<ConversationModeMarker>();
             marker.Mode = mode;
             button.onClick.AddListener(() => _ = controller.SetSessionModeAsync(mode));
             modeButtons.Add(button);
             modeButtonLabels.Add(button.GetComponentInChildren<TextMeshProUGUI>());
+        }
+
+        private SegmentedControl CreateModeSegmentedControl(Transform parent)
+        {
+            GameObject root = new GameObject(
+                "ModeSegments",
+                typeof(RectTransform),
+                typeof(Image),
+                typeof(LayoutElement),
+                typeof(SegmentedControl));
+            root.transform.SetParent(parent, false);
+
+            Image background = root.GetComponent<Image>();
+            background.color = new Color(1f, 0.84f, 0.9f, 0.08f);
+            ApplySoftOutline(root);
+
+            LayoutElement layout = root.GetComponent<LayoutElement>();
+            layout.preferredHeight = 44f;
+            layout.minHeight = 44f;
+            layout.flexibleWidth = 1f;
+
+            SegmentedControl control = root.GetComponent<SegmentedControl>();
+            control.allowSwitchingOff = false;
+            modeSegmentedControl = control;
+            return control;
         }
 
         private Button CreatePreferredEditorSelector(Transform parent)
@@ -1249,7 +1781,7 @@ namespace DesktopAI
 
             TextMeshProUGUI label = root.GetComponent<TextMeshProUGUI>();
             label.text = text;
-            label.fontSize = 16f;
+            label.fontSize = 14f;
             label.color = TextPrimaryColor;
             label.alignment = TextAlignmentOptions.MidlineLeft;
             label.enableWordWrapping = false;
@@ -1381,7 +1913,7 @@ namespace DesktopAI
             label.rectTransform.offsetMax = Vector2.zero;
             label.text = text;
             label.alignment = TextAlignmentOptions.MidlineLeft;
-            label.fontSize = 15f;
+            label.fontSize = 14f;
             label.enableAutoSizing = false;
             label.enableWordWrapping = false;
             label.overflowMode = TextOverflowModes.Ellipsis;
@@ -1436,7 +1968,7 @@ namespace DesktopAI
             }
         }
 
-        private void CreatePreferredEditorButton(RectTransform parent, string label, string editor)
+        private Button CreatePreferredEditorButton(RectTransform parent, string label, string editor)
         {
             GameObject root = new GameObject(
                 "EditorOption",
@@ -1484,6 +2016,7 @@ namespace DesktopAI
             preferredEditorButtonLabels.Add(valueLabel);
             preferredEditorButtonCheckmarks.Add(checkmarkLabel);
             preferredEditorButtonValues.Add(editor);
+            return button;
         }
 
         private void RebuildPreferredEditorButtons(bool forceRebuild = false)
@@ -1852,7 +2385,7 @@ namespace DesktopAI
 
             TextMeshProUGUI label = root.GetComponent<TextMeshProUGUI>();
             label.text = text;
-            label.fontSize = 15f;
+            label.fontSize = 14f;
             label.color = TextPrimaryColor;
             label.alignment = TextAlignmentOptions.MidlineLeft;
             label.enableWordWrapping = false;
@@ -1876,8 +2409,8 @@ namespace DesktopAI
 
             TextMeshProUGUI label = root.GetComponent<TextMeshProUGUI>();
             label.text = "✓";
-            label.fontSize = 16f;
-            label.fontStyle = FontStyles.Bold;
+            label.fontSize = 14f;
+            label.fontStyle = FontStyles.Normal;
             label.color = TextSecondaryColor;
             label.alignment = TextAlignmentOptions.Center;
             label.enableWordWrapping = false;
@@ -2113,17 +2646,66 @@ namespace DesktopAI
             return content;
         }
 
-        private static void ApplySoftOutline(GameObject root)
+        private static void ApplySoftOutline(GameObject root, bool includeGlow = true)
         {
             if (root == null)
             {
                 return;
             }
 
-            Outline outline = root.AddComponent<Outline>();
+            if (root.TryGetComponent(out Image image))
+            {
+                UiChromeFactory.ApplyRoundedImageChrome(image);
+                if (includeGlow)
+                {
+                    UiChromeFactory.ApplyGlowEffect(
+                        root,
+                        new Color(1f, 0.74f, 0.84f, 0.36f),
+                        new Vector2(0f, -1f),
+                        shadowIteration: 2,
+                        blurIntensity: 0.72f);
+                }
+                else
+                {
+                    UIEffect effect = root.GetComponent<UIEffect>();
+                    if (effect != null)
+                    {
+                        if (Application.isPlaying)
+                        {
+                            UnityEngine.Object.Destroy(effect);
+                        }
+                        else
+                        {
+                            UnityEngine.Object.DestroyImmediate(effect);
+                        }
+                    }
+                }
+            }
+
+            Outline outline = root.GetComponent<Outline>();
+            if (outline == null)
+            {
+                outline = root.AddComponent<Outline>();
+            }
+
             outline.effectColor = ShellStrokeColor;
             outline.effectDistance = new Vector2(1f, -1f);
             outline.useGraphicAlpha = true;
+        }
+
+        private static float ResolveUiFontSize(float fontSize)
+        {
+            return Mathf.Max(10f, Mathf.Round(fontSize * UiFontScale));
+        }
+
+        private static float ResolveUiMinHeight(float height)
+        {
+            return Mathf.Max(18f, Mathf.Ceil(height * UiHeightScale));
+        }
+
+        private static FontStyles ResolveUiFontStyle(FontStyles fontStyle)
+        {
+            return fontStyle == FontStyles.Bold ? FontStyles.Normal : fontStyle;
         }
 
         private static TextMeshProUGUI CreateLabel(Transform parent, string text, float fontSize, FontStyles fontStyle)
@@ -2132,15 +2714,16 @@ namespace DesktopAI
             labelObject.transform.SetParent(parent, false);
             TextMeshProUGUI label = labelObject.GetComponent<TextMeshProUGUI>();
             label.text = text;
-            label.fontSize = fontSize;
+            label.fontSize = ResolveUiFontSize(fontSize);
             label.color = TextPrimaryColor;
-            label.fontStyle = fontStyle;
+            label.fontStyle = ResolveUiFontStyle(fontStyle);
             label.enableWordWrapping = false;
             label.overflowMode = TextOverflowModes.Ellipsis;
             label.alignment = TextAlignmentOptions.Left;
             label.raycastTarget = false;
             LayoutElement layoutElement = labelObject.GetComponent<LayoutElement>();
-            float resolvedHeight = Mathf.Ceil(Mathf.Max(fontSize * 1.8f, fontSize + 16f));
+            float resolvedFontSize = label.fontSize;
+            float resolvedHeight = Mathf.Ceil(Mathf.Max(resolvedFontSize * 1.55f, resolvedFontSize + 10f));
             layoutElement.minHeight = resolvedHeight;
             layoutElement.preferredHeight = resolvedHeight;
             return label;
@@ -2162,16 +2745,17 @@ namespace DesktopAI
 
             TextMeshProUGUI label = labelObject.GetComponent<TextMeshProUGUI>();
             label.text = text;
-            label.fontSize = fontSize;
+            label.fontSize = ResolveUiFontSize(fontSize);
             label.color = fontStyle == FontStyles.Bold ? TextPrimaryColor : TextSecondaryColor;
-            label.fontStyle = fontStyle;
+            label.fontStyle = ResolveUiFontStyle(fontStyle);
             label.enableWordWrapping = true;
             label.overflowMode = TextOverflowModes.Ellipsis;
             label.raycastTarget = false;
 
             LayoutElement layoutElement = labelObject.GetComponent<LayoutElement>();
-            layoutElement.minHeight = minHeight;
-            layoutElement.preferredHeight = minHeight;
+            float resolvedMinHeight = ResolveUiMinHeight(minHeight);
+            layoutElement.minHeight = resolvedMinHeight;
+            layoutElement.preferredHeight = resolvedMinHeight;
             return label;
         }
 
@@ -2185,8 +2769,8 @@ namespace DesktopAI
                 typeof(ScrollRect));
             container.transform.SetParent(parent, false);
             Image image = container.GetComponent<Image>();
-            image.color = InputSurfaceColor;
-            ApplySoftOutline(container);
+            image.color = ConversationSurfaceColor;
+            ApplySoftOutline(container, includeGlow: false);
             LayoutElement layoutElement = container.GetComponent<LayoutElement>();
             layoutElement.minHeight = ConversationDisplayMinHeight;
             layoutElement.flexibleHeight = 1f;
@@ -2222,8 +2806,8 @@ namespace DesktopAI
             label.rectTransform.anchoredPosition = Vector2.zero;
             label.rectTransform.offsetMin = new Vector2(0f, -24f);
             label.rectTransform.offsetMax = Vector2.zero;
-            label.fontSize = 20f;
-            label.color = TextPrimaryColor;
+            label.fontSize = 12f;
+            label.color = ConversationTextColor;
             label.enableWordWrapping = true;
             label.richText = true;
             label.alignment = TextAlignmentOptions.TopLeft;
@@ -2251,6 +2835,8 @@ namespace DesktopAI
                 return;
             }
 
+            // 先强制刷新内容和 viewport 的布局，再把滚动条拉到底。
+            // 如果这里不先重算，下面拿到的最大滚动偏移可能还是旧值。
             Canvas.ForceUpdateCanvases();
             if (conversationContent != null)
             {
@@ -2339,6 +2925,7 @@ namespace DesktopAI
                 return;
             }
 
+            // 用户不在底部时，我们尽量把原来的阅读位置恢复回来。
             Canvas.ForceUpdateCanvases();
             if (conversationContent != null)
             {
@@ -2460,7 +3047,7 @@ namespace DesktopAI
                 availableWidth = panelRoot.rect.width * 0.55f;
             }
 
-            return Mathf.Max(220f, availableWidth - 4f);
+            return Mathf.Max(180f, availableWidth - 4f);
         }
 
         private void UpdateConversationLayout(float availableWidth = -1f)
@@ -2476,11 +3063,15 @@ namespace DesktopAI
                 availableWidth = GetConversationLayoutWidth();
             }
 
+            availableWidth = Mathf.Floor(availableWidth);
+
+            // TMP 先根据“当前可用宽度”估算文本完整展开后的高度；
+            // 再把 text/content 的 RectTransform 改成这个高度。
             Vector2 preferred = conversationText.GetPreferredValues(
                 string.IsNullOrWhiteSpace(conversationText.text) ? " " : conversationText.text,
                 availableWidth,
                 0f);
-            float resolvedHeight = Mathf.Max(24f, preferred.y + 8f);
+            float resolvedHeight = Mathf.Round(Mathf.Max(24f, preferred.y + 8f));
 
             conversationText.rectTransform.offsetMin = new Vector2(0f, -resolvedHeight);
             conversationText.rectTransform.offsetMax = Vector2.zero;
@@ -2508,11 +3099,12 @@ namespace DesktopAI
                 availableWidth = parentRect.rect.width - 12f;
             }
 
-            Vector2 preferred = label.GetPreferredValues(label.text, Mathf.Max(220f, availableWidth), 0f);
-            float resolvedHeight = Mathf.Max(minHeight, preferred.y + 6f);
+            Vector2 preferred = label.GetPreferredValues(label.text, Mathf.Max(160f, availableWidth), 0f);
+            float resolvedMinHeight = ResolveUiMinHeight(minHeight);
+            float resolvedHeight = Mathf.Max(resolvedMinHeight, preferred.y + 4f);
             bool changed = Mathf.Abs(layoutElement.preferredHeight - resolvedHeight) > 0.5f ||
-                           Mathf.Abs(layoutElement.minHeight - minHeight) > 0.5f;
-            layoutElement.minHeight = minHeight;
+                           Mathf.Abs(layoutElement.minHeight - resolvedMinHeight) > 0.5f;
+            layoutElement.minHeight = resolvedMinHeight;
             layoutElement.preferredHeight = resolvedHeight;
             return changed;
         }
@@ -2531,32 +3123,66 @@ namespace DesktopAI
                 return false;
             }
 
+            bool singleColumnStageLayout = stageDockEnabled &&
+                                           ShouldUseSingleColumnStageLayout(stageDetailExpanded, panelRoot.rect.width);
+            if (stageDockEnabled)
+            {
+                changed |= SetStageRootLayout(rootLayout, singleColumnStageLayout);
+            }
+
             float availablePanelWidth = Mathf.Max(
-                520f,
+                stageDockEnabled ? 240f : 520f,
                 panelRoot.rect.width - rootLayout.padding.left - rootLayout.padding.right);
-            float sidebarWidth = Mathf.Clamp(availablePanelWidth * 0.285f, 228f, 320f);
-            float contentWidth = Mathf.Max(0f, availablePanelWidth - sidebarWidth - rootLayout.spacing);
-            float contentMinimumWidth = Mathf.Clamp(contentWidth, 0f, 320f);
+            float sidebarWidth = stageDockEnabled
+                ? (singleColumnStageLayout
+                    ? 0f
+                    : Mathf.Clamp(Mathf.Floor(availablePanelWidth * 0.34f), 132f, 150f))
+                : Mathf.Clamp(availablePanelWidth * 0.285f, 228f, 320f);
+            float contentWidth = Mathf.Max(
+                0f,
+                availablePanelWidth - sidebarWidth - (singleColumnStageLayout ? 0f : rootLayout.spacing));
+            float contentMinimumWidth = stageDockEnabled
+                ? Mathf.Clamp(contentWidth, 0f, availablePanelWidth)
+                : Mathf.Clamp(contentWidth, 0f, 320f);
 
             changed |= SetFixedWidth(sidebarSection, sidebarWidth);
-            changed |= SetMinimumWidth(contentSection, contentMinimumWidth);
+            changed |= singleColumnStageLayout
+                ? SetFixedWidth(contentSection, contentMinimumWidth)
+                : SetMinimumWidth(contentSection, contentMinimumWidth);
             Canvas.ForceUpdateCanvases();
             LayoutRebuilder.ForceRebuildLayoutImmediate(panelRoot);
 
-            float overlap = GetHorizontalOverlap(sidebarSection, contentSection, rootLayout.spacing);
+            float overlap = singleColumnStageLayout
+                ? 0f
+                : GetHorizontalOverlap(sidebarSection, contentSection, rootLayout.spacing);
             if (overlap > 0.5f)
             {
-                float resolvedSidebarWidth = Mathf.Max(220f, sidebarWidth - overlap - 6f);
+                float resolvedSidebarWidth = stageDockEnabled
+                    ? Mathf.Max(132f, sidebarWidth - overlap - 6f)
+                    : Mathf.Max(220f, sidebarWidth - overlap - 6f);
                 changed |= SetFixedWidth(sidebarSection, resolvedSidebarWidth);
-                float resolvedContentWidth = Mathf.Max(0f, availablePanelWidth - resolvedSidebarWidth - rootLayout.spacing);
-                changed |= SetMinimumWidth(contentSection, Mathf.Clamp(resolvedContentWidth, 0f, 320f));
+                float resolvedContentWidth = Mathf.Max(
+                    0f,
+                    availablePanelWidth - resolvedSidebarWidth - (singleColumnStageLayout ? 0f : rootLayout.spacing));
+                changed |= SetMinimumWidth(
+                    contentSection,
+                    stageDockEnabled
+                        ? Mathf.Clamp(resolvedContentWidth, 0f, availablePanelWidth)
+                        : Mathf.Clamp(resolvedContentWidth, 0f, 320f));
                 Canvas.ForceUpdateCanvases();
                 LayoutRebuilder.ForceRebuildLayoutImmediate(panelRoot);
             }
 
             changed |= UpdateResponsiveGrid(modeButtonGrid, modeCard, 3, 42f, 64f, 96f);
             changed |= UpdateResponsiveGrid(actionsButtonGrid, actionsCard, 2, 40f, 108f, 160f);
-            changed |= UpdateResponsiveGrid(composerButtonGrid, composerCard, 3, 44f, 96f, 168f);
+            changed |= UpdateResponsiveGrid(
+                composerButtonGrid,
+                composerCard,
+                singleColumnStageLayout ? 2 : 3,
+                38f,
+                88f,
+                152f,
+                singleColumnStageLayout ? GetChildInnerWidthWithinParent(composerCard, contentSection) : -1f);
 
             changed |= ApplyResponsiveHeights();
 
@@ -2568,6 +3194,32 @@ namespace DesktopAI
             Canvas.ForceUpdateCanvases();
             LayoutRebuilder.ForceRebuildLayoutImmediate(panelRoot);
             return true;
+        }
+
+        private static bool SetStageRootLayout(HorizontalLayoutGroup layout, bool singleColumnStageLayout)
+        {
+            if (layout == null)
+            {
+                return false;
+            }
+
+            RectOffset padding = singleColumnStageLayout
+                ? new RectOffset(8, 6, 8, 8)
+                : new RectOffset(12, 12, 12, 12);
+            float spacing = singleColumnStageLayout ? 4f : 10f;
+            bool childForceExpandWidth = !singleColumnStageLayout;
+
+            bool changed = Mathf.Abs(layout.spacing - spacing) > 0.01f ||
+                           layout.childForceExpandWidth != childForceExpandWidth ||
+                           layout.padding.left != padding.left ||
+                           layout.padding.right != padding.right ||
+                           layout.padding.top != padding.top ||
+                           layout.padding.bottom != padding.bottom;
+
+            layout.spacing = spacing;
+            layout.childForceExpandWidth = childForceExpandWidth;
+            layout.padding = padding;
+            return changed;
         }
 
         private bool ApplyResponsiveHeights()
@@ -2583,8 +3235,9 @@ namespace DesktopAI
                 float fixedContentHeight =
                     GetPreferredOrCurrentHeight(composerCard) +
                     contentLayout.spacing;
-                float conversationHeight = Mathf.Clamp(contentHeight - fixedContentHeight, 180f, 1200f);
-                changed |= SetAdaptiveHeight(conversationCard, conversationHeight, 180f, 1f);
+                float conversationHeight = Mathf.Round(
+                    Mathf.Clamp(contentHeight - fixedContentHeight, ConversationCardMinHeight, 1200f));
+                changed |= SetAdaptiveHeight(conversationCard, conversationHeight, ConversationCardMinHeight, 1f);
             }
 
             return changed;
@@ -2626,12 +3279,26 @@ namespace DesktopAI
             float minCellWidth,
             float maxCellWidth)
         {
+            return UpdateResponsiveGrid(grid, card, maxColumns, cellHeight, minCellWidth, maxCellWidth, -1f);
+        }
+
+        private static bool UpdateResponsiveGrid(
+            GridLayoutGroup grid,
+            RectTransform card,
+            int maxColumns,
+            float cellHeight,
+            float minCellWidth,
+            float maxCellWidth,
+            float constrainedInnerWidth)
+        {
             if (grid == null || card == null)
             {
                 return false;
             }
 
-            float availableWidth = GetInnerWidth(card);
+            float availableWidth = constrainedInnerWidth > 1f
+                ? constrainedInnerWidth
+                : GetInnerWidth(card);
             if (availableWidth <= 1f)
             {
                 return false;
@@ -2678,6 +3345,40 @@ namespace DesktopAI
             }
 
             return changed;
+        }
+
+        private bool TryResolveController()
+        {
+            if (controller != null)
+            {
+                return true;
+            }
+
+            MainSceneController resolvedController = FindObjectOfType<MainSceneController>(true);
+            if (resolvedController == null)
+            {
+                return false;
+            }
+
+            Bind(resolvedController);
+            return controller != null;
+        }
+
+        private static float GetChildInnerWidthWithinParent(RectTransform child, RectTransform parent)
+        {
+            if (child == null || parent == null)
+            {
+                return -1f;
+            }
+
+            float width = GetInnerWidth(parent);
+            HorizontalOrVerticalLayoutGroup childLayout = child.GetComponent<HorizontalOrVerticalLayoutGroup>();
+            if (childLayout != null)
+            {
+                width -= childLayout.padding.left + childLayout.padding.right;
+            }
+
+            return Mathf.Max(0f, width);
         }
 
         private static float GetInnerWidth(RectTransform rect)
@@ -2909,8 +3610,11 @@ namespace DesktopAI
                 return false;
             }
 
-            bool changed = Mathf.Abs(element.minWidth - width) > 0.5f || Mathf.Abs(element.flexibleWidth - 1f) > 0.01f;
+            bool changed = Mathf.Abs(element.minWidth - width) > 0.5f ||
+                           Mathf.Abs(element.flexibleWidth - 1f) > 0.01f ||
+                           element.preferredWidth >= 0f;
             element.minWidth = width;
+            element.preferredWidth = -1f;
             element.flexibleWidth = 1f;
             return changed;
         }
@@ -2948,60 +3652,21 @@ namespace DesktopAI
 
         private static TMP_InputField CreateInputField(Transform parent, string placeholderText)
         {
-            GameObject root = new GameObject("InputField", typeof(RectTransform), typeof(Image), typeof(TMP_InputField), typeof(LayoutElement));
-            root.transform.SetParent(parent, false);
-            Image background = root.GetComponent<Image>();
-            background.color = InputSurfaceColor;
-            ApplySoftOutline(root);
-            LayoutElement layoutElement = root.GetComponent<LayoutElement>();
-            layoutElement.preferredHeight = 68f;
-
-            RectTransform textArea = new GameObject("TextArea", typeof(RectTransform)).GetComponent<RectTransform>();
-            textArea.SetParent(root.transform, false);
-            textArea.anchorMin = Vector2.zero;
-            textArea.anchorMax = Vector2.one;
-            textArea.offsetMin = new Vector2(14f, 10f);
-            textArea.offsetMax = new Vector2(-14f, -10f);
-
-            TextMeshProUGUI placeholder = new GameObject("Placeholder", typeof(RectTransform), typeof(TextMeshProUGUI)).GetComponent<TextMeshProUGUI>();
-            placeholder.transform.SetParent(textArea, false);
-            placeholder.rectTransform.anchorMin = Vector2.zero;
-            placeholder.rectTransform.anchorMax = Vector2.one;
-            placeholder.rectTransform.offsetMin = Vector2.zero;
-            placeholder.rectTransform.offsetMax = Vector2.zero;
-            placeholder.text = placeholderText;
-            placeholder.fontSize = 20f;
-            placeholder.color = TextSecondaryColor;
-            placeholder.raycastTarget = false;
-
-            TextMeshProUGUI text = new GameObject("Text", typeof(RectTransform), typeof(TextMeshProUGUI)).GetComponent<TextMeshProUGUI>();
-            text.transform.SetParent(textArea, false);
-            text.rectTransform.anchorMin = Vector2.zero;
-            text.rectTransform.anchorMax = Vector2.one;
-            text.rectTransform.offsetMin = Vector2.zero;
-            text.rectTransform.offsetMax = Vector2.zero;
-            text.fontSize = 20f;
-            text.color = TextPrimaryColor;
-            text.raycastTarget = false;
-
-            TMP_InputField inputField = root.GetComponent<TMP_InputField>();
-            inputField.textViewport = textArea;
-            inputField.textComponent = text;
-            inputField.placeholder = placeholder;
-            inputField.lineType = TMP_InputField.LineType.MultiLineNewline;
-            inputField.characterLimit = 1200;
-            inputField.targetGraphic = background;
-            inputField.customCaretColor = true;
-            inputField.caretColor = TextPrimaryColor;
-            inputField.selectionColor = InputSelectionColor;
-            ConversationInputFieldFocusProxy focusProxy = root.AddComponent<ConversationInputFieldFocusProxy>();
-            focusProxy.Bind(inputField);
-            return inputField;
+            // shuRuJieMian: 输入框界面包装类，内部使用 WenZi / ShuRuKuang 等易读别名。
+            ShuRuKuangJieMian shuRuJieMian = new ShuRuKuangJieMian();
+            return shuRuJieMian.Create(
+                parent,
+                placeholderText,
+                InputSurfaceColor,
+                TextPrimaryColor,
+                TextSecondaryColor,
+                InputSelectionColor,
+                ShellStrokeColor);
         }
 
         private static Button CreateActionButton(Transform parent, string text, Func<Task> onClickAsync)
         {
-            Button button = CreateSimpleButton(parent, text, 180f, 40f);
+            Button button = CreateSimpleButton(parent, text, 152f, 38f);
             button.onClick.AddListener(() => _ = onClickAsync());
             return button;
         }
@@ -3013,7 +3678,7 @@ namespace DesktopAI
             if (label != null)
             {
                 label.alignment = TextAlignmentOptions.MidlineLeft;
-                label.fontSize = 15f;
+                label.fontSize = 14f;
                 label.enableAutoSizing = false;
                 label.enableWordWrapping = false;
                 label.overflowMode = TextOverflowModes.Ellipsis;
@@ -3024,16 +3689,22 @@ namespace DesktopAI
 
         private void ApplyConfiguredFontToLabel(TextMeshProUGUI label)
         {
-            if (label == null || fontOverride == null)
+            ApplyConfiguredFont(label, fontOverride);
+        }
+
+        private static void ApplyConfiguredFont(TextMeshProUGUI label, TMP_FontAsset fontAsset)
+        {
+            if (label == null || fontAsset == null)
             {
                 return;
             }
 
-            label.font = fontOverride;
-            if (fontOverride.material != null)
+            label.font = fontAsset;
+            if (fontAsset.material != null)
             {
-                label.fontSharedMaterial = fontOverride.material;
+                label.fontSharedMaterial = fontAsset.material;
             }
+
             label.SetAllDirty();
         }
 
@@ -3042,13 +3713,13 @@ namespace DesktopAI
             GameObject buttonObject = new GameObject("Button", typeof(RectTransform), typeof(Image), typeof(Button), typeof(LayoutElement));
             buttonObject.transform.SetParent(parent, false);
             Image image = buttonObject.GetComponent<Image>();
-            image.color = GlassButtonColor;
+            image.color = new Color(1f, 0.78f, 0.87f, 0.24f);
             ApplySoftOutline(buttonObject);
             Button button = buttonObject.GetComponent<Button>();
             ColorBlock colors = button.colors;
             colors.normalColor = image.color;
-            colors.highlightedColor = GlassButtonHoverColor;
-            colors.pressedColor = GlassButtonPressedColor;
+            colors.highlightedColor = new Color(1f, 0.82f, 0.9f, 0.34f);
+            colors.pressedColor = new Color(1f, 0.7f, 0.84f, 0.46f);
             colors.selectedColor = colors.highlightedColor;
             button.colors = colors;
 
@@ -3061,16 +3732,15 @@ namespace DesktopAI
             label.transform.SetParent(buttonObject.transform, false);
             label.rectTransform.anchorMin = Vector2.zero;
             label.rectTransform.anchorMax = Vector2.one;
-            label.rectTransform.offsetMin = new Vector2(8f, 6f);
-            label.rectTransform.offsetMax = new Vector2(-8f, -6f);
+            label.rectTransform.offsetMin = new Vector2(16f, 6f);
+            label.rectTransform.offsetMax = new Vector2(-16f, -6f);
             label.text = text;
             label.alignment = TextAlignmentOptions.Center;
-            label.fontSize = 18f;
-            label.enableAutoSizing = true;
-            label.fontSizeMin = 12f;
-            label.fontSizeMax = 18f;
+            label.fontSize = 14f;
+            label.enableAutoSizing = false;
             label.color = TextPrimaryColor;
-            label.enableWordWrapping = true;
+            label.fontStyle = FontStyles.Normal;
+            label.enableWordWrapping = false;
             label.overflowMode = TextOverflowModes.Ellipsis;
             label.raycastTarget = false;
             return button;

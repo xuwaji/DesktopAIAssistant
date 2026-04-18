@@ -38,7 +38,7 @@ namespace DesktopAI.Editor
 
         private static void EnsureFontsAndBindings()
         {
-            if (EditorApplication.isCompiling || EditorApplication.isPlayingOrWillChangePlaymode || BuildPipeline.isBuildingPlayer)
+            if (ShouldSkipFontBindingWork())
             {
                 return;
             }
@@ -70,6 +70,24 @@ namespace DesktopAI.Editor
             {
                 AssetDatabase.SaveAssets();
             }
+        }
+
+        private static bool ShouldSkipFontBindingWork()
+        {
+            return ShouldSkipFontBindingWork(
+                EditorApplication.isCompiling,
+                EditorApplication.isPlaying,
+                EditorApplication.isPlayingOrWillChangePlaymode,
+                BuildPipeline.isBuildingPlayer);
+        }
+
+        private static bool ShouldSkipFontBindingWork(
+            bool isCompiling,
+            bool isPlaying,
+            bool isPlayingOrWillChangePlaymode,
+            bool isBuildingPlayer)
+        {
+            return isCompiling || isPlaying || isPlayingOrWillChangePlaymode || isBuildingPlayer;
         }
 
         private static bool EnsureEmojiSourceFontImported()
@@ -283,6 +301,11 @@ namespace DesktopAI.Editor
 
         private static bool ApplySceneFonts(Scene scene, TMP_FontAsset primaryFont)
         {
+            if (!scene.IsValid() || primaryFont == null || !CanPersistSceneChanges())
+            {
+                return false;
+            }
+
             bool changed = false;
 
             foreach (GameObject root in scene.GetRootGameObjects())
@@ -328,6 +351,16 @@ namespace DesktopAI.Editor
             }
 
             return changed;
+        }
+
+        private static bool CanPersistSceneChanges()
+        {
+            return CanPersistSceneChanges(EditorApplication.isPlaying, EditorApplication.isPlayingOrWillChangePlaymode);
+        }
+
+        private static bool CanPersistSceneChanges(bool isPlaying, bool isPlayingOrWillChangePlaymode)
+        {
+            return !isPlaying && !isPlayingOrWillChangePlaymode;
         }
 
         private static bool SetInt(SerializedObject serializedObject, string propertyPath, int value)

@@ -59,6 +59,13 @@ namespace DesktopAI
         private const float ExactShortLocalKeywordFocusedNearFieldMinPeakToRmsRatio = 3.72f;
         private const int ExactShortLocalKeywordFocusedNearFieldCompactMinActiveFrameCount = 3;
         private const float ExactShortLocalKeywordFocusedNearFieldCompactMinActiveFrameFraction = 0.14f;
+        private const float ExactShortLocalKeywordNearFieldSignatureMinRms = 0.0025f;
+        private const float ExactShortLocalKeywordNearFieldSignatureMinPeak = 0.0155f;
+        private const float ExactShortLocalKeywordNearFieldSignatureMinPeakToRmsRatio = 3.55f;
+        private const float ExactShortLocalKeywordNearFieldSignatureMinBurstRatio = 2.55f;
+        private const float ExactShortLocalKeywordNearFieldSignatureMaxActiveFrameFraction = 0.54f;
+        private const float ExactShortLocalKeywordNearFieldSignatureMaxActiveSpanFraction = 0.62f;
+        private const float ExactShortLocalKeywordNearFieldSignatureMinTopFrameEnergyFraction = 0.3f;
         private const float ReplyBargeInExactShortLocalKeywordRescueMinRms = 0.00225f;
         private const float ReplyBargeInExactShortLocalKeywordRescueMinPeak = 0.0105f;
         private const float ReplyBargeInExactShortLocalKeywordRescueMinPeakToRmsRatio = 3.42f;
@@ -202,6 +209,14 @@ namespace DesktopAI
             "你在吗",
             "你好",
             "出来",
+        };
+
+        private static readonly string[] LocalKeywordRecognizerLeadInPhrases =
+        {
+            "喂",
+            "欸",
+            "嗨",
+            "你好",
         };
 
         private static readonly string[] StrictLocalWakeWordAliases =
@@ -744,21 +759,34 @@ namespace DesktopAI
             deviceName = null;
             warning = null;
 
-            if (Microphone.devices == null || Microphone.devices.Length == 0)
+            string[] availableDevices = GetAvailableMicrophoneDevicesSafe();
+            if (availableDevices.Length == 0)
             {
-                warning = "No microphone found for wake-word listening";
-                return false;
+                string recoveryDetails = string.Empty;
+                bool recoveredOutput = RuntimeAudioRecovery.TryRecoverOutputDevice("[WakeWord]", out recoveryDetails);
+                if (recoveredOutput)
+                {
+                    availableDevices = GetAvailableMicrophoneDevicesSafe();
+                }
+
+                if (availableDevices.Length == 0)
+                {
+                    warning = string.IsNullOrWhiteSpace(recoveryDetails)
+                        ? "No microphone found for wake-word listening"
+                        : $"No microphone found for wake-word listening. {recoveryDetails}";
+                    return false;
+                }
             }
 
-            deviceName = ResolveMicrophoneDevice();
+            deviceName = ResolveMicrophoneDevice(availableDevices);
             if (!string.IsNullOrWhiteSpace(deviceName))
             {
                 return true;
             }
 
-            if (Microphone.devices.Length > 0)
+            if (availableDevices.Length > 0)
             {
-                deviceName = Microphone.devices[0];
+                deviceName = availableDevices[0];
                 return true;
             }
 
@@ -1025,9 +1053,23 @@ namespace DesktopAI
                             if (attemptClip == null)
                             {
                                 string recoveryDetails = string.Empty;
-                                bool recoveredOutput = RuntimeAudioRecovery.TryRecoverOutputDevice("[WakeWord]", out recoveryDetails);
                                 int recoveryMicrophoneDeviceCount = RuntimeAudioRecovery.GetAvailableMicrophoneDeviceCount();
-                                if (recoveredOutput || RuntimeAudioRecovery.IsOutputDeviceInitializationFailure(recoveryDetails))
+                                bool shouldAttemptOutputRecovery =
+                                    ShouldAttemptOutputRecoveryAfterMonitoringStartFailure(recoveryMicrophoneDeviceCount);
+                                bool recoveredOutput = false;
+                                if (shouldAttemptOutputRecovery)
+                                {
+                                    recoveredOutput =
+                                        RuntimeAudioRecovery.TryRecoverOutputDevice("[WakeWord]", out recoveryDetails);
+                                    recoveryMicrophoneDeviceCount = RuntimeAudioRecovery.GetAvailableMicrophoneDeviceCount();
+                                }
+                                else
+                                {
+                                    recoveryDetails =
+                                        $"Microphone enumeration is currently unavailable. {RuntimeAudioRecovery.DescribeAudioState()}";
+                                }
+
+                                if (recoveredOutput || recoveryMicrophoneDeviceCount <= 0 || RuntimeAudioRecovery.IsOutputDeviceInitializationFailure(recoveryDetails))
                                 {
                                     bool canTryAdditionalDevicesAfterRecovery =
                                         CanTryAdditionalMonitoringDevicesAfterOutputRecovery(
@@ -1102,29 +1144,47 @@ namespace DesktopAI
                         catch (Exception exception)
                         {
                             string recoveryDetails = string.Empty;
-                            bool recoveredOutput =
-                                RuntimeAudioRecovery.IsOutputDeviceInitializationFailure(exception) &&
-                                RuntimeAudioRecovery.TryRecoverOutputDevice("[WakeWord]", out recoveryDetails);
                             int recoveryMicrophoneDeviceCount = RuntimeAudioRecovery.GetAvailableMicrophoneDeviceCount();
-
-                            if (RuntimeAudioRecovery.IsOutputDeviceInitializationFailure(exception))
+                            bool outputDeviceInitializationFailure =
+                                RuntimeAudioRecovery.IsOutputDeviceInitializationFailure(exception);
+                            bool shouldAttemptOutputRecovery =
+                                outputDeviceInitializationFailure &&
+                                ShouldAttemptOutputRecoveryAfterMonitoringStartFailure(recoveryMicrophoneDeviceCount);
+                            bool recoveredOutput = false;
+                            if (shouldAttemptOutputRecovery)
                             {
-                                ArmMonitoringOutputRecoveryCooldown(recoveredOutput, recoveredOutput ? recoveryDetails : exception.Message);
+                                recoveredOutput = RuntimeAudioRecovery.TryRecoverOutputDevice("[WakeWord]", out recoveryDetails);
+                                recoveryMicrophoneDeviceCount = RuntimeAudioRecovery.GetAvailableMicrophoneDeviceCount();
+                            }
+                            else if (outputDeviceInitializationFailure && recoveryMicrophoneDeviceCount <= 0)
+                            {
+                                recoveryDetails =
+                                    $"Microphone enumeration is currently unavailable. {RuntimeAudioRecovery.DescribeAudioState()}";
+                            }
+                            bool waitingForMicrophoneEnumeration =
+                                outputDeviceInitializationFailure && recoveryMicrophoneDeviceCount <= 0;
+
+                            if (outputDeviceInitializationFailure)
+                            {
+                                string recoverySummary = recoveredOutput || waitingForMicrophoneEnumeration
+                                    ? recoveryDetails
+                                    : exception.Message;
+                                ArmMonitoringOutputRecoveryCooldown(recoveredOutput, recoverySummary);
                                 BlockMonitoringDevice(candidateDeviceName, $"output recovery exception at {sampleRate}Hz: {exception.Message}");
                             }
 
-                            if (!RuntimeAudioRecovery.IsOutputDeviceInitializationFailure(exception))
+                            if (!outputDeviceInitializationFailure)
                             {
                                 BlockMonitoringDevice(candidateDeviceName, exception.Message);
                             }
                             Debug.LogWarning(
                                 $"[WakeWord] Continuous microphone start failed. Device={candidateDeviceName}, sampleRate={sampleRate}Hz. {exception.Message}" +
-                                (recoveredOutput
+                                ((recoveredOutput || waitingForMicrophoneEnumeration)
                                     ? (CanTryAdditionalMonitoringDevicesAfterOutputRecovery(
                                             hasAdditionalDeviceCandidates,
                                             recoveryMicrophoneDeviceCount)
                                         ? $" Trying the next available microphone after Unity audio recovery. {recoveryDetails}"
-                                        : $" Waiting for Unity audio recovery before the next monitoring attempt. {recoveryDetails}")
+                                        : $" Waiting for microphone recovery before the next monitoring attempt. {recoveryDetails}")
                                     : string.Empty));
                             if (attemptClip != null)
                             {
@@ -1136,7 +1196,7 @@ namespace DesktopAI
                                 monitoringRestartNotBefore,
                                 Time.unscaledTime + MonitoringRestartSettleSeconds);
 
-                            if (recoveredOutput)
+                            if (recoveredOutput || waitingForMicrophoneEnumeration)
                             {
                                 if (CanTryAdditionalMonitoringDevicesAfterOutputRecovery(
                                         hasAdditionalDeviceCandidates,
@@ -1219,34 +1279,10 @@ namespace DesktopAI
 
         private string[] EnumerateMonitoringStartDeviceCandidates(string preferredDeviceName)
         {
-            List<string> orderedDevices = new List<string>();
-
-            if (backendClient != null)
-            {
-                orderedDevices.Add(backendClient.CurrentMicrophoneDeviceName);
-            }
-
-            if (!string.IsNullOrWhiteSpace(preferredDeviceName))
-            {
-                orderedDevices.Add(preferredDeviceName);
-            }
-
-            if (Microphone.devices != null)
-            {
-                for (int index = 0; index < Microphone.devices.Length; index++)
-                {
-                    string deviceName = Microphone.devices[index];
-                    if (!string.IsNullOrWhiteSpace(deviceName))
-                    {
-                        orderedDevices.Add(deviceName);
-                    }
-                }
-            }
-
-            string[] distinctDevices = orderedDevices
-                .Where(device => !string.IsNullOrWhiteSpace(device))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToArray();
+            string[] distinctDevices = BuildMonitoringStartDeviceCandidates(
+                backendClient != null ? backendClient.CurrentMicrophoneDeviceName : null,
+                preferredDeviceName,
+                GetAvailableMicrophoneDevicesSafe());
 
             if (distinctDevices.Length == 0)
             {
@@ -1269,6 +1305,60 @@ namespace DesktopAI
             }
 
             return readyDevices.Count > 0 ? readyDevices.ToArray() : blockedDevices.ToArray();
+        }
+
+        private static string[] BuildMonitoringStartDeviceCandidates(
+            string backendDeviceName,
+            string preferredDeviceName,
+            string[] availableDevices)
+        {
+            if (availableDevices == null || availableDevices.Length == 0)
+            {
+                return Array.Empty<string>();
+            }
+
+            List<string> orderedDevices = new List<string>();
+
+            void AddCandidate(string deviceName)
+            {
+                string matchedDevice = FindEnumeratedMicrophoneDevice(deviceName, availableDevices);
+                if (!string.IsNullOrWhiteSpace(matchedDevice) &&
+                    !orderedDevices.Any(existing => string.Equals(existing, matchedDevice, StringComparison.OrdinalIgnoreCase)))
+                {
+                    orderedDevices.Add(matchedDevice);
+                }
+            }
+
+            AddCandidate(backendDeviceName);
+            AddCandidate(preferredDeviceName);
+
+            for (int index = 0; index < availableDevices.Length; index++)
+            {
+                AddCandidate(availableDevices[index]);
+            }
+
+            return orderedDevices.ToArray();
+        }
+
+        private static string FindEnumeratedMicrophoneDevice(string deviceName, string[] devices)
+        {
+            if (string.IsNullOrWhiteSpace(deviceName) || devices == null || devices.Length == 0)
+            {
+                return null;
+            }
+
+            string normalizedTarget = deviceName.Trim();
+            for (int index = 0; index < devices.Length; index++)
+            {
+                string candidate = devices[index];
+                if (!string.IsNullOrWhiteSpace(candidate) &&
+                    string.Equals(candidate.Trim(), normalizedTarget, StringComparison.OrdinalIgnoreCase))
+                {
+                    return candidate;
+                }
+            }
+
+            return null;
         }
 
         private float[] ReadMonitoringMonoSamples(int sampleFrames, int absoluteEndSample)
@@ -2334,7 +2424,6 @@ namespace DesktopAI
 
             if (LooksLikeWakeOnlyTranscriptWithMinorNoise(transcript))
             {
-                transcript = ResolveCanonicalWakeTranscript();
                 commandText = null;
             }
             else
@@ -3217,12 +3306,16 @@ namespace DesktopAI
             return merged.ToArray();
         }
 
-        private string ResolveMicrophoneDevice()
+        private string ResolveMicrophoneDevice(string[] availableDevices = null)
         {
+            string[] devices = availableDevices ?? GetAvailableMicrophoneDevicesSafe();
+
             if (backendClient != null)
             {
                 string activeDevice = backendClient.CurrentMicrophoneDeviceName;
-                if (!string.IsNullOrWhiteSpace(activeDevice) && !IsMonitoringDeviceBlocked(activeDevice))
+                if (!string.IsNullOrWhiteSpace(activeDevice) &&
+                    !IsMonitoringDeviceBlocked(activeDevice) &&
+                    HasMicrophoneDevice(activeDevice, devices))
                 {
                     return activeDevice;
                 }
@@ -3230,20 +3323,22 @@ namespace DesktopAI
                 if (backendClient.HasPreferredMicrophoneSelection)
                 {
                     string preferredDevice = backendClient.PreferredMicrophoneDeviceName;
-                    if (!string.IsNullOrWhiteSpace(preferredDevice) && !IsMonitoringDeviceBlocked(preferredDevice))
+                    if (!string.IsNullOrWhiteSpace(preferredDevice) &&
+                        !IsMonitoringDeviceBlocked(preferredDevice) &&
+                        HasMicrophoneDevice(preferredDevice, devices))
                     {
                         return preferredDevice;
                     }
                 }
             }
 
-            if (Microphone.devices == null || Microphone.devices.Length == 0)
+            if (devices.Length == 0)
             {
                 return null;
             }
 
             string fallbackDevice = null;
-            foreach (string device in OrderMonitoringDevicesByPriority(Microphone.devices))
+            foreach (string device in OrderMonitoringDevicesByPriority(devices))
             {
                 if (string.IsNullOrWhiteSpace(device))
                 {
@@ -3258,6 +3353,39 @@ namespace DesktopAI
             }
 
             return fallbackDevice;
+        }
+
+        private static string[] GetAvailableMicrophoneDevicesSafe()
+        {
+            try
+            {
+                return Microphone.devices ?? Array.Empty<string>();
+            }
+            catch
+            {
+                return Array.Empty<string>();
+            }
+        }
+
+        private static bool HasMicrophoneDevice(string deviceName, string[] devices)
+        {
+            if (string.IsNullOrWhiteSpace(deviceName) || devices == null || devices.Length == 0)
+            {
+                return false;
+            }
+
+            string normalizedTarget = deviceName.Trim();
+            for (int index = 0; index < devices.Length; index++)
+            {
+                string candidate = devices[index];
+                if (!string.IsNullOrWhiteSpace(candidate) &&
+                    string.Equals(candidate.Trim(), normalizedTarget, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         private IEnumerable<string> OrderMonitoringDevicesByPriority(IEnumerable<string> devices)
@@ -3328,6 +3456,11 @@ namespace DesktopAI
             int availableMicrophoneDeviceCount)
         {
             return hasAdditionalDeviceCandidates && availableMicrophoneDeviceCount > 0;
+        }
+
+        private static bool ShouldAttemptOutputRecoveryAfterMonitoringStartFailure(int availableMicrophoneDeviceCount)
+        {
+            return availableMicrophoneDeviceCount > 0;
         }
 
         private static bool ContainsAny(string text, params string[] fragments)
@@ -3731,8 +3864,8 @@ namespace DesktopAI
                 }
             }
 
-            string[] strictWakeWords = EnumerateCorePreferredShortWakeWords()
-                .Where(value => !string.IsNullOrWhiteSpace(value) && value.Trim().Length <= 2)
+            string[] strictWakeWords = EnumerateStrictLocalWakeWords()
+                .Where(value => !string.IsNullOrWhiteSpace(value) && value.Trim().Length <= 6)
                 .ToArray();
 
             foreach (string wake in strictWakeWords)
@@ -3740,10 +3873,31 @@ namespace DesktopAI
                 string normalizedWake = wake.Trim();
                 AddPhrase(normalizedWake);
 
+                if (normalizedWake.Length > 2)
+                {
+                    continue;
+                }
+
                 for (int suffixIndex = 0; suffixIndex < LocalKeywordRecognizerShortPhraseSuffixes.Length; suffixIndex++)
                 {
                     AddPhrase($"{normalizedWake}{LocalKeywordRecognizerShortPhraseSuffixes[suffixIndex]}");
                 }
+
+                for (int leadInIndex = 0; leadInIndex < LocalKeywordRecognizerLeadInPhrases.Length; leadInIndex++)
+                {
+                    AddPhrase($"{LocalKeywordRecognizerLeadInPhrases[leadInIndex]}{normalizedWake}");
+                }
+            }
+
+            for (int aliasIndex = 0; aliasIndex < RemoteTranscriptWakeWordAliases.Length; aliasIndex++)
+            {
+                string normalizedAlias = RemoteTranscriptWakeWordAliases[aliasIndex]?.Trim();
+                if (string.IsNullOrWhiteSpace(normalizedAlias) || normalizedAlias.Length > 2)
+                {
+                    continue;
+                }
+
+                AddPhrase(normalizedAlias);
             }
 
             if (phrases.Count == 0)
@@ -3752,7 +3906,10 @@ namespace DesktopAI
                 AddPhrase("爱莉");
             }
 
-            return phrases.ToArray();
+            return phrases
+                .OrderBy(value => value.Length)
+                .ThenBy(value => value, StringComparer.Ordinal)
+                .ToArray();
         }
 
         private IEnumerable<string> EnumerateCorePreferredShortWakeWords()
@@ -4006,6 +4163,157 @@ namespace DesktopAI
 
             float peakToRmsRatio = peak / Mathf.Max(rms, 0.0001f);
             return peakToRmsRatio >= AdaptiveLowLevelShortLocalKeywordSpeechLikeMinPeakToRmsRatio;
+        }
+
+        private bool HasReliableNearFieldShortLocalKeywordSignature(
+            float[] samples,
+            float rms,
+            float peak,
+            float activeSilenceThreshold)
+        {
+            if (samples == null || samples.Length == 0 || monitoringSampleRate <= 0)
+            {
+                return false;
+            }
+
+            float requiredRms = Mathf.Max(
+                activeSilenceThreshold * 1.32f,
+                ExactShortLocalKeywordNearFieldSignatureMinRms);
+            float requiredPeak = Mathf.Max(
+                activeSilenceThreshold * 6.4f,
+                ExactShortLocalKeywordNearFieldSignatureMinPeak);
+            if (rms < requiredRms || peak < requiredPeak)
+            {
+                return false;
+            }
+
+            float peakToRmsRatio = peak / Mathf.Max(rms, 0.0001f);
+            if (peakToRmsRatio < ExactShortLocalKeywordNearFieldSignatureMinPeakToRmsRatio)
+            {
+                return false;
+            }
+
+            if (!HasDominantNearFieldWakeEnvelope(samples, monitoringSampleRate, activeSilenceThreshold))
+            {
+                return false;
+            }
+
+            bool hasCompactSpeechContent = HasSubstantialSpeechContentForRemoteWakeRecognition(
+                samples,
+                monitoringSampleRate,
+                activeSilenceThreshold,
+                ExactShortLocalKeywordFocusedNearFieldCompactMinActiveFrameCount,
+                ExactShortLocalKeywordFocusedNearFieldCompactMinActiveFrameFraction);
+            return hasCompactSpeechContent ||
+                   HasFrontHeavySpeechProfileForShortWake(samples, monitoringSampleRate, activeSilenceThreshold);
+        }
+
+        private static bool HasDominantNearFieldWakeEnvelope(
+            float[] samples,
+            int sampleRate,
+            float activeSilenceThreshold)
+        {
+            if (samples == null || samples.Length == 0 || sampleRate <= 0)
+            {
+                return false;
+            }
+
+            int frameSize = Mathf.Max(128, Mathf.RoundToInt(sampleRate * 0.02f));
+            int hopSize = Mathf.Max(64, Mathf.RoundToInt(sampleRate * 0.01f));
+            if (samples.Length < frameSize * 4)
+            {
+                return false;
+            }
+
+            List<float> frameRms = new List<float>();
+            for (int start = 0; start <= samples.Length - frameSize; start += hopSize)
+            {
+                double sum = 0d;
+                for (int index = 0; index < frameSize; index++)
+                {
+                    float sample = samples[start + index];
+                    sum += sample * sample;
+                }
+
+                frameRms.Add(Mathf.Sqrt((float)(sum / frameSize)));
+            }
+
+            if (frameRms.Count < 5)
+            {
+                return false;
+            }
+
+            List<float> sortedFrameRms = frameRms.OrderBy(value => value).ToList();
+            float peakFrameRms = frameRms.Max();
+            float lowerQuartileRms = sortedFrameRms[Mathf.Clamp(
+                Mathf.RoundToInt((sortedFrameRms.Count - 1) * 0.25f),
+                0,
+                sortedFrameRms.Count - 1)];
+            float activeFrameThreshold = Mathf.Max(
+                activeSilenceThreshold * 1.12f,
+                peakFrameRms * 0.28f,
+                0.00135f);
+
+            List<int> activeFrameIndices = new List<int>();
+            List<float> activeFrameEnergy = new List<float>();
+            for (int index = 0; index < frameRms.Count; index++)
+            {
+                if (frameRms[index] >= activeFrameThreshold)
+                {
+                    activeFrameIndices.Add(index);
+                    activeFrameEnergy.Add(frameRms[index]);
+                }
+            }
+
+            if (activeFrameIndices.Count < ExactShortLocalKeywordFocusedNearFieldCompactMinActiveFrameCount)
+            {
+                return false;
+            }
+
+            float activeFrameFraction = activeFrameIndices.Count / (float)frameRms.Count;
+            if (activeFrameFraction > ExactShortLocalKeywordNearFieldSignatureMaxActiveFrameFraction)
+            {
+                return false;
+            }
+
+            int firstActiveFrame = activeFrameIndices[0];
+            int lastActiveFrame = activeFrameIndices[activeFrameIndices.Count - 1];
+            float activeSpanFraction = (lastActiveFrame - firstActiveFrame + 1) / (float)frameRms.Count;
+            if (activeSpanFraction > ExactShortLocalKeywordNearFieldSignatureMaxActiveSpanFraction)
+            {
+                return false;
+            }
+
+            float burstRatio = peakFrameRms / Mathf.Max(
+                lowerQuartileRms,
+                activeSilenceThreshold * 0.75f,
+                0.00085f);
+            if (burstRatio < ExactShortLocalKeywordNearFieldSignatureMinBurstRatio)
+            {
+                return false;
+            }
+
+            float totalActiveEnergy = 0f;
+            for (int index = 0; index < activeFrameEnergy.Count; index++)
+            {
+                totalActiveEnergy += activeFrameEnergy[index];
+            }
+
+            if (totalActiveEnergy <= 0f)
+            {
+                return false;
+            }
+
+            activeFrameEnergy.Sort((left, right) => right.CompareTo(left));
+            float topFrameEnergy = 0f;
+            int topFrameCount = Mathf.Min(3, activeFrameEnergy.Count);
+            for (int index = 0; index < topFrameCount; index++)
+            {
+                topFrameEnergy += activeFrameEnergy[index];
+            }
+
+            return topFrameEnergy / totalActiveEnergy >=
+                   ExactShortLocalKeywordNearFieldSignatureMinTopFrameEnergyFraction;
         }
 
         private bool HasFrontHeavySpeechProfileForShortWake(float[] samples, int sampleRate, float activeSilenceThreshold)
@@ -5002,6 +5310,46 @@ namespace DesktopAI
                         requiredRms,
                         requiredPeak,
                         isReplyBargeIn);
+                bool acceptedShortKeywordRescue =
+                    allowRelaxedShortKeyword ||
+                    allowNearThresholdShortKeyword ||
+                    allowStrongLevelShortKeyword ||
+                    allowAdaptiveLowLevelShortKeyword ||
+                    allowUltraLowCloseTalkShortKeyword ||
+                    allowTunedCloseTalkShortKeyword ||
+                    allowFocusedNearFieldShortKeyword ||
+                    allowReplyBargeInShortKeyword ||
+                    allowPostWakeRepeatShortKeyword ||
+                    allowEarbudShortKeyword ||
+                    allowFlatAmbientRescueShortKeyword ||
+                    allowBorderlineCloseTalkShortKeyword;
+                if (acceptedShortKeywordRescue &&
+                    !HasReliableNearFieldShortLocalKeywordSignature(
+                        recentSamples,
+                        recentRms,
+                        recentPeak,
+                        activeSilenceThreshold))
+                {
+                    allowRelaxedShortKeyword = false;
+                    allowNearThresholdShortKeyword = false;
+                    allowStrongLevelShortKeyword = false;
+                    allowAdaptiveLowLevelShortKeyword = false;
+                    allowUltraLowCloseTalkShortKeyword = false;
+                    allowTunedCloseTalkShortKeyword = false;
+                    allowFocusedNearFieldShortKeyword = false;
+                    allowReplyBargeInShortKeyword = false;
+                    allowPostWakeRepeatShortKeyword = false;
+                    allowEarbudShortKeyword = false;
+                    allowFlatAmbientRescueShortKeyword = false;
+                    allowBorderlineCloseTalkShortKeyword = false;
+
+                    if (Application.isEditor || Debug.isDebugBuild)
+                    {
+                        Debug.Log(
+                            $"[WakeWord] Rejected rescued short local keyword because audio lacked a near-field wake signature. Phrase={transcript}, device={activeMicrophoneDevice}, rms={recentRms:F4}, peak={recentPeak:F4}, peakToRms={recentPeakToRmsRatio:F2}");
+                    }
+                }
+
                 if (allowRelaxedShortKeyword)
                 {
                     if (Application.isEditor || Debug.isDebugBuild)
@@ -5119,8 +5467,52 @@ namespace DesktopAI
             bool passedStrictLocalKeywordLevelGate =
                 recentRms >= requiredRms &&
                 recentPeak >= requiredPeak;
+            bool exactShortStrictLocalKeyword = IsExactShortStrictLocalKeyword(transcript);
+            bool hasAnyShortKeywordAcceptancePath =
+                passedStrictLocalKeywordLevelGate ||
+                allowRelaxedShortKeyword ||
+                allowNearThresholdShortKeyword ||
+                allowStrongLevelShortKeyword ||
+                allowAdaptiveLowLevelShortKeyword ||
+                allowUltraLowCloseTalkShortKeyword ||
+                allowTunedCloseTalkShortKeyword ||
+                allowFocusedNearFieldShortKeyword ||
+                allowReplyBargeInShortKeyword ||
+                allowPostWakeRepeatShortKeyword ||
+                allowEarbudShortKeyword ||
+                allowFlatAmbientRescueShortKeyword ||
+                allowBorderlineCloseTalkShortKeyword;
+            if (exactShortStrictLocalKeyword &&
+                hasAnyShortKeywordAcceptancePath &&
+                !HasReliableNearFieldShortLocalKeywordSignature(
+                    recentSamples,
+                    recentRms,
+                    recentPeak,
+                    activeSilenceThreshold))
+            {
+                passedStrictLocalKeywordLevelGate = false;
+                allowRelaxedShortKeyword = false;
+                allowNearThresholdShortKeyword = false;
+                allowStrongLevelShortKeyword = false;
+                allowAdaptiveLowLevelShortKeyword = false;
+                allowUltraLowCloseTalkShortKeyword = false;
+                allowTunedCloseTalkShortKeyword = false;
+                allowFocusedNearFieldShortKeyword = false;
+                allowReplyBargeInShortKeyword = false;
+                allowPostWakeRepeatShortKeyword = false;
+                allowEarbudShortKeyword = false;
+                allowFlatAmbientRescueShortKeyword = false;
+                allowBorderlineCloseTalkShortKeyword = false;
+
+                if (Application.isEditor || Debug.isDebugBuild)
+                {
+                    Debug.Log(
+                        $"[WakeWord] Rejected exact short local keyword because audio lacked a near-field wake signature. Phrase={transcript}, device={activeMicrophoneDevice}, rms={recentRms:F4}, peak={recentPeak:F4}, peakToRms={recentPeakToRmsRatio:F2}, strictGate={recentRms >= requiredRms && recentPeak >= requiredPeak}");
+                }
+            }
+
             bool acceptedShortKeywordBypass =
-                IsExactShortStrictLocalKeyword(transcript) &&
+                exactShortStrictLocalKeyword &&
                 (passedStrictLocalKeywordLevelGate ||
                  allowRelaxedShortKeyword ||
                  allowNearThresholdShortKeyword ||

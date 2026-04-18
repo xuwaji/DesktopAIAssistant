@@ -1,6 +1,8 @@
+using System;
 using System.Reflection;
 using DesktopAI;
 using NUnit.Framework;
+using UnityEngine;
 
 namespace DesktopAI.Tests.Editor
 {
@@ -24,6 +26,178 @@ namespace DesktopAI.Tests.Editor
 
             Assert.NotNull(method, $"Expected MainSceneController.{name} to exist.");
             return method;
+        }
+
+        private static object CreateConversationTurnRequest(int displayId, string command = "测试命令")
+        {
+            Type turnType = typeof(MainSceneController).GetNestedType(
+                "ConversationTurnRequest",
+                BindingFlags.NonPublic);
+            Assert.NotNull(turnType, "Expected MainSceneController.ConversationTurnRequest to exist.");
+
+            ConstructorInfo constructor = turnType.GetConstructor(
+                BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance,
+                binder: null,
+                new[]
+                {
+                    typeof(int),
+                    typeof(string),
+                    typeof(string),
+                    typeof(int),
+                    typeof(string),
+                    typeof(string),
+                },
+                modifiers: null);
+            Assert.NotNull(constructor, "Expected ConversationTurnRequest constructor to exist.");
+
+            return constructor.Invoke(
+                new object[]
+                {
+                    displayId,
+                    command,
+                    "thread-test",
+                    1,
+                    "typed",
+                    command,
+                });
+        }
+
+        private static MethodInfo GetRequiredInstanceMethod(string name)
+        {
+            MethodInfo method = typeof(WakeWordListener).GetMethod(
+                name,
+                BindingFlags.NonPublic | BindingFlags.Instance);
+
+            Assert.NotNull(method, $"Expected WakeWordListener.{name} to exist.");
+            return method;
+        }
+
+        private static void SetPrivateField(object target, string name, object value)
+        {
+            FieldInfo field = typeof(WakeWordListener).GetField(
+                name,
+                BindingFlags.NonPublic | BindingFlags.Instance);
+
+            Assert.NotNull(field, $"Expected WakeWordListener.{name} field to exist.");
+            field.SetValue(target, value);
+        }
+
+        private static float ComputeRms(float[] samples)
+        {
+            double sum = 0d;
+            for (int index = 0; index < samples.Length; index++)
+            {
+                float sample = samples[index];
+                sum += sample * sample;
+            }
+
+            return Mathf.Sqrt((float)(sum / Mathf.Max(1, samples.Length)));
+        }
+
+        private static float ComputePeak(float[] samples)
+        {
+            float peak = 0f;
+            for (int index = 0; index < samples.Length; index++)
+            {
+                peak = Mathf.Max(peak, Mathf.Abs(samples[index]));
+            }
+
+            return peak;
+        }
+
+        private static float[] BuildFocusedNearFieldWakeSamples(int sampleRate)
+        {
+            int sampleCount = Mathf.RoundToInt(sampleRate * 0.52f);
+            float[] samples = new float[sampleCount];
+
+            AddWindowedBurst(samples, sampleRate, 0.065f, 0.085f, 0.34f, 185f, 520f);
+            AddWindowedBurst(samples, sampleRate, 0.175f, 0.105f, 0.29f, 235f, 660f);
+            AddLowRoomNoise(samples, sampleRate, 0.0022f);
+            return ClampSamples(samples);
+        }
+
+        private static float[] BuildDiffuseFarFieldWakeSamples(int sampleRate)
+        {
+            int sampleCount = Mathf.RoundToInt(sampleRate * 0.52f);
+            float[] samples = new float[sampleCount];
+
+            float[] burstStarts =
+            {
+                0.03f,
+                0.09f,
+                0.15f,
+                0.22f,
+                0.29f,
+                0.36f,
+            };
+
+            for (int index = 0; index < burstStarts.Length; index++)
+            {
+                float amplitude = index % 2 == 0 ? 0.12f : 0.105f;
+                AddWindowedBurst(samples, sampleRate, burstStarts[index], 0.08f, amplitude, 175f, 430f);
+            }
+
+            AddDelayedCopy(samples, sampleRate, 0.03f, 0.48f);
+            AddDelayedCopy(samples, sampleRate, 0.058f, 0.24f);
+            AddLowRoomNoise(samples, sampleRate, 0.0035f);
+            return ClampSamples(samples);
+        }
+
+        private static void AddWindowedBurst(
+            float[] samples,
+            int sampleRate,
+            float startSeconds,
+            float durationSeconds,
+            float amplitude,
+            float baseFrequency,
+            float harmonicFrequency)
+        {
+            int startSample = Mathf.Clamp(Mathf.RoundToInt(startSeconds * sampleRate), 0, samples.Length - 1);
+            int burstSampleCount = Mathf.Clamp(
+                Mathf.RoundToInt(durationSeconds * sampleRate),
+                1,
+                samples.Length - startSample);
+
+            for (int index = 0; index < burstSampleCount; index++)
+            {
+                float normalized = burstSampleCount <= 1 ? 1f : index / (burstSampleCount - 1f);
+                float envelope = 0.5f - (0.5f * Mathf.Cos(normalized * Mathf.PI));
+                float time = (startSample + index) / (float)sampleRate;
+                float voiced = (0.72f * Mathf.Sin(time * baseFrequency * Mathf.PI * 2f)) +
+                               (0.28f * Mathf.Sin(time * harmonicFrequency * Mathf.PI * 2f));
+                float breath = 0.16f * Mathf.Sin(time * 71f * Mathf.PI * 2f);
+                samples[startSample + index] += amplitude * envelope * (voiced + breath);
+            }
+        }
+
+        private static void AddDelayedCopy(float[] samples, int sampleRate, float delaySeconds, float gain)
+        {
+            int delaySamples = Mathf.Max(1, Mathf.RoundToInt(delaySeconds * sampleRate));
+            for (int index = samples.Length - 1; index >= delaySamples; index--)
+            {
+                samples[index] += samples[index - delaySamples] * gain;
+            }
+        }
+
+        private static void AddLowRoomNoise(float[] samples, int sampleRate, float amplitude)
+        {
+            for (int index = 0; index < samples.Length; index++)
+            {
+                float time = index / (float)sampleRate;
+                samples[index] += amplitude *
+                                  (0.62f * Mathf.Sin(time * 37f * Mathf.PI * 2f) +
+                                   0.38f * Mathf.Sin((time * 83f * Mathf.PI * 2f) + 0.8f));
+            }
+        }
+
+        private static float[] ClampSamples(float[] samples)
+        {
+            for (int index = 0; index < samples.Length; index++)
+            {
+                samples[index] = Mathf.Clamp(samples[index], -1f, 1f);
+            }
+
+            return samples;
         }
 
         [Test]
@@ -50,6 +224,49 @@ namespace DesktopAI.Tests.Editor
         }
 
         [Test]
+        public void OutputRecovery_PreflightSkipsReset_WhenNoMicrophonesAreEnumerated()
+        {
+            MethodInfo method = GetRequiredMethod("ShouldAttemptOutputRecoveryAfterMonitoringStartFailure");
+
+            Assert.False((bool)method.Invoke(null, new object[] { 0 }));
+            Assert.True((bool)method.Invoke(null, new object[] { 1 }));
+            Assert.True((bool)method.Invoke(null, new object[] { 3 }));
+        }
+
+        [Test]
+        public void MonitoringDeviceLookup_MatchesIgnoringCaseAndWhitespace()
+        {
+            MethodInfo method = GetRequiredMethod("HasMicrophoneDevice");
+
+            string[] devices =
+            {
+                "  麦克风阵列 (Realtek(R) Audio)  ",
+                "USB Mic",
+            };
+
+            Assert.True((bool)method.Invoke(null, new object[] { "麦克风阵列 (REALTEK(R) AUDIO)", devices }));
+            Assert.True((bool)method.Invoke(null, new object[] { "usb mic", devices }));
+            Assert.False((bool)method.Invoke(null, new object[] { "Missing Mic", devices }));
+        }
+
+        [Test]
+        public void MonitoringStartCandidates_DropStaleDeviceNamesWhenEnumerationIsEmpty()
+        {
+            MethodInfo method = GetRequiredMethod("BuildMonitoringStartDeviceCandidates");
+
+            string[] candidates = (string[])method.Invoke(
+                null,
+                new object[]
+                {
+                    "麦克风阵列 (Realtek(R) Audio)",
+                    "麦克风阵列 (Realtek(R) Audio)",
+                    new string[0],
+                });
+
+            Assert.IsEmpty(candidates);
+        }
+
+        [Test]
         public void TypedTurns_SuspendWakeWordListeningDuringPlayback()
         {
             MethodInfo method = GetRequiredMainSceneControllerMethod("ShouldSuspendWakeWordListeningForInputSource");
@@ -58,6 +275,124 @@ namespace DesktopAI.Tests.Editor
             Assert.True((bool)method.Invoke(null, new object[] { "Typed" }));
             Assert.False((bool)method.Invoke(null, new object[] { "voice" }));
             Assert.False((bool)method.Invoke(null, new object[] { null }));
+        }
+
+        [Test]
+        public void ConversationTurns_DoNotInjectOrdinalCompletionPrefixIntoSpeech()
+        {
+            MethodInfo method = GetRequiredMainSceneControllerMethod("BuildConversationTurnSpeechPrefix");
+            object turn = CreateConversationTurnRequest(1, "打开浏览器");
+
+            Assert.AreEqual(string.Empty, (string)method.Invoke(null, new[] { turn }));
+        }
+
+        [Test]
+        public void SpeechPresentation_ComputesWakeWordSuspendWindowFromDuration()
+        {
+            MethodInfo method = GetRequiredMainSceneControllerMethod("GetWakeWordListeningSuspendSecondsForPresentation");
+
+            Assert.AreEqual(1.8f, (float)method.Invoke(null, new object[] { 0f }));
+            Assert.AreEqual(1.8f, (float)method.Invoke(null, new object[] { 0.4f }));
+            Assert.AreEqual(3.3f, (float)method.Invoke(null, new object[] { 2.5f }));
+            Assert.AreEqual(30f, (float)method.Invoke(null, new object[] { 60f }));
+        }
+
+        [Test]
+        public void LocalKeywordRecognizerPhrases_ContainCoreVariantsAndLongName()
+        {
+            MethodInfo method = typeof(WakeWordListener).GetMethod(
+                "BuildLocalKeywordRecognizerPhrases",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            Assert.NotNull(method, "Expected WakeWordListener.BuildLocalKeywordRecognizerPhrases to exist.");
+
+            GameObject gameObject = new GameObject("WakeWordListenerEditorTests");
+            try
+            {
+                WakeWordListener listener = gameObject.AddComponent<WakeWordListener>();
+                string[] phrases = (string[])method.Invoke(listener, null);
+
+                CollectionAssert.Contains(phrases, "爱莉");
+                CollectionAssert.Contains(phrases, "艾莉");
+                CollectionAssert.Contains(phrases, "爱莉希雅");
+                Assert.GreaterOrEqual(phrases.Length, 16);
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(gameObject);
+            }
+        }
+
+        [Test]
+        public void NearFieldShortLocalKeywordSignature_AcceptsFocusedCloseTalkWake()
+        {
+            MethodInfo method = GetRequiredInstanceMethod("HasReliableNearFieldShortLocalKeywordSignature");
+            GameObject gameObject = new GameObject("WakeWordListenerNearFieldAcceptTests");
+            try
+            {
+                const int sampleRate = 16000;
+                const float activeSilenceThreshold = 0.0019f;
+                WakeWordListener listener = gameObject.AddComponent<WakeWordListener>();
+                SetPrivateField(listener, "monitoringSampleRate", sampleRate);
+                SetPrivateField(listener, "silenceThreshold", activeSilenceThreshold);
+
+                float[] samples = BuildFocusedNearFieldWakeSamples(sampleRate);
+                float rms = ComputeRms(samples);
+                float peak = ComputePeak(samples);
+
+                Assert.True((bool)method.Invoke(listener, new object[] { samples, rms, peak, activeSilenceThreshold }));
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(gameObject);
+            }
+        }
+
+        [Test]
+        public void NearFieldShortLocalKeywordSignature_RejectsDiffuseFarFieldSpeech()
+        {
+            MethodInfo method = GetRequiredInstanceMethod("HasReliableNearFieldShortLocalKeywordSignature");
+            GameObject gameObject = new GameObject("WakeWordListenerNearFieldRejectTests");
+            try
+            {
+                const int sampleRate = 16000;
+                const float activeSilenceThreshold = 0.0019f;
+                WakeWordListener listener = gameObject.AddComponent<WakeWordListener>();
+                SetPrivateField(listener, "monitoringSampleRate", sampleRate);
+                SetPrivateField(listener, "silenceThreshold", activeSilenceThreshold);
+
+                float[] samples = BuildDiffuseFarFieldWakeSamples(sampleRate);
+                float rms = ComputeRms(samples);
+                float peak = ComputePeak(samples);
+
+                Assert.Greater(rms, 0.01f);
+                Assert.Greater(peak, 0.09f);
+                Assert.False((bool)method.Invoke(listener, new object[] { samples, rms, peak, activeSilenceThreshold }));
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(gameObject);
+            }
+        }
+
+        [Test]
+        public void NormalizeWakeTriggerForDispatch_PreservesRecognizedWakeAliasTranscript()
+        {
+            MethodInfo method = GetRequiredInstanceMethod("NormalizeWakeTriggerForDispatch");
+            GameObject gameObject = new GameObject("WakeWordListenerNormalizeAliasTests");
+            try
+            {
+                WakeWordListener listener = gameObject.AddComponent<WakeWordListener>();
+                object[] parameters = { "阿丽", "阿丽" };
+
+                method.Invoke(listener, parameters);
+
+                Assert.AreEqual("阿丽", (string)parameters[0]);
+                Assert.IsNull(parameters[1]);
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(gameObject);
+            }
         }
     }
 }

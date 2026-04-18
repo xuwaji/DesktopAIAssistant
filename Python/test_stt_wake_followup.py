@@ -4,17 +4,29 @@ import sys
 import unittest
 from pathlib import Path
 
+import numpy as np
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from backend_server import (  # noqa: E402
     CONFIG,
     WAKE_FOLLOWUP_PURPOSE,
+    _remove_powerline_hum,
     _build_dashscope_asr_options,
     _build_whisper_options,
     _normalize_stt_purpose,
     _normalize_stt_text,
     _resolve_stt_initial_prompt,
 )
+
+
+def _band_energy(signal: np.ndarray, sample_rate: int, center_hz: float, width_hz: float = 1.6) -> float:
+    spectrum = np.abs(np.fft.rfft(signal.astype(np.float32, copy=False)))
+    freqs = np.fft.rfftfreq(signal.size, d=1.0 / sample_rate)
+    mask = np.abs(freqs - center_hz) <= max(0.5, width_hz)
+    if not np.any(mask):
+        return 0.0
+    return float(np.mean(spectrum[mask]))
 
 
 class DummyWhisperModel:
@@ -99,6 +111,54 @@ class WakeFollowUpSttTests(unittest.TestCase):
         self.assertIn("QQ Music", prompt)
         self.assertIn("Chrome", prompt)
         self.assertIn("不要改成中文近音词", prompt)
+
+    def test_powerline_hum_filter_reduces_50hz_and_harmonics(self) -> None:
+        sample_rate = 16000
+        duration_seconds = 1.2
+        samples = int(sample_rate * duration_seconds)
+        timeline = np.arange(samples, dtype=np.float32) / float(sample_rate)
+
+        speech_like = (
+            0.085 * np.sin(2.0 * np.pi * 190.0 * timeline)
+            + 0.062 * np.sin(2.0 * np.pi * 320.0 * timeline)
+        )
+        powerline_hum = (
+            0.055 * np.sin(2.0 * np.pi * 50.0 * timeline)
+            + 0.031 * np.sin(2.0 * np.pi * 100.0 * timeline)
+            + 0.019 * np.sin(2.0 * np.pi * 150.0 * timeline)
+        )
+        signal = np.clip(speech_like + powerline_hum, -1.0, 1.0).astype(np.float32)
+
+        diagnostics = {}
+        cleaned = _remove_powerline_hum(signal, sample_rate, diagnostics, purpose="wakeword")
+
+        self.assertTrue(diagnostics.get("hum_removal_applied"))
+        self.assertEqual(diagnostics.get("hum_frequency_hz"), 50.0)
+
+        hum_before = sum(_band_energy(signal, sample_rate, harmonic * 50.0) for harmonic in (1, 2, 3))
+        hum_after = sum(_band_energy(cleaned, sample_rate, harmonic * 50.0) for harmonic in (1, 2, 3))
+        self.assertLess(hum_after, hum_before * 0.7)
+
+        speech_before = _band_energy(signal, sample_rate, 190.0) + _band_energy(signal, sample_rate, 320.0)
+        speech_after = _band_energy(cleaned, sample_rate, 190.0) + _band_energy(cleaned, sample_rate, 320.0)
+        self.assertGreater(speech_after, speech_before * 0.55)
+
+    def test_powerline_hum_filter_skips_clean_speech(self) -> None:
+        sample_rate = 16000
+        duration_seconds = 1.0
+        samples = int(sample_rate * duration_seconds)
+        timeline = np.arange(samples, dtype=np.float32) / float(sample_rate)
+        signal = (
+            0.09 * np.sin(2.0 * np.pi * 210.0 * timeline)
+            + 0.06 * np.sin(2.0 * np.pi * 360.0 * timeline)
+        ).astype(np.float32)
+
+        diagnostics = {}
+        cleaned = _remove_powerline_hum(signal, sample_rate, diagnostics, purpose=None)
+
+        self.assertFalse(diagnostics.get("hum_removal_applied", False))
+        max_delta = float(np.max(np.abs(cleaned - signal)))
+        self.assertLess(max_delta, 1e-4)
 
 
 if __name__ == "__main__":

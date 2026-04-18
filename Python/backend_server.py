@@ -3347,6 +3347,162 @@ def _trim_audio_for_primary_decode(audio_np, sample_rate: int, diagnostics: Dict
     return trimmed_audio.astype(np.float32, copy=False)
 
 
+def _score_powerline_hum_signature(magnitude, freqs, base_frequency: float, max_frequency: float):
+    import numpy as np
+
+    max_harmonic = int(max(0.0, max_frequency) // max(1.0, base_frequency))
+    if max_harmonic <= 0:
+        return 0.0, 0
+
+    score = 0.0
+    matched_harmonics = 0
+    for harmonic in range(1, max_harmonic + 1):
+        center = base_frequency * harmonic
+        center_mask = np.abs(freqs - center) <= 1.35
+        side_mask = (np.abs(freqs - center) >= 3.2) & (np.abs(freqs - center) <= 8.8)
+        if not np.any(center_mask) or not np.any(side_mask):
+            continue
+
+        center_energy = float(np.mean(magnitude[center_mask]))
+        side_energy = float(np.median(magnitude[side_mask])) + 1e-9
+        ratio = min(120.0, center_energy / side_energy)
+        if ratio <= 1.2:
+            continue
+
+        matched_harmonics += 1
+        score += (ratio - 1.2) / (1.0 + ((harmonic - 1) * 0.45))
+
+    return score, matched_harmonics
+
+
+def _sum_harmonic_band_energy(magnitude, freqs, base_frequency: float, max_frequency: float) -> float:
+    import numpy as np
+
+    max_harmonic = int(max(0.0, max_frequency) // max(1.0, base_frequency))
+    if max_harmonic <= 0:
+        return 0.0
+
+    total_energy = 0.0
+    counted = 0
+    for harmonic in range(1, max_harmonic + 1):
+        center = base_frequency * harmonic
+        center_mask = np.abs(freqs - center) <= 1.6
+        if not np.any(center_mask):
+            continue
+        total_energy += float(np.mean(magnitude[center_mask]))
+        counted += 1
+
+    if counted <= 0:
+        return 0.0
+    return total_energy / counted
+
+
+def _remove_powerline_hum(audio_np, sample_rate: int, diagnostics: Dict[str, Any], purpose: Optional[str] = None):
+    import numpy as np
+
+    if audio_np is None or sample_rate <= 0 or audio_np.size < max(1024, int(sample_rate * 0.24)):
+        diagnostics["hum_removal_applied"] = False
+        return audio_np
+
+    spectrum = np.fft.rfft(audio_np.astype(np.float32, copy=False))
+    if spectrum.size < 48:
+        diagnostics["hum_removal_applied"] = False
+        return audio_np
+
+    magnitude = np.abs(spectrum)
+    freqs = np.fft.rfftfreq(audio_np.size, d=1.0 / float(sample_rate))
+    max_hum_frequency = min(720.0, (sample_rate * 0.5) - 10.0)
+    if max_hum_frequency < 90.0:
+        diagnostics["hum_removal_applied"] = False
+        return audio_np
+
+    wakeword_mode = str(purpose or "").strip().lower() == "wakeword"
+    best_base_frequency = 0.0
+    best_score = 0.0
+    best_harmonics = 0
+    for base_frequency in (50.0, 60.0):
+        score, matched_harmonics = _score_powerline_hum_signature(
+            magnitude,
+            freqs,
+            base_frequency,
+            max_hum_frequency,
+        )
+        if score > best_score:
+            best_score = score
+            best_harmonics = matched_harmonics
+            best_base_frequency = base_frequency
+
+    diagnostics["hum_score"] = round(best_score, 3)
+    diagnostics["hum_detected_harmonics"] = int(best_harmonics)
+    low_band_mask = (freqs >= 35.0) & (freqs <= max_hum_frequency)
+    low_band_peak = float(np.max(magnitude[low_band_mask])) if np.any(low_band_mask) else 0.0
+
+    fundamental_mask = np.abs(freqs - best_base_frequency) <= 1.35
+    second_harmonic_mask = np.abs(freqs - (best_base_frequency * 2.0)) <= 1.35
+    fundamental_energy = float(np.mean(magnitude[fundamental_mask])) if np.any(fundamental_mask) else 0.0
+    second_harmonic_energy = (
+        float(np.mean(magnitude[second_harmonic_mask])) if np.any(second_harmonic_mask) else 0.0
+    )
+    diagnostics["hum_fundamental_energy"] = round(fundamental_energy, 4)
+    diagnostics["hum_second_harmonic_energy"] = round(second_harmonic_energy, 4)
+
+    minimum_pair_ratio = 0.004 if wakeword_mode else 0.006
+    has_foundational_hum_energy = (
+        (fundamental_energy + second_harmonic_energy)
+        >= max(1e-5, low_band_peak * minimum_pair_ratio)
+    )
+
+    if (
+        best_harmonics < 2
+        or best_score < (1.65 if wakeword_mode else 1.95)
+        or not has_foundational_hum_energy
+    ):
+        diagnostics["hum_removal_applied"] = False
+        return audio_np
+
+    filtered_spectrum = spectrum.copy()
+    max_harmonic = int(max_hum_frequency // best_base_frequency)
+    notch_base_strength = 0.94 if wakeword_mode else 0.9
+    notch_width_hz = 1.15 if wakeword_mode else 1.35
+    min_attenuation_floor = 0.12 if wakeword_mode else 0.16
+
+    for harmonic in range(1, max_harmonic + 1):
+        center = best_base_frequency * harmonic
+        distance = np.abs(freqs - center)
+        sigma = notch_width_hz + min(1.6, center * 0.0018)
+        gaussian = np.exp(-0.5 * (distance / max(0.35, sigma)) ** 2)
+
+        strength = notch_base_strength / (1.0 + ((harmonic - 1) * 0.34))
+        attenuation_floor = min(0.45, min_attenuation_floor + (0.035 * harmonic))
+        attenuation = np.clip(1.0 - (strength * gaussian), attenuation_floor, 1.0)
+        filtered_spectrum *= attenuation
+
+    pre_hum_energy = _sum_harmonic_band_energy(magnitude, freqs, best_base_frequency, max_hum_frequency)
+    post_hum_energy = _sum_harmonic_band_energy(
+        np.abs(filtered_spectrum),
+        freqs,
+        best_base_frequency,
+        max_hum_frequency,
+    )
+
+    cleaned = np.fft.irfft(filtered_spectrum, n=audio_np.size).astype(np.float32)
+    blend_ratio = 0.72 if wakeword_mode else 0.64
+    blended = ((1.0 - blend_ratio) * audio_np.astype(np.float32, copy=False)) + (blend_ratio * cleaned)
+
+    peak = float(np.max(np.abs(blended))) if blended.size else 0.0
+    if peak > 0.98:
+        blended = blended * (0.98 / peak)
+
+    diagnostics["hum_removal_applied"] = True
+    diagnostics["hum_frequency_hz"] = float(best_base_frequency)
+    diagnostics["hum_notch_harmonics"] = int(max_harmonic)
+    diagnostics["hum_reduction_db"] = round(
+        float(20.0 * np.log10((pre_hum_energy + 1e-8) / (post_hum_energy + 1e-8))),
+        2,
+    )
+    return blended.astype(np.float32, copy=False)
+
+
 def _spectral_denoise(audio_np, diagnostics: Dict[str, Any]):
     import numpy as np
 
@@ -3420,6 +3576,7 @@ def _enhance_audio_for_whisper(audio_np, sample_rate: int, diagnostics: Dict[str
 
     enhanced = audio_np.astype(np.float32, copy=True)
     enhanced = enhanced - float(np.mean(enhanced))
+    enhanced = _remove_powerline_hum(enhanced, sample_rate, diagnostics, purpose=purpose)
     if enhanced.size > 1:
         emphasized = np.empty_like(enhanced)
         emphasized[0] = enhanced[0]
@@ -4259,6 +4416,81 @@ def is_dashscope_configured() -> bool:
     return bool(str(CONFIG.get("dashscope_api_key", "")).strip())
 
 
+def _extract_text_from_response_content(content: Any) -> str:
+    if isinstance(content, str):
+        return content.strip()
+
+    if isinstance(content, list):
+        parts: List[str] = []
+        for item in content:
+            if isinstance(item, str):
+                stripped = item.strip()
+                if stripped:
+                    parts.append(stripped)
+                continue
+
+            if not isinstance(item, dict):
+                continue
+
+            text = item.get("text")
+            if text is None and isinstance(item.get("content"), str):
+                text = item.get("content")
+            if text is None and isinstance(item.get("transcript"), str):
+                text = item.get("transcript")
+
+            stripped = str(text or "").strip()
+            if stripped:
+                parts.append(stripped)
+
+        return "\n".join(parts).strip()
+
+    if isinstance(content, dict):
+        for key in ("text", "content", "transcript"):
+            value = content.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+
+        audio = content.get("audio")
+        if isinstance(audio, dict):
+            transcript = str(audio.get("transcript", "") or "").strip()
+            if transcript:
+                return transcript
+
+    return str(content or "").strip()
+
+
+def _record_dashscope_response_diagnostics(
+    payload: Dict[str, Any],
+    response_text: str,
+    diagnostics: Optional[Dict[str, Any]] = None,
+) -> None:
+    if diagnostics is None or not isinstance(payload, dict):
+        return
+
+    diagnostics["response_top_level_keys"] = list(payload.keys())[:8]
+
+    choices = payload.get("choices")
+    if isinstance(choices, list):
+        diagnostics["response_choices_count"] = len(choices)
+        first_choice = choices[0] if choices and isinstance(choices[0], dict) else {}
+        message = first_choice.get("message") if isinstance(first_choice, dict) else None
+        if isinstance(message, dict):
+            diagnostics["response_message_content_type"] = type(message.get("content")).__name__
+            diagnostics["response_message_has_audio"] = isinstance(message.get("audio"), dict)
+
+    output = payload.get("output")
+    if isinstance(output, dict):
+        diagnostics["response_output_keys"] = list(output.keys())[:8]
+        output_choices = output.get("choices")
+        if isinstance(output_choices, list):
+            diagnostics["response_output_choices_count"] = len(output_choices)
+        diagnostics["response_output_content_type"] = type(output.get("content")).__name__
+
+    preview = str(response_text or "").strip()
+    if preview:
+        diagnostics["response_preview"] = preview[:240]
+
+
 def _extract_dashscope_stt_text(payload: Dict[str, Any]) -> str:
     content = extract_chat_response_content(payload)
     if content:
@@ -4266,10 +4498,17 @@ def _extract_dashscope_stt_text(payload: Dict[str, Any]) -> str:
 
     output = payload.get("output") if isinstance(payload, dict) else None
     if isinstance(output, dict):
+        output_choices = output.get("choices")
+        if isinstance(output_choices, list):
+            nested_content = extract_chat_response_content({"choices": output_choices})
+            if nested_content:
+                return nested_content.strip()
+
         for key in ("text", "transcript", "content"):
             value = output.get(key)
-            if isinstance(value, str) and value.strip():
-                return value.strip()
+            extracted = _extract_text_from_response_content(value)
+            if extracted:
+                return extracted
 
     return ""
 
@@ -4628,6 +4867,7 @@ class DashScopeSTTProvider(STTProvider):
                     )
 
                 data = json.loads(response_text)
+                _record_dashscope_response_diagnostics(data, response_text, diagnostics)
                 text = _normalize_stt_text(_extract_dashscope_stt_text(data), diagnostics)
                 diagnostics["response_id"] = str(data.get("id", "") or "")
                 diagnostics["retry_recommended"] = False
@@ -4636,7 +4876,15 @@ class DashScopeSTTProvider(STTProvider):
                 if text:
                     return STTResult(text=text, provider=self.name, diagnostics=diagnostics)
 
-                return STTResult(error="DashScope 未返回可用转写结果", provider=self.name, diagnostics=diagnostics)
+                diagnostics["empty_transcript"] = True
+                diagnostics["retry_recommended"] = True
+                return STTResult(
+                    error="DashScope 未返回可用转写结果",
+                    provider=self.name,
+                    retry_recommended=True,
+                    error_code=STT_RETRYABLE_AUDIO_CODE,
+                    diagnostics=diagnostics,
+                )
         except Exception as exception:
             logging.exception("[STT] DashScope recognition failed")
             return STTResult(error=f"DashScope STT error: {exception}", provider=self.name, diagnostics=diagnostics)
@@ -4745,32 +4993,18 @@ def extract_chat_response_content(payload: Dict[str, Any]) -> str:
     elif isinstance(first_choice, dict):
         content = first_choice.get("text")
 
-    if isinstance(content, str):
-        return content
+    extracted = _extract_text_from_response_content(content)
+    if extracted:
+        return extracted
 
-    if isinstance(content, list):
-        parts: List[str] = []
-        for item in content:
-            if isinstance(item, str):
-                stripped = item.strip()
-                if stripped:
-                    parts.append(stripped)
-                continue
+    if isinstance(message, dict):
+        audio = message.get("audio")
+        if isinstance(audio, dict):
+            transcript = str(audio.get("transcript", "") or "").strip()
+            if transcript:
+                return transcript
 
-            if not isinstance(item, dict):
-                continue
-
-            text = item.get("text")
-            if text is None and isinstance(item.get("content"), str):
-                text = item.get("content")
-
-            stripped = str(text or "").strip()
-            if stripped:
-                parts.append(stripped)
-
-        return "\n".join(parts).strip()
-
-    return str(content or "").strip()
+    return ""
 
 
 async def chat_with_ai(

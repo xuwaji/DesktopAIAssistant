@@ -143,6 +143,10 @@ WAV_NOISE_GATE_SOFT_KNEE_MULTIPLIER = 3.0
 WAV_NOISE_GATE_FLOOR_GAIN = 0.22
 WAV_HIGHPASS_CUTOFF_HZ = 45.0
 WAV_DEBUZZ_LOWPASS_CUTOFF_HZ = 7200.0
+WAV_QUIET_GAP_MIN_SPEECH_RMS = 0.04
+WAV_QUIET_GAP_THRESHOLD_RATIO = 0.1
+WAV_QUIET_GAP_MAX_THRESHOLD = 0.022
+WAV_QUIET_GAP_FADE_SECONDS = 0.003
 
 
 def split_text_for_streaming(text: str) -> List[str]:
@@ -314,12 +318,20 @@ def _normalize_wav_headroom(audio_bytes: bytes, audio_format: str) -> bytes:
     highpass_changed = _highpass_pcm16(pcm, sample_rate, WAV_HIGHPASS_CUTOFF_HZ)
     lowpass_changed = _lowpass_pcm16(pcm, sample_rate, WAV_DEBUZZ_LOWPASS_CUTOFF_HZ)
     noise_gate_changed = _suppress_noise_floor_pcm(pcm, sample_rate)
+    quiet_gap_changed = _suppress_quiet_gap_artifacts_pcm(pcm, sample_rate)
     peak = max((abs(sample) for sample in pcm), default=0)
     if peak <= 0:
         return audio_bytes
 
     target_peak = int(round(32767 * TTS_AUDIO_HEADROOM_PEAK))
-    if peak <= target_peak and not (declip_changed or dc_changed or highpass_changed or lowpass_changed or noise_gate_changed):
+    if peak <= target_peak and not (
+        declip_changed or
+        dc_changed or
+        highpass_changed or
+        lowpass_changed or
+        noise_gate_changed or
+        quiet_gap_changed
+    ):
         return audio_bytes
 
     normalized_pcm = pcm
@@ -473,6 +485,101 @@ def _suppress_noise_floor_pcm(pcm: array, sample_rate: int) -> bool:
             if adjusted_sample != sample:
                 pcm[sample_index] = adjusted_sample
                 changed = True
+    return changed
+
+
+def _suppress_quiet_gap_artifacts_pcm(pcm: array, sample_rate: int) -> bool:
+    total = len(pcm)
+    if total < 8 or sample_rate <= 0:
+        return False
+
+    frame_size = max(1, int(round(sample_rate * WAV_NOISE_GATE_FRAME_SECONDS)))
+    frame_rms: List[float] = []
+    frame_spans: List[Tuple[int, int]] = []
+    for start in range(0, total, frame_size):
+        end = min(total, start + frame_size)
+        span = end - start
+        if span <= 0:
+            continue
+        energy = 0.0
+        for sample in pcm[start:end]:
+            normalized = sample / 32768.0
+            energy += normalized * normalized
+        frame_rms.append((energy / float(span)) ** 0.5)
+        frame_spans.append((start, end))
+
+    if len(frame_spans) < 3:
+        return False
+
+    max_frame_rms = max(frame_rms)
+    if max_frame_rms < WAV_QUIET_GAP_MIN_SPEECH_RMS:
+        return False
+
+    quiet_threshold = max(
+        WAV_NOISE_GATE_MIN_RMS * 1.4,
+        min(max_frame_rms * WAV_QUIET_GAP_THRESHOLD_RATIO, WAV_QUIET_GAP_MAX_THRESHOLD),
+    )
+    speech_threshold = max(max_frame_rms * 0.22, quiet_threshold * 2.5)
+    quiet_ranges: List[Tuple[int, int, bool, bool]] = []
+    frame_count = len(frame_spans)
+    index = 0
+    while index < frame_count:
+        if frame_rms[index] > quiet_threshold:
+            index += 1
+            continue
+
+        start_index = index
+        while index < frame_count and frame_rms[index] <= quiet_threshold:
+            index += 1
+        end_index = index
+
+        left_window = frame_rms[max(0, start_index - 2):start_index]
+        right_window = frame_rms[end_index:min(frame_count, end_index + 2)]
+        left_has_speech = bool(left_window) and max(left_window) >= speech_threshold
+        right_has_speech = bool(right_window) and max(right_window) >= speech_threshold
+        if not (left_has_speech or right_has_speech):
+            continue
+
+        quiet_ranges.append((frame_spans[start_index][0], frame_spans[end_index - 1][1], left_has_speech, right_has_speech))
+
+    if not quiet_ranges:
+        return False
+
+    fade_samples = max(
+        16,
+        min(frame_size // 2, int(round(sample_rate * WAV_QUIET_GAP_FADE_SECONDS))),
+    )
+    changed = False
+    for start, end, left_has_speech, right_has_speech in quiet_ranges:
+        if left_has_speech:
+            fade_start = max(0, start - fade_samples)
+            fade_length = start - fade_start
+            if fade_length > 0:
+                for offset in range(fade_length):
+                    sample_index = fade_start + offset
+                    gain = (fade_length - (offset + 1)) / float(fade_length)
+                    adjusted = int(round(pcm[sample_index] * gain))
+                    if adjusted != pcm[sample_index]:
+                        pcm[sample_index] = adjusted
+                        changed = True
+
+        for sample_index in range(start, end):
+            if pcm[sample_index] != 0:
+                pcm[sample_index] = 0
+                changed = True
+
+        if right_has_speech:
+            fade_end = min(total, end + fade_samples)
+            fade_length = fade_end - end
+            if fade_length > 0:
+                for offset in range(fade_length):
+                    sample_index = end + offset
+                    gain = (offset + 1) / float(fade_length)
+                    adjusted = int(round(pcm[sample_index] * gain))
+                    if adjusted != pcm[sample_index]:
+                        pcm[sample_index] = adjusted
+                        changed = True
+
     return changed
 
 

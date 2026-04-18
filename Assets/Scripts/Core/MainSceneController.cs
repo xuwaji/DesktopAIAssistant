@@ -30,6 +30,7 @@ namespace DesktopAI
         private const float WakeWordResumeDelayAfterSpeechSeconds = 0.6f;
         private const float WakeWordResumeDelayAfterReturnSeconds = 0.35f;
         private const float WakeWordResumeDelayAfterCaptureStopSeconds = 0.28f;
+        private const float HoverInteractionCooldownSeconds = 1.2f;
         private const int MaxConcurrentConversationTurns = 3;
         private const int ConversationTurnExecutionTimeoutMilliseconds = 90000;
         private const float WakeFollowUpStreamingMinSegmentSeconds = 0.52f;
@@ -48,6 +49,7 @@ namespace DesktopAI
         private const string ConversationInputSourceTyped = "typed";
         private const string ConversationInputSourceVoice = "voice";
         private const string WakeFollowUpSttPurpose = "wake_followup";
+        private static readonly Regex ConversationColorTagPattern = new Regex(@"</?color(?:=[^>]+)?>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex DesktopActionUrlPattern = new Regex(@"https?://[^\s\]\)）>}]+", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex DesktopActionWindowsPathPattern = new Regex(@"[A-Za-z]:\\(?:[^\\/:*?""<>|\r\n]+\\)*[^\\/:*?""<>|\r\n]*", RegexOptions.Compiled);
         private static readonly string[] WakeFollowUpStreamingFillerTokens =
@@ -111,6 +113,9 @@ namespace DesktopAI
         public ElysiaIdleAnim idleAnim;
         public LipSync lipSync;
         public Animator characterAnimator;
+        [SerializeField] private PetMotionProfileLibrary motionProfileLibrary;
+        [SerializeField] private bool startWithPinnedStageShell;
+        [SerializeField] private bool hideStageShellUntilManualOpen = true;
 
         private static MainSceneController instance;
 
@@ -123,11 +128,16 @@ namespace DesktopAI
         private TextSpeechPresenter textSpeechPresenter;
         private WakeWordListener wakeWordListener;
         private ConversationShellPanel conversationShellPanel;
+        private PetStageShellController stageShellController;
+        private SpeechChoreographyDirector speechChoreographyDirector;
         private AvatarPresetController avatarPresetController;
         private readonly WpfControlBridge controlBridge = new WpfControlBridge();
         [SerializeField] private bool showConversationShell = true;
         [SerializeField] private Font sharedUiSourceFont;
         private static TMP_FontAsset runtimeUiFontAsset;
+        private bool conversationShellPinned;
+        private bool conversationShellDetailExpanded;
+        private Vector2 conversationShellDockViewportAnchor = new Vector2(0.66f, 0.52f);
         private bool isProcessing;
         private bool retryableSpeechErrorPending;
         private bool greetedAfterInit;
@@ -135,6 +145,7 @@ namespace DesktopAI
         private bool suppressWakeFollowUpRetryableError;
         private bool isWakeWordFollowUpRecordingActive;
         private float shellInteractiveUntil;
+        private float lastHoverInteractionAt = -10f;
         private int wakeWordRecordingSessionId;
         private string pendingWakeWordCommandPrefix;
         private string pendingWakeWordDisplayPrefix;
@@ -245,6 +256,9 @@ namespace DesktopAI
 
                 avatarPresetController = modelRoot.GetComponent<AvatarPresetController>() ??
                                          modelRoot.gameObject.AddComponent<AvatarPresetController>();
+
+                speechChoreographyDirector = modelRoot.GetComponent<SpeechChoreographyDirector>() ??
+                                             modelRoot.gameObject.AddComponent<SpeechChoreographyDirector>();
             }
 
             Canvas sceneCanvas = GetComponent<Canvas>() ?? GetComponentInParent<Canvas>() ?? FindObjectOfType<Canvas>();
@@ -261,9 +275,21 @@ namespace DesktopAI
                 conversationShellPanel = sceneCanvas.GetComponent<ConversationShellPanel>() ??
                                          sceneCanvas.gameObject.AddComponent<ConversationShellPanel>();
 
-                speechBubbleController.SetAnchor(ResolveSpeechAnchor());
+                Transform speechAnchor = ResolveSpeechAnchor();
+                speechBubbleController.SetAnchor(speechAnchor);
                 conversationShellPanel.Bind(this);
-                conversationShellPanel.SetVisible(showConversationShell);
+                conversationShellPinned = startWithPinnedStageShell && !hideStageShellUntilManualOpen;
+                conversationShellDetailExpanded = false;
+                showConversationShell = conversationShellPinned;
+                conversationShellPanel.SetStageState(
+                    showConversationShell,
+                    conversationShellPinned,
+                    detailExpanded: conversationShellDetailExpanded,
+                    dockViewportAnchor: conversationShellDockViewportAnchor);
+
+                stageShellController = sceneCanvas.GetComponent<PetStageShellController>() ??
+                                       sceneCanvas.gameObject.AddComponent<PetStageShellController>();
+                stageShellController.Bind(this, sceneCanvas, speechAnchor, interactionController);
             }
 
             if (backendClient != null)
@@ -274,6 +300,11 @@ namespace DesktopAI
             }
 
             avatarPresetController?.Bind(speechBubbleController);
+            speechChoreographyDirector?.Bind(
+                behaviorController,
+                behaviorController != null ? behaviorController.GetComponent<PetUpperBodyPoseController>() : null,
+                motionProfileLibrary);
+            speechChoreographyDirector?.SetMode(CurrentSessionMode);
 
             ApplySharedUiFont();
         }
@@ -496,6 +527,7 @@ namespace DesktopAI
                 $"<color=#888>{DateTime.Now:HH:mm:ss}</color> <color=#4FC3F7>你:</color> " +
                 $"{PrepareConversationRichTextPayload(text, text)}");
             behaviorController?.EnterThinking();
+            speechChoreographyDirector?.NotifyInteraction(PetInteractionCue.Voice, CurrentSessionMode);
             UpdateStatus("正在思考...");
         }
 
@@ -585,29 +617,41 @@ namespace DesktopAI
                 behaviorController?.PlayStartupGreet();
                 greetedAfterInit = true;
             }
+
+            speechChoreographyDirector?.SetMode(CurrentSessionMode);
         }
 
         private void OnPetHoverChanged(bool isHovered)
         {
             behaviorController?.SetHover(isHovered);
+            if (isHovered && Time.unscaledTime - lastHoverInteractionAt >= HoverInteractionCooldownSeconds)
+            {
+                lastHoverInteractionAt = Time.unscaledTime;
+                speechChoreographyDirector?.NotifyInteraction(PetInteractionCue.Hover, CurrentSessionMode);
+            }
         }
 
         private void OnPetSingleClicked()
         {
             behaviorController?.PlaySingleClickReaction();
+            speechChoreographyDirector?.NotifyInteraction(PetInteractionCue.Click, CurrentSessionMode);
         }
 
         private void OnPetDoubleClicked()
         {
             behaviorController?.PlayDoubleClickReaction();
+            speechChoreographyDirector?.NotifyInteraction(PetInteractionCue.DoubleClick, CurrentSessionMode);
         }
 
         private void OnSpeechPresentationStarted(SpeechPresentationSession session)
         {
             isAssistantPresentationActive = true;
             retryableSpeechErrorPending = false;
+            wakeWordListener?.SuspendListening(GetWakeWordListeningSuspendSecondsForPresentation(
+                session != null ? session.DurationSeconds : 0f));
             StartLipSyncForPresentationIfAvailable(session);
             behaviorController?.EnterTalking(session != null ? session.DurationSeconds : 0f);
+            speechChoreographyDirector?.OnSpeechStarted(session, CurrentSessionMode);
             UpdateStatus(backendClient != null && backendClient.IsRecording
                 ? BuildManualRecordingStatus()
                 : BuildConversationReplyingStatus());
@@ -616,6 +660,7 @@ namespace DesktopAI
         private void OnSpeechPresentationFinished()
         {
             StopLipSyncAnimationIfAvailable();
+            speechChoreographyDirector?.OnSpeechFinished();
             isAssistantPresentationActive = false;
             retryableSpeechErrorPending = false;
             CompleteAssistantTurnOutputWait();
@@ -2529,6 +2574,12 @@ namespace DesktopAI
             return string.Equals(inputSource, ConversationInputSourceTyped, StringComparison.OrdinalIgnoreCase);
         }
 
+        private static float GetWakeWordListeningSuspendSecondsForPresentation(float durationSeconds)
+        {
+            float clampedDuration = Mathf.Max(0f, durationSeconds);
+            return Mathf.Clamp(clampedDuration + 0.8f, 1.8f, 30f);
+        }
+
         private async Task ProcessPendingConversationTurnsAsync()
         {
             if (isConversationTurnProcessorRunning || backendClient == null)
@@ -3382,32 +3433,9 @@ namespace DesktopAI
                 : $"<color=#FFD54F>[任务{turn.DisplayId:00}]</color>";
         }
 
-        private string BuildConversationTurnSpeechPrefix(ConversationTurnRequest turn)
+        private static string BuildConversationTurnSpeechPrefix(ConversationTurnRequest turn)
         {
-            if (turn == null || turn.DisplayId <= 0)
-            {
-                return string.Empty;
-            }
-
-            return $"{BuildConversationTurnOrdinalForSpeech(turn.DisplayId)}任务完成了，";
-        }
-
-        private static string BuildConversationTurnOrdinalForSpeech(int displayId)
-        {
-            return displayId switch
-            {
-                1 => "第一个",
-                2 => "第二个",
-                3 => "第三个",
-                4 => "第四个",
-                5 => "第五个",
-                6 => "第六个",
-                7 => "第七个",
-                8 => "第八个",
-                9 => "第九个",
-                10 => "第十个",
-                _ => $"第{Mathf.Max(1, displayId)}个",
-            };
+            return string.Empty;
         }
 
         private void QueueAssistantReplyForPlayback(AssistantReply reply)
@@ -4454,6 +4482,11 @@ namespace DesktopAI
             {
                 conversationShellPanel.ApplyFont(resolvedFont);
             }
+
+            if (stageShellController != null)
+            {
+                stageShellController.ApplyFontOverride(resolvedFont);
+            }
         }
 
         private void RemoveLegacyRuntimeUiObjects(Transform canvasRoot)
@@ -4764,7 +4797,10 @@ namespace DesktopAI
                 string launchSection = ResolveControlHostSection(result);
                 if (!controlBridge.TryLaunchOrFocus(settings, launchPanel, launchSection))
                 {
-                    UpdateStatus("控制台尚未安装或未找到可执行文件。");
+                    if (!TryFocusInlineControlSurface(launchPanel, launchSection))
+                    {
+                        UpdateStatus("控制台尚未安装或未找到可执行文件。");
+                    }
                 }
             }
 
@@ -4803,6 +4839,7 @@ namespace DesktopAI
                 RebuildConversationLogFromHistory(bootstrap.current_messages, clearWhenEmpty);
             }
 
+            speechChoreographyDirector?.SetMode(CurrentSessionMode);
             RefreshShellPanelNow();
         }
 
@@ -4975,6 +5012,48 @@ namespace DesktopAI
                 : result.selected_settings_section.Trim();
         }
 
+        private bool TryFocusInlineControlSurface(string panel, string section)
+        {
+            if (conversationShellPanel == null)
+            {
+                return false;
+            }
+
+            string normalizedPanel = string.IsNullOrWhiteSpace(panel) ? "conversation" : panel.Trim().ToLowerInvariant();
+            bool requiresDetailExpanded = !string.Equals(normalizedPanel, "conversation", StringComparison.OrdinalIgnoreCase);
+            if (requiresDetailExpanded)
+            {
+                conversationShellDetailExpanded = true;
+            }
+
+            showConversationShell = true;
+            conversationShellPanel.SetStageState(
+                showConversationShell,
+                conversationShellPinned,
+                conversationShellDetailExpanded,
+                conversationShellDockViewportAnchor);
+            conversationShellPanel.FocusInlinePanel(normalizedPanel, section);
+            stageShellController?.ApplyExternalState(
+                showConversationShell,
+                conversationShellPinned,
+                conversationShellPanel.StageDetailExpanded);
+            conversationShellDetailExpanded = conversationShellPanel.StageDetailExpanded;
+            RefreshShellPanelNow();
+            UpdateStatus(BuildInlineControlSurfaceStatus(normalizedPanel));
+            return true;
+        }
+
+        private static string BuildInlineControlSurfaceStatus(string panel)
+        {
+            return panel switch
+            {
+                "history" => "已切到角色旁的历史区。",
+                "settings" => "已切到角色旁的设置区。",
+                "tasks" => "已切到角色旁的任务区。",
+                _ => "已切到角色旁的当前对话。",
+            };
+        }
+
         private string BuildControlIntentAcknowledgement(PanelBootstrapResult result)
         {
             if (result == null)
@@ -5099,9 +5178,9 @@ namespace DesktopAI
             EnqueueConversationTurn(normalizedText, ConversationInputSourceTyped);
         }
 
-        private bool ShouldBypassControlIntentRouting(string text)
+        private static bool ShouldBypassControlIntentRouting(string text)
         {
-            string normalizedText = NormalizeWakeWordCommand(text);
+            string normalizedText = NormalizeControlIntentText(text);
             if (string.IsNullOrWhiteSpace(normalizedText))
             {
                 return false;
@@ -5155,10 +5234,62 @@ namespace DesktopAI
                 "例子");
         }
 
+        private static string NormalizeControlIntentText(string text)
+        {
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return string.Empty;
+            }
+
+            string trimmed = text.Trim();
+            StringBuilder builder = new StringBuilder(trimmed.Length);
+            bool previousWhitespace = false;
+            for (int index = 0; index < trimmed.Length; index++)
+            {
+                char character = trimmed[index];
+                if (char.IsWhiteSpace(character))
+                {
+                    if (!previousWhitespace)
+                    {
+                        builder.Append(' ');
+                        previousWhitespace = true;
+                    }
+
+                    continue;
+                }
+
+                previousWhitespace = false;
+                builder.Append(char.ToLowerInvariant(character));
+            }
+
+            return builder.ToString().Trim();
+        }
+
         public async Task ToggleRecordingFromShellAsync()
         {
             OnRecordButtonClicked();
             await Task.CompletedTask;
+        }
+
+        public void SetConversationShellStageState(
+            bool visible,
+            bool pinned,
+            bool detailExpanded,
+            Vector2 dockViewportAnchor)
+        {
+            conversationShellPinned = pinned;
+            conversationShellDetailExpanded = detailExpanded;
+            conversationShellDockViewportAnchor = dockViewportAnchor;
+            showConversationShell = visible || pinned;
+            conversationShellPanel?.SetStageState(
+                showConversationShell,
+                conversationShellPinned,
+                conversationShellDetailExpanded,
+                conversationShellDockViewportAnchor);
+            stageShellController?.ApplyExternalState(
+                showConversationShell,
+                conversationShellPinned,
+                conversationShellDetailExpanded);
         }
 
         public async Task SetSessionModeAsync(string mode)
@@ -5185,6 +5316,7 @@ namespace DesktopAI
 
             ApplyPanelBootstrapToScene(result, false, false);
             UpdateStatus($"已切换到{CurrentSessionModeDisplayName}模式。");
+            speechChoreographyDirector?.SetMode(CurrentSessionMode);
             RefreshShellPanelNow();
         }
 
@@ -5314,6 +5446,8 @@ namespace DesktopAI
         public async Task OpenControlSurfaceAsync(string panel, string section = null)
         {
             string normalizedPanel = string.IsNullOrWhiteSpace(panel) ? "conversation" : panel.Trim().ToLowerInvariant();
+            string launchPanel = normalizedPanel;
+            string launchSection = section;
             if (backendClient != null && backendClient.IsInitialized)
             {
                 string command = normalizedPanel switch
@@ -5332,13 +5466,18 @@ namespace DesktopAI
                 if (result != null && result.success)
                 {
                     ApplyPanelBootstrapToScene(result, false, false);
+                    launchPanel = ResolveControlHostPanel(result);
+                    launchSection = ResolveControlHostSection(result);
                 }
             }
 
-            bool launched = controlBridge.TryLaunchOrFocus(settings, normalizedPanel, section);
+            bool launched = controlBridge.TryLaunchOrFocus(settings, launchPanel, launchSection);
             if (!launched)
             {
-                UpdateStatus("控制台尚未安装或未找到可执行文件。");
+                if (!TryFocusInlineControlSurface(launchPanel, launchSection))
+                {
+                    UpdateStatus("控制台尚未安装或未找到可执行文件。");
+                }
             }
         }
 
@@ -5359,6 +5498,10 @@ namespace DesktopAI
                 : backendClient != null ? backendClient.CurrentSessionMode : SessionModes.Chat;
 
         public string CurrentSessionModeDisplayName => ResolveSessionModeDisplayName(CurrentSessionMode);
+
+        public bool IsConversationShellVisible => showConversationShell;
+
+        public bool IsConversationShellPinned => conversationShellPinned;
 
         public ChatModelOptionData[] AvailableChatModels =>
             backendClient != null ? backendClient.AvailableChatModels : Array.Empty<ChatModelOptionData>();
@@ -5400,7 +5543,7 @@ namespace DesktopAI
         {
             if (conversationEntries.Count == 0)
             {
-                return conversationLogBuilder.ToString();
+                return StripConversationColorTagsForShellPanel(conversationLogBuilder.ToString()).Trim();
             }
 
             StringBuilder builder = new StringBuilder();
@@ -5411,10 +5554,20 @@ namespace DesktopAI
                     builder.Append("\n\n");
                 }
 
-                builder.Append(conversationEntries[index]);
+                builder.Append(StripConversationColorTagsForShellPanel(conversationEntries[index]));
             }
 
             return builder.ToString().Trim();
+        }
+
+        private static string StripConversationColorTagsForShellPanel(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                return string.Empty;
+            }
+
+            return ConversationColorTagPattern.Replace(text, string.Empty);
         }
 
         private static string ResolveConversationInputSourceLabel(ConversationTurnRequest turn)
