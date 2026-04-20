@@ -60,6 +60,7 @@ from mode_skills import (
     classify_tool_action,
     infer_chat_light_actions,
     looks_like_code_file_request,
+    looks_like_program_creation_request,
     normalize_mode as normalize_skill_mode,
     resolve_route_strategy,
     select_active_skill_ids,
@@ -5639,12 +5640,143 @@ def _infer_requested_editor_hint_from_text(text: str) -> str:
     return "auto"
 
 
-def _extract_first_fenced_code_block(response_text: str) -> str:
-    match = re.search(r"```[^\n`]*\n(.*?)```", str(response_text or ""), re.DOTALL)
+def _extract_first_fenced_code_block_parts(response_text: str) -> Tuple[str, str]:
+    match = re.search(r"```([^\n`]*)\n(.*?)```", str(response_text or ""), re.DOTALL)
     if not match:
+        return "", ""
+
+    language_hint = str(match.group(1) or "").strip().lower()
+    code_block = _normalize_write_file_content(match.group(0))
+    return code_block, language_hint
+
+
+def _extract_first_fenced_code_block(response_text: str) -> str:
+    code_block, _language_hint = _extract_first_fenced_code_block_parts(response_text)
+    return code_block
+
+
+def _infer_extension_from_context(user_message: str, language_hint: str) -> str:
+    normalized_hint = str(language_hint or "").strip().lower()
+    normalized_message = str(user_message or "").strip().lower()
+    alias_to_extension = {
+        "py": "py",
+        "python": "py",
+        "c#": "cs",
+        "csharp": "cs",
+        "cs": "cs",
+        "java": "java",
+        "kotlin": "kt",
+        "kt": "kt",
+        "kts": "kts",
+        "javascript": "js",
+        "js": "js",
+        "typescript": "ts",
+        "ts": "ts",
+        "tsx": "tsx",
+        "jsx": "jsx",
+        "go": "go",
+        "golang": "go",
+        "rust": "rs",
+        "rs": "rs",
+        "cpp": "cpp",
+        "c++": "cpp",
+        "cc": "cpp",
+        "c": "c",
+        "swift": "swift",
+        "html": "html",
+        "css": "css",
+        "scss": "scss",
+        "json": "json",
+        "yaml": "yaml",
+        "yml": "yml",
+        "xml": "xml",
+        "sql": "sql",
+        "bash": "sh",
+        "shell": "sh",
+        "sh": "sh",
+        "powershell": "ps1",
+        "ps1": "ps1",
+    }
+
+    if normalized_hint in alias_to_extension:
+        return alias_to_extension[normalized_hint]
+
+    message_keywords_to_extension = (
+        ("python", "py"),
+        ("c#", "cs"),
+        ("csharp", "cs"),
+        ("kotlin", "kt"),
+        ("java", "java"),
+        ("typescript", "ts"),
+        ("javascript", "js"),
+        ("rust", "rs"),
+        ("golang", "go"),
+        ("go ", "go"),
+        ("swift", "swift"),
+        ("html", "html"),
+        ("css", "css"),
+        ("json", "json"),
+        ("yaml", "yaml"),
+        ("xml", "xml"),
+        ("sql", "sql"),
+        ("bash", "sh"),
+        ("shell", "sh"),
+        ("powershell", "ps1"),
+    )
+
+    for keyword, extension in message_keywords_to_extension:
+        if keyword in normalized_message:
+            return extension
+
+    return "txt"
+
+
+def _build_default_file_name(extension: str) -> str:
+    normalized_extension = str(extension or "").strip().lower()
+    if not normalized_extension:
+        normalized_extension = "txt"
+
+    defaults = {
+        "py": "main.py",
+        "cs": "Program.cs",
+        "java": "Main.java",
+        "kt": "Main.kt",
+        "kts": "main.kts",
+        "js": "main.js",
+        "ts": "main.ts",
+        "tsx": "main.tsx",
+        "jsx": "main.jsx",
+        "go": "main.go",
+        "rs": "main.rs",
+        "cpp": "main.cpp",
+        "c": "main.c",
+        "swift": "main.swift",
+        "html": "index.html",
+        "css": "styles.css",
+        "scss": "styles.scss",
+        "json": "data.json",
+        "yaml": "data.yaml",
+        "yml": "data.yml",
+        "xml": "layout.xml",
+        "sql": "query.sql",
+        "sh": "main.sh",
+        "ps1": "main.ps1",
+        "txt": "main.txt",
+    }
+    return defaults.get(normalized_extension, f"main.{normalized_extension}")
+
+
+def _resolve_requested_or_default_file_path(user_message: str, response_text: str) -> str:
+    requested_path = _extract_requested_file_path(user_message)
+    if requested_path:
+        return requested_path
+
+    code_content, language_hint = _extract_first_fenced_code_block_parts(response_text)
+    if not code_content.strip():
         return ""
 
-    return _normalize_write_file_content(match.group(0))
+    extension = _infer_extension_from_context(user_message, language_hint)
+    return _build_default_file_name(extension)
 
 
 def _prepend_file_materialization_note(visible_response: str, note: str) -> str:
@@ -5660,12 +5792,11 @@ def _prepend_file_materialization_note(visible_response: str, note: str) -> str:
 
 
 def _synthesize_write_file_command_from_response(user_message: str, response_text: str):
-    requested_path = _extract_requested_file_path(user_message)
-    if not requested_path:
-        return None
-
+    requested_path = _resolve_requested_or_default_file_path(user_message, response_text)
     code_content = _extract_first_fenced_code_block(response_text)
     if not code_content.strip():
+        return None
+    if not requested_path:
         return None
 
     payload = _create_write_file_command_payload(
@@ -5688,7 +5819,8 @@ async def _ensure_file_request_materialization_response(
 ) -> Tuple[str, List[Tuple[Any, ...]], Optional[Any], Optional[str], bool]:
     clean_response, parsed_commands = parse_commands(response_text)
     visible_response = clean_response or "……"
-    if turn_context.get("mode") != "coding" or not looks_like_code_file_request(user_message):
+    materialization_requested = looks_like_code_file_request(user_message) or looks_like_program_creation_request(user_message)
+    if turn_context.get("mode") != "coding" or not materialization_requested:
         return visible_response, parsed_commands, None, None, False
 
     if any(command[0] == "write_file" for command in parsed_commands):
@@ -6375,7 +6507,11 @@ async def run_direct_chat_turn(
         status = 503 if get_configuration_error(effective_model_id) == error else 500
         return None, error, status, error_code
 
-    if turn_context.get("mode") == "coding" and looks_like_code_file_request(user_message):
+    should_materialize_file = turn_context.get("mode") == "coding" and (
+        looks_like_code_file_request(user_message) or
+        looks_like_program_creation_request(user_message)
+    )
+    if should_materialize_file:
         visible_response, parsed_commands, repaired_profile, repaired_error_code, _repaired = await _ensure_file_request_materialization_response(
             user_message,
             response,

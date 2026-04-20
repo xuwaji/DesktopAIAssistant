@@ -292,6 +292,17 @@ class ModeSkillsTests(unittest.TestCase):
         self.assertEqual(command[3]["editor"], "cursor")
         self.assertIn("print('hello')", command[3]["content"])
 
+    def test_synthesize_write_file_command_from_response_infers_default_file_when_path_missing(self) -> None:
+        command = _synthesize_write_file_command_from_response(
+            "请帮我做一个 Python 程序，直接给我可运行版本",
+            "可以，代码如下：\n```python\nprint('hello world')\n```",
+        )
+
+        self.assertIsNotNone(command)
+        self.assertEqual(command[0], "write_file")
+        self.assertEqual(command[1], "main.py")
+        self.assertIn("print('hello world')", command[3]["content"])
+
     def test_ensure_file_request_materialization_response_retries_when_missing_writefile(self) -> None:
         turn_context = {
             "mode": "coding",
