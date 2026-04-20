@@ -35,6 +35,43 @@ namespace DesktopAI
         private const float ShortTransientRejectMinPeak = 0.32f;
         private const float VeryShortTransientRejectMaxRms = 0.01f;
         private const float VeryShortTransientRejectMaxPeak = 0.24f;
+        private static readonly Regex FirstFencedCodeBlockRegex = new Regex(
+            @"```([^\n`]*)\n(.*?)```",
+            RegexOptions.Compiled | RegexOptions.Singleline);
+        private static readonly Regex[] RequestedFilePathPatterns =
+        {
+            new Regex(@"`([^`\r\n]+\.[A-Za-z0-9_+\-]+)`", RegexOptions.Compiled),
+            new Regex(@"([A-Za-z]:[\\/][^\s""'`<>|?*]+\.[A-Za-z0-9_+\-]+)", RegexOptions.Compiled),
+            new Regex(@"((?:[A-Za-z0-9_.\-]+[\\/])*[A-Za-z0-9_.\-]+\.[A-Za-z0-9_+\-]+)", RegexOptions.Compiled),
+        };
+        private static readonly string[] FileMaterializationKeywords =
+        {
+            "文件",
+            "保存",
+            "写入",
+            "生成",
+            "创建",
+            "新建",
+            "脚本",
+            "file",
+            "save",
+            "write",
+            "create",
+            "generate",
+        };
+        private static readonly string[] ProgramCreationKeywords =
+        {
+            "程序",
+            "项目",
+            "代码",
+            "编译",
+            "工程",
+            "program",
+            "project",
+            "source code",
+            "starter",
+            "scaffold",
+        };
 
         [Header("Backend Server")]
         [SerializeField] private string serverUrl = Config.BACKEND_URL;
@@ -983,7 +1020,15 @@ namespace DesktopAI
                 ChatResponse response = JsonUtility.FromJson<ChatResponse>(request.downloadHandler.text);
                 if (response != null && response.success)
                 {
-                    LogCommandBatch("Chat", route, requestedMode, response.mode, response.route_strategy, response.commands);
+                    CommandInfo[] effectiveCommands = BuildEffectiveCommandBatchWithClientFileFallback(
+                        message,
+                        requestedMode,
+                        response.mode,
+                        response.route_strategy,
+                        response.response,
+                        response.commands,
+                        "Chat");
+                    LogCommandBatch("Chat", route, requestedMode, response.mode, response.route_strategy, effectiveCommands);
                     if (string.IsNullOrWhiteSpace(threadIdOverride) && !string.IsNullOrWhiteSpace(response.thread_id))
                     {
                         conversationThreadId = response.thread_id.Trim();
@@ -1003,7 +1048,7 @@ namespace DesktopAI
                         OnAssistantReply?.Invoke(reply);
                         OnAIResponse?.Invoke(displayResponse);
                     }
-                    RaiseCommandEvents(response.commands);
+                    RaiseCommandEvents(effectiveCommands);
                     return ChatAttemptResult.SuccessResult(request, displayResponse, reply, requestTimer.ElapsedMilliseconds);
                 }
 
@@ -1828,7 +1873,15 @@ namespace DesktopAI
                     OneShotResponse response = JsonUtility.FromJson<OneShotResponse>(responseText);
                     if (response.success)
                     {
-                        LogCommandBatch("One-shot", route, requestedMode, response.mode, response.route_strategy, response.commands);
+                        CommandInfo[] effectiveCommands = BuildEffectiveCommandBatchWithClientFileFallback(
+                            response.text,
+                            requestedMode,
+                            response.mode,
+                            response.route_strategy,
+                            response.response,
+                            response.commands,
+                            "One-shot");
+                        LogCommandBatch("One-shot", route, requestedMode, response.mode, response.route_strategy, effectiveCommands);
                         if (!string.IsNullOrWhiteSpace(response.thread_id))
                         {
                             conversationThreadId = response.thread_id.Trim();
@@ -1845,7 +1898,7 @@ namespace DesktopAI
                             response.model_name);
                         OnAssistantReply?.Invoke(reply);
                         OnAIResponse?.Invoke(displayResponse);
-                        RaiseCommandEvents(response.commands);
+                        RaiseCommandEvents(effectiveCommands);
                         return displayResponse;
                     }
 
@@ -6482,6 +6535,431 @@ namespace DesktopAI
                     $"approved={command.approved}, executed={command.executed}, queued={command.queued}, output={command.output}, " +
                     $"path={command.path}, editor={command.editor}, contentLength={(command.content == null ? 0 : command.content.Length)}");
             }
+        }
+
+        private CommandInfo[] BuildEffectiveCommandBatchWithClientFileFallback(
+            string userMessage,
+            string requestedMode,
+            string responseMode,
+            string routeStrategy,
+            string responseText,
+            CommandInfo[] commands,
+            string operationName)
+        {
+            if (commands != null && commands.Length > 0)
+            {
+                return commands;
+            }
+
+            if (!ShouldAttemptClientWriteFileFallback(
+                    userMessage,
+                    requestedMode,
+                    responseMode,
+                    routeStrategy,
+                    responseText))
+            {
+                return commands;
+            }
+
+            if (!TrySynthesizeWriteFileCommandFromResponse(
+                    userMessage,
+                    responseText,
+                    out CommandInfo synthesizedCommand,
+                    out string fallbackReason))
+            {
+                Debug.Log($"[Backend] {operationName} client write_file fallback skipped. {fallbackReason}");
+                return commands;
+            }
+
+            Debug.Log(
+                $"[Backend] {operationName} synthesized local write_file fallback. " +
+                $"path={synthesizedCommand.path}, reason={fallbackReason}, " +
+                $"requestedMode={SessionModes.Normalize(requestedMode)}, responseMode={SessionModes.Normalize(responseMode)}, routeStrategy={routeStrategy}");
+            return new[] { synthesizedCommand };
+        }
+
+        private bool ShouldAttemptClientWriteFileFallback(
+            string userMessage,
+            string requestedMode,
+            string responseMode,
+            string routeStrategy,
+            string responseText)
+        {
+            if (!directFileGenerationEnabled ||
+                string.IsNullOrWhiteSpace(responseText) ||
+                responseText.IndexOf("```", StringComparison.Ordinal) < 0)
+            {
+                return false;
+            }
+
+            bool codingLikeMode =
+                string.Equals(SessionModes.Normalize(requestedMode), SessionModes.Coding, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(SessionModes.Normalize(responseMode), SessionModes.Coding, StringComparison.OrdinalIgnoreCase);
+            bool codingLikeRoute =
+                !string.IsNullOrWhiteSpace(routeStrategy) &&
+                routeStrategy.IndexOf("coding", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (!codingLikeMode && !codingLikeRoute)
+            {
+                return false;
+            }
+
+            return LooksLikeFileMaterializationRequest(userMessage) ||
+                   LooksLikeProgramCreationRequest(userMessage) ||
+                   TryExtractRequestedFilePath(userMessage, out _);
+        }
+
+        private bool TrySynthesizeWriteFileCommandFromResponse(
+            string userMessage,
+            string responseText,
+            out CommandInfo command,
+            out string reason)
+        {
+            command = null;
+            reason = string.Empty;
+
+            if (!TryExtractFirstFencedCodeBlockParts(responseText, out string codeBlock, out string languageHint))
+            {
+                reason = "response has no fenced code block";
+                return false;
+            }
+
+            string targetPath = ResolveRequestedOrDefaultFilePath(userMessage, languageHint);
+            if (string.IsNullOrWhiteSpace(targetPath))
+            {
+                reason = "failed to infer target path";
+                return false;
+            }
+
+            command = new CommandInfo
+            {
+                type = "write_file",
+                value = targetPath,
+                path = targetPath,
+                content = codeBlock,
+                editor = InferRequestedEditorHintFromText(userMessage),
+                open_in_editor = true,
+                overwrite = true,
+                queued = true,
+                output = "Queued local write_file fallback synthesized from markdown response.",
+            };
+            reason = $"materialized {targetPath}";
+            return true;
+        }
+
+        private static bool LooksLikeFileMaterializationRequest(string userMessage)
+        {
+            return ContainsAnyKeyword(userMessage, FileMaterializationKeywords);
+        }
+
+        private static bool LooksLikeProgramCreationRequest(string userMessage)
+        {
+            return ContainsAnyKeyword(userMessage, ProgramCreationKeywords);
+        }
+
+        private static bool ContainsAnyKeyword(string text, string[] keywords)
+        {
+            if (string.IsNullOrWhiteSpace(text) || keywords == null || keywords.Length == 0)
+            {
+                return false;
+            }
+
+            string haystack = text.Trim();
+            for (int index = 0; index < keywords.Length; index++)
+            {
+                string keyword = keywords[index];
+                if (string.IsNullOrWhiteSpace(keyword))
+                {
+                    continue;
+                }
+
+                if (haystack.IndexOf(keyword, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static string ResolveRequestedOrDefaultFilePath(string userMessage, string languageHint)
+        {
+            if (TryExtractRequestedFilePath(userMessage, out string requestedPath))
+            {
+                return requestedPath;
+            }
+
+            string extension = InferExtensionFromContext(userMessage, languageHint);
+            return BuildDefaultFileName(extension);
+        }
+
+        private static bool TryExtractRequestedFilePath(string text, out string requestedPath)
+        {
+            requestedPath = string.Empty;
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return false;
+            }
+
+            for (int patternIndex = 0; patternIndex < RequestedFilePathPatterns.Length; patternIndex++)
+            {
+                MatchCollection matches = RequestedFilePathPatterns[patternIndex].Matches(text);
+                for (int matchIndex = 0; matchIndex < matches.Count; matchIndex++)
+                {
+                    Match match = matches[matchIndex];
+                    if (!match.Success || match.Groups.Count < 2)
+                    {
+                        continue;
+                    }
+
+                    string candidate = (match.Groups[1].Value ?? string.Empty)
+                        .Trim()
+                        .Trim('"', '\'', '`', '<', '>', '[', ']', '(', ')', '{', '}', '，', '。', '！', '？', ',', '.', ';', '；', ':', '：');
+                    if (!TryNormalizeRequestedPathCandidate(candidate, out requestedPath))
+                    {
+                        continue;
+                    }
+
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool TryNormalizeRequestedPathCandidate(string candidate, out string normalizedPath)
+        {
+            normalizedPath = string.Empty;
+            if (string.IsNullOrWhiteSpace(candidate))
+            {
+                return false;
+            }
+
+            string normalized = candidate.Trim().Replace("\\\\", "\\");
+            if (normalized.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                normalized.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+                normalized.IndexOf("://", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return false;
+            }
+
+            if (normalized.EndsWith("\\", StringComparison.Ordinal) ||
+                normalized.EndsWith("/", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            if (normalized.IndexOfAny(new[] { '"', '<', '>', '|', '*', '?' }) >= 0)
+            {
+                return false;
+            }
+
+            string extension = Path.GetExtension(normalized);
+            if (string.IsNullOrWhiteSpace(extension) || extension.Length > 12)
+            {
+                return false;
+            }
+
+            normalizedPath = normalized;
+            return true;
+        }
+
+        private static bool TryExtractFirstFencedCodeBlockParts(
+            string responseText,
+            out string codeBlock,
+            out string languageHint)
+        {
+            codeBlock = string.Empty;
+            languageHint = string.Empty;
+
+            if (string.IsNullOrWhiteSpace(responseText))
+            {
+                return false;
+            }
+
+            Match match = FirstFencedCodeBlockRegex.Match(responseText);
+            if (!match.Success || match.Groups.Count < 3)
+            {
+                return false;
+            }
+
+            languageHint = (match.Groups[1].Value ?? string.Empty).Trim().ToLowerInvariant();
+            codeBlock = NormalizeWriteFileContent(match.Groups[2].Value ?? string.Empty);
+            return !string.IsNullOrWhiteSpace(codeBlock);
+        }
+
+        private static string NormalizeWriteFileContent(string content)
+        {
+            if (string.IsNullOrEmpty(content))
+            {
+                return string.Empty;
+            }
+
+            string normalized = content.Replace("\r\n", "\n");
+            if (normalized.StartsWith("\n", StringComparison.Ordinal))
+            {
+                normalized = normalized.Substring(1);
+            }
+
+            return normalized;
+        }
+
+        private static string InferExtensionFromContext(string userMessage, string languageHint)
+        {
+            string normalizedHint = string.IsNullOrWhiteSpace(languageHint)
+                ? string.Empty
+                : languageHint.Trim().ToLowerInvariant();
+            string normalizedMessage = string.IsNullOrWhiteSpace(userMessage)
+                ? string.Empty
+                : userMessage.Trim().ToLowerInvariant();
+
+            switch (normalizedHint)
+            {
+                case "py":
+                case "python":
+                    return "py";
+                case "c#":
+                case "csharp":
+                case "cs":
+                    return "cs";
+                case "java":
+                    return "java";
+                case "kotlin":
+                case "kt":
+                    return "kt";
+                case "kts":
+                    return "kts";
+                case "javascript":
+                case "js":
+                    return "js";
+                case "typescript":
+                case "ts":
+                    return "ts";
+                case "tsx":
+                    return "tsx";
+                case "jsx":
+                    return "jsx";
+                case "go":
+                case "golang":
+                    return "go";
+                case "rust":
+                case "rs":
+                    return "rs";
+                case "cpp":
+                case "c++":
+                case "cc":
+                    return "cpp";
+                case "c":
+                    return "c";
+                case "swift":
+                    return "swift";
+                case "html":
+                    return "html";
+                case "css":
+                    return "css";
+                case "scss":
+                    return "scss";
+                case "json":
+                    return "json";
+                case "yaml":
+                    return "yaml";
+                case "yml":
+                    return "yml";
+                case "xml":
+                    return "xml";
+                case "sql":
+                    return "sql";
+                case "bash":
+                case "shell":
+                case "sh":
+                    return "sh";
+                case "powershell":
+                case "ps1":
+                    return "ps1";
+            }
+
+            if (normalizedMessage.IndexOf("python", StringComparison.OrdinalIgnoreCase) >= 0) return "py";
+            if (normalizedMessage.IndexOf("c#", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                normalizedMessage.IndexOf("csharp", StringComparison.OrdinalIgnoreCase) >= 0) return "cs";
+            if (normalizedMessage.IndexOf("kotlin", StringComparison.OrdinalIgnoreCase) >= 0) return "kt";
+            if (normalizedMessage.IndexOf("java", StringComparison.OrdinalIgnoreCase) >= 0) return "java";
+            if (normalizedMessage.IndexOf("typescript", StringComparison.OrdinalIgnoreCase) >= 0) return "ts";
+            if (normalizedMessage.IndexOf("javascript", StringComparison.OrdinalIgnoreCase) >= 0) return "js";
+            if (normalizedMessage.IndexOf("rust", StringComparison.OrdinalIgnoreCase) >= 0) return "rs";
+            if (normalizedMessage.IndexOf("golang", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                normalizedMessage.IndexOf("go ", StringComparison.OrdinalIgnoreCase) >= 0) return "go";
+            if (normalizedMessage.IndexOf("swift", StringComparison.OrdinalIgnoreCase) >= 0) return "swift";
+            if (normalizedMessage.IndexOf("html", StringComparison.OrdinalIgnoreCase) >= 0) return "html";
+            if (normalizedMessage.IndexOf("css", StringComparison.OrdinalIgnoreCase) >= 0) return "css";
+            if (normalizedMessage.IndexOf("json", StringComparison.OrdinalIgnoreCase) >= 0) return "json";
+            if (normalizedMessage.IndexOf("yaml", StringComparison.OrdinalIgnoreCase) >= 0) return "yaml";
+            if (normalizedMessage.IndexOf("xml", StringComparison.OrdinalIgnoreCase) >= 0) return "xml";
+            if (normalizedMessage.IndexOf("sql", StringComparison.OrdinalIgnoreCase) >= 0) return "sql";
+            if (normalizedMessage.IndexOf("bash", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                normalizedMessage.IndexOf("shell", StringComparison.OrdinalIgnoreCase) >= 0) return "sh";
+            if (normalizedMessage.IndexOf("powershell", StringComparison.OrdinalIgnoreCase) >= 0) return "ps1";
+
+            return "txt";
+        }
+
+        private static string BuildDefaultFileName(string extension)
+        {
+            string normalizedExtension = string.IsNullOrWhiteSpace(extension)
+                ? "txt"
+                : extension.Trim().ToLowerInvariant();
+            return normalizedExtension switch
+            {
+                "py" => "main.py",
+                "cs" => "Program.cs",
+                "java" => "Main.java",
+                "kt" => "Main.kt",
+                "kts" => "main.kts",
+                "js" => "main.js",
+                "ts" => "main.ts",
+                "tsx" => "main.tsx",
+                "jsx" => "main.jsx",
+                "go" => "main.go",
+                "rs" => "main.rs",
+                "cpp" => "main.cpp",
+                "c" => "main.c",
+                "swift" => "main.swift",
+                "html" => "index.html",
+                "css" => "styles.css",
+                "scss" => "styles.scss",
+                "json" => "data.json",
+                "yaml" => "data.yaml",
+                "yml" => "data.yml",
+                "xml" => "layout.xml",
+                "sql" => "query.sql",
+                "sh" => "main.sh",
+                "ps1" => "main.ps1",
+                _ => $"main.{normalizedExtension}",
+            };
+        }
+
+        private static string InferRequestedEditorHintFromText(string text)
+        {
+            string normalized = string.IsNullOrWhiteSpace(text)
+                ? string.Empty
+                : text.Trim().ToLowerInvariant();
+            if (normalized.IndexOf("cursor", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return PreferredCodeEditors.Cursor;
+            }
+
+            if (normalized.IndexOf("vs code", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                normalized.IndexOf("vscode", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                normalized.IndexOf("visual studio code", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return PreferredCodeEditors.VSCode;
+            }
+
+            if (normalized.IndexOf("android studio", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                normalized.IndexOf("androidstudio", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return PreferredCodeEditors.AndroidStudio;
+            }
+
+            return PreferredCodeEditors.Auto;
         }
 
         private string ResolveSelectedModelIdForCurrentRoute()

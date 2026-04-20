@@ -5629,7 +5629,8 @@ namespace DesktopAI
             backendClient.IsInitialized &&
             !backendClient.IsRecording &&
             !isWakeWordFollowUpRecordingActive &&
-            isProcessing;
+            isProcessing &&
+            !IsAssistantSpeechPresentationLive();
 
         public bool CanAcceptVoiceInputDuringReply =>
             CanAcceptVoiceInputWhileBusy &&

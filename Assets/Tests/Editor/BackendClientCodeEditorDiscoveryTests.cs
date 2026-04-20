@@ -234,5 +234,56 @@ namespace DesktopAI.Tests.Editor
             Assert.Greater(arrayScore, earbudsScore);
             Assert.Greater(earbudsScore, virtualScore);
         }
+
+        [Test]
+        public void FileFallback_ExtractsRequestedPath_FromBacktickedPrompt()
+        {
+            MethodInfo method = GetRequiredMethod("TryExtractRequestedFilePath");
+            object[] args =
+            {
+                "请创建 `scripts/main.py` 并保存",
+                null,
+            };
+
+            object result = method.Invoke(null, args);
+
+            Assert.IsInstanceOf<bool>(result);
+            Assert.IsTrue((bool)result);
+            Assert.AreEqual("scripts/main.py", (string)args[1]);
+        }
+
+        [Test]
+        public void FileFallback_DefaultPath_UsesLanguageHint_WhenPromptHasNoFilename()
+        {
+            MethodInfo method = GetRequiredMethod("ResolveRequestedOrDefaultFilePath");
+
+            object result = method.Invoke(null, new object[]
+            {
+                "帮我写一个 Python 示例程序",
+                "python",
+            });
+
+            Assert.IsInstanceOf<string>(result);
+            Assert.AreEqual("main.py", (string)result);
+        }
+
+        [Test]
+        public void FileFallback_ParsesFirstFencedCodeBlock()
+        {
+            MethodInfo method = GetRequiredMethod("TryExtractFirstFencedCodeBlockParts");
+            object[] args =
+            {
+                "下面是代码：\n```python\nprint('hello')\n```\n还有说明",
+                null,
+                null,
+            };
+
+            object result = method.Invoke(null, args);
+
+            Assert.IsInstanceOf<bool>(result);
+            Assert.IsTrue((bool)result);
+            Assert.AreEqual("python", (string)args[2]);
+            StringAssert.Contains("print('hello')", (string)args[1]);
+        }
     }
 }
