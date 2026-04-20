@@ -46,6 +46,7 @@ namespace DesktopAI
         private const float WakeFollowUpStreamingCompletionTimeoutSeconds = 24f;
         private const int WakeFollowUpStreamingPromptTailChars = 20;
         private const int MaxConversationEntries = 120;
+        private const float AssistantStreamChunkGapHoldSeconds = 2.6f;
         private const string ConversationInputSourceTyped = "typed";
         private const string ConversationInputSourceVoice = "voice";
         private const string WakeFollowUpSttPurpose = "wake_followup";
@@ -170,6 +171,9 @@ namespace DesktopAI
         private Task wakeWordFollowUpStreamingRecognitionTask = Task.CompletedTask;
         private string wakeWordFollowUpPreRollTranscript;
         private Task<string> wakeWordFollowUpPreRollRecognitionTask = Task.FromResult<string>(null);
+        private string activeAssistantStreamId = string.Empty;
+        private bool assistantStreamAwaitingFinalChunk;
+        private float lastAssistantStreamChunkQueuedAt = -999f;
         private bool manualRecordingStopRequested;
         private string currentStatusText = string.Empty;
         private readonly StringBuilder conversationLogBuilder = new StringBuilder();
@@ -3441,6 +3445,7 @@ namespace DesktopAI
         private void QueueAssistantReplyForPlayback(AssistantReply reply)
         {
             AssistantReply resolvedReply = reply ?? AssistantReply.CreateTextOnly("……");
+            TrackAssistantStreamReply(resolvedReply);
             InsertAssistantReplyForPlayback(resolvedReply);
             if (!resolvedReply.SkipConversationLine && !string.IsNullOrWhiteSpace(resolvedReply.StreamId))
             {
@@ -3588,11 +3593,57 @@ namespace DesktopAI
                 return;
             }
 
+            if (ShouldHoldWakeWordResumeForAssistantStream())
+            {
+                isProcessing = true;
+                wakeWordListener?.SuspendListening(AssistantStreamChunkGapHoldSeconds + 0.35f);
+                UpdateStatus(BuildConversationReplyingStatus());
+                return;
+            }
+
+            ResetAssistantStreamPlaybackState();
             behaviorController?.ReturnToIdle();
             isProcessing = false;
             retryableSpeechErrorPending = false;
             wakeWordListener?.NotifyWakeWordCycleCompleted(WakeWordResumeDelayAfterSpeechSeconds);
             UpdateStatus(BuildIdleStatus());
+        }
+
+        private void TrackAssistantStreamReply(AssistantReply reply)
+        {
+            if (reply == null || string.IsNullOrWhiteSpace(reply.StreamId))
+            {
+                ResetAssistantStreamPlaybackState();
+                return;
+            }
+
+            activeAssistantStreamId = reply.StreamId;
+            lastAssistantStreamChunkQueuedAt = Time.unscaledTime;
+            assistantStreamAwaitingFinalChunk = !reply.IsFinalStreamChunk;
+        }
+
+        private bool ShouldHoldWakeWordResumeForAssistantStream()
+        {
+            if (!assistantStreamAwaitingFinalChunk || string.IsNullOrWhiteSpace(activeAssistantStreamId))
+            {
+                return false;
+            }
+
+            float elapsed = Time.unscaledTime - lastAssistantStreamChunkQueuedAt;
+            if (elapsed <= AssistantStreamChunkGapHoldSeconds)
+            {
+                return true;
+            }
+
+            ResetAssistantStreamPlaybackState();
+            return false;
+        }
+
+        private void ResetAssistantStreamPlaybackState()
+        {
+            activeAssistantStreamId = string.Empty;
+            assistantStreamAwaitingFinalChunk = false;
+            lastAssistantStreamChunkQueuedAt = -999f;
         }
 
         private string BuildManualRecordingStatus()
@@ -4052,6 +4103,7 @@ namespace DesktopAI
             assistantPresentationDispatchId++;
             isConversationTurnProcessorRunning = false;
             isAssistantPresentationActive = false;
+            ResetAssistantStreamPlaybackState();
             nextConversationTurnOutputDisplayId = nextConversationTurnDisplayId;
             CompleteAssistantTurnOutputWait();
             shellInteractiveUntil = Time.unscaledTime + 1.5f;
@@ -4959,6 +5011,7 @@ namespace DesktopAI
             voiceInputInterruptionPending = false;
             manualRecordingStopRequested = false;
             assistantPresentationDispatchId++;
+            ResetAssistantStreamPlaybackState();
             nextConversationTurnOutputDisplayId = nextConversationTurnDisplayId;
             CompleteAssistantTurnOutputWait();
             textSpeechPresenter?.Cancel();

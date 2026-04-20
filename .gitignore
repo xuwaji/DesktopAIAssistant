@@ -84,6 +84,8 @@ Assets/Models/爱莉希雅—霁月婵娟2.0/*
 !Assets/Editor/DesktopAiSceneSanitizer.cs
 !Assets/Editor/DesktopAiSceneSanitizer.cs.meta
 !Assets/Scripts/Core/BackendClient.cs
+!Assets/Scripts/Core/AudioManager.cs
+!Assets/Scripts/Core/AudioManager.cs.meta
 !Assets/Scripts/Core/ConversationInputFieldFocusProxy.cs
 !Assets/Scripts/Core/ConversationInputFieldFocusProxy.cs.meta
 !Assets/Scripts/Core/ConversationModeMarker.cs

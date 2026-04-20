@@ -28,6 +28,26 @@ namespace DesktopAI.Tests.Editor
             return method;
         }
 
+        private static MethodInfo GetRequiredMainSceneControllerInstanceMethod(string name)
+        {
+            MethodInfo method = typeof(MainSceneController).GetMethod(
+                name,
+                BindingFlags.NonPublic | BindingFlags.Instance);
+
+            Assert.NotNull(method, $"Expected MainSceneController.{name} instance method to exist.");
+            return method;
+        }
+
+        private static MethodInfo GetRequiredAudioManagerStaticMethod(string name)
+        {
+            MethodInfo method = typeof(AudioManager).GetMethod(
+                name,
+                BindingFlags.NonPublic | BindingFlags.Static);
+
+            Assert.NotNull(method, $"Expected AudioManager.{name} static method to exist.");
+            return method;
+        }
+
         private static object CreateConversationTurnRequest(int displayId, string command = "测试命令")
         {
             Type turnType = typeof(MainSceneController).GetNestedType(
@@ -393,6 +413,92 @@ namespace DesktopAI.Tests.Editor
             {
                 UnityEngine.Object.DestroyImmediate(gameObject);
             }
+        }
+
+        [Test]
+        public void AssistantStreamGapHold_HoldsWakeResume_WhileAwaitingFinalChunk()
+        {
+            MethodInfo method = GetRequiredMainSceneControllerInstanceMethod("ShouldHoldWakeWordResumeForAssistantStream");
+            FieldInfo awaitingField = typeof(MainSceneController).GetField(
+                "assistantStreamAwaitingFinalChunk",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            FieldInfo streamIdField = typeof(MainSceneController).GetField(
+                "activeAssistantStreamId",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            FieldInfo queuedAtField = typeof(MainSceneController).GetField(
+                "lastAssistantStreamChunkQueuedAt",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            Assert.NotNull(awaitingField);
+            Assert.NotNull(streamIdField);
+            Assert.NotNull(queuedAtField);
+
+            GameObject gameObject = new GameObject("MainSceneControllerStreamHoldTests");
+            try
+            {
+                MainSceneController controller = gameObject.AddComponent<MainSceneController>();
+                awaitingField.SetValue(controller, true);
+                streamIdField.SetValue(controller, "stream-gap-hold");
+                queuedAtField.SetValue(controller, Time.unscaledTime);
+
+                Assert.True((bool)method.Invoke(controller, null));
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(gameObject);
+            }
+        }
+
+        [Test]
+        public void AssistantStreamGapHold_ResetsState_WhenGapTimeoutExpires()
+        {
+            MethodInfo method = GetRequiredMainSceneControllerInstanceMethod("ShouldHoldWakeWordResumeForAssistantStream");
+            FieldInfo awaitingField = typeof(MainSceneController).GetField(
+                "assistantStreamAwaitingFinalChunk",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            FieldInfo streamIdField = typeof(MainSceneController).GetField(
+                "activeAssistantStreamId",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            FieldInfo queuedAtField = typeof(MainSceneController).GetField(
+                "lastAssistantStreamChunkQueuedAt",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            Assert.NotNull(awaitingField);
+            Assert.NotNull(streamIdField);
+            Assert.NotNull(queuedAtField);
+
+            GameObject gameObject = new GameObject("MainSceneControllerStreamResetTests");
+            try
+            {
+                MainSceneController controller = gameObject.AddComponent<MainSceneController>();
+                awaitingField.SetValue(controller, true);
+                streamIdField.SetValue(controller, "stream-gap-timeout");
+                queuedAtField.SetValue(controller, Time.unscaledTime - 100f);
+
+                Assert.False((bool)method.Invoke(controller, null));
+                Assert.False((bool)awaitingField.GetValue(controller));
+                Assert.AreEqual(string.Empty, (string)streamIdField.GetValue(controller));
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(gameObject);
+            }
+        }
+
+        [Test]
+        public void AudioTailFade_ForcesLastSampleToSilence()
+        {
+            MethodInfo method = GetRequiredAudioManagerStaticMethod("ApplyPlaybackEdgeFade");
+
+            int sampleRate = 16000;
+            float[] samples = new float[sampleRate];
+            for (int index = 0; index < samples.Length; index++)
+            {
+                float time = index / (float)sampleRate;
+                samples[index] = 0.45f * Mathf.Sin(time * 440f * Mathf.PI * 2f);
+            }
+
+            method.Invoke(null, new object[] { samples, sampleRate, 1 });
+
+            Assert.AreEqual(0f, samples[samples.Length - 1]);
         }
     }
 }
