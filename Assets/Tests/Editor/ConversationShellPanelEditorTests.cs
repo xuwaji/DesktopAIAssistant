@@ -478,6 +478,67 @@ namespace DesktopAI.Tests.Editor
             }
         }
 
+        [Test]
+        public void EnsureModeSegmentSprites_ReassignsMissingSpritesBeforeSegmentedLayout()
+        {
+            MethodInfo buildSidebarMethod = typeof(ConversationShellPanel).GetMethod(
+                "BuildSidebar",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            MethodInfo ensureSpritesMethod = typeof(ConversationShellPanel).GetMethod(
+                "EnsureModeSegmentSprites",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+
+            Assert.NotNull(buildSidebarMethod, "Expected ConversationShellPanel.BuildSidebar to exist.");
+            Assert.NotNull(ensureSpritesMethod, "Expected ConversationShellPanel.EnsureModeSegmentSprites to exist.");
+
+            GameObject panelObject = new GameObject("ConversationShellPanel", typeof(RectTransform));
+            GameObject sidebarRoot = new GameObject(
+                "SidebarContent",
+                typeof(RectTransform),
+                typeof(VerticalLayoutGroup),
+                typeof(ContentSizeFitter));
+            try
+            {
+                ConversationShellPanel panel = panelObject.AddComponent<ConversationShellPanel>();
+                buildSidebarMethod.Invoke(panel, new object[] { sidebarRoot.GetComponent<RectTransform>() });
+
+                SegmentedControl segmentedControl = sidebarRoot.GetComponentInChildren<SegmentedControl>(true);
+                Assert.NotNull(segmentedControl, "Expected segmented control to exist before sprite repair.");
+
+                Image containerImage = segmentedControl.GetComponent<Image>();
+                Button[] segmentButtons = segmentedControl.GetComponentsInChildren<Button>(true);
+                Assert.GreaterOrEqual(segmentButtons.Length, 2, "Expected at least two segment buttons.");
+
+                if (containerImage != null)
+                {
+                    containerImage.sprite = null;
+                }
+
+                segmentButtons[0].image.sprite = null;
+                segmentButtons[1].image.sprite = null;
+
+                ensureSpritesMethod.Invoke(panel, null);
+
+                if (containerImage != null)
+                {
+                    Assert.NotNull(containerImage.sprite, "Expected segmented control container sprite to be restored.");
+                }
+
+                Assert.That(
+                    segmentButtons.All(button => button.image != null && button.image.sprite != null),
+                    Is.True,
+                    "Expected all segment buttons to have a valid sprite after repair.");
+                Assert.DoesNotThrow(
+                    segmentedControl.LayoutSegments,
+                    "Expected segmented control layout to handle repaired button sprites without throwing.");
+            }
+            finally
+            {
+                Object.DestroyImmediate(sidebarRoot);
+                Object.DestroyImmediate(panelObject);
+            }
+        }
+
         [TestCase("conversation", null, "ConversationCard")]
         [TestCase("history", null, "RecentSessionsCard")]
         [TestCase("settings", null, "EditorCard")]

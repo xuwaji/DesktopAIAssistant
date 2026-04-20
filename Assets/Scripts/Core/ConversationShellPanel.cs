@@ -1083,6 +1083,7 @@ namespace DesktopAI
             CreateModeButton(modeContainer, "陪伴", SessionModes.Companion, segmented: true);
             CreateModeButton(modeContainer, "聊天", SessionModes.Chat, segmented: true);
             CreateModeButton(modeContainer, "编程", SessionModes.Coding, segmented: true);
+            EnsureModeSegmentSprites();
 
             actionsCard = CreateSectionCard(
                 parent,
@@ -1349,6 +1350,7 @@ namespace DesktopAI
 
             if (modeSegmentedControl != null)
             {
+                EnsureModeSegmentSprites();
                 int selectedIndex = -1;
                 for (int index = 0; index < modeButtons.Count; index++)
                 {
@@ -1543,6 +1545,7 @@ namespace DesktopAI
         private void CreateModeButton(RectTransform parent, string label, string mode, bool segmented = false)
         {
             Button button = CreateSimpleButton(parent, label, 86f, 40f);
+            EnsureImageSpriteAssigned(button != null ? button.image : null);
             if (segmented && button.GetComponent<Segment>() == null)
             {
                 button.gameObject.AddComponent<Segment>();
@@ -1561,23 +1564,42 @@ namespace DesktopAI
                 "ModeSegments",
                 typeof(RectTransform),
                 typeof(Image),
-                typeof(LayoutElement),
-                typeof(SegmentedControl));
+                typeof(LayoutElement));
             root.transform.SetParent(parent, false);
 
             Image background = root.GetComponent<Image>();
             background.color = new Color(1f, 0.84f, 0.9f, 0.08f);
             ApplySoftOutline(root);
+            EnsureImageSpriteAssigned(background);
 
             LayoutElement layout = root.GetComponent<LayoutElement>();
             layout.preferredHeight = 44f;
             layout.minHeight = 44f;
             layout.flexibleWidth = 1f;
 
-            SegmentedControl control = root.GetComponent<SegmentedControl>();
+            SegmentedControl control = root.AddComponent<SegmentedControl>();
             control.allowSwitchingOff = false;
             modeSegmentedControl = control;
             return control;
+        }
+
+        private void EnsureModeSegmentSprites()
+        {
+            if (modeSegmentedControl != null)
+            {
+                EnsureImageSpriteAssigned(modeSegmentedControl.GetComponent<Image>());
+            }
+
+            for (int index = 0; index < modeButtons.Count; index++)
+            {
+                Button button = modeButtons[index];
+                if (button == null)
+                {
+                    continue;
+                }
+
+                EnsureImageSpriteAssigned(button.image);
+            }
         }
 
         private Button CreatePreferredEditorSelector(Transform parent)
@@ -3764,6 +3786,7 @@ namespace DesktopAI
             Image image = buttonObject.GetComponent<Image>();
             image.color = new Color(1f, 0.78f, 0.87f, 0.24f);
             ApplySoftOutline(buttonObject);
+            EnsureImageSpriteAssigned(image);
             Button button = buttonObject.GetComponent<Button>();
             ColorBlock colors = button.colors;
             colors.normalColor = image.color;
@@ -3793,6 +3816,25 @@ namespace DesktopAI
             label.overflowMode = TextOverflowModes.Ellipsis;
             label.raycastTarget = false;
             return button;
+        }
+
+        private static void EnsureImageSpriteAssigned(Image image)
+        {
+            if (image == null)
+            {
+                return;
+            }
+
+            if (image.sprite == null)
+            {
+                UiChromeFactory.ApplyRoundedImageChrome(image);
+            }
+
+            if (image.sprite != null)
+            {
+                image.type = Image.Type.Sliced;
+                image.preserveAspect = false;
+            }
         }
 
     }
