@@ -15,16 +15,6 @@ namespace DesktopAI
         private const int PlaybackFadeInMinFrames = 16;
         private const int PlaybackFadeOutMinFrames = 96;
         private const float PlaybackDcOffsetNeutralizeThreshold = 0.00005f;
-        private const float PlaybackNoiseGateFrameSeconds = 0.01f;
-        private const float PlaybackNoiseGateMinRms = 0.0028f;
-        private const float PlaybackNoiseGateMinPeak = 0.007f;
-        private const float PlaybackNoiseGateRmsRatio = 0.15f;
-        private const float PlaybackNoiseGatePeakRatio = 0.065f;
-        private const float PlaybackNoiseGateOpenSeconds = 0.004f;
-        private const float PlaybackNoiseGateCloseSeconds = 0.012f;
-        private const float PlaybackNoiseGateFloorGain = 0.035f;
-        private const float PlaybackNoiseGateQuietZeroThreshold = 0.00035f;
-
         private AudioSource audioSource;
         private AudioClip currentClip;
         private int playbackVersion;
@@ -309,7 +299,8 @@ namespace DesktopAI
             }
 
             RemoveDcOffset(parsed.Samples, parsed.Channels);
-            SuppressLowLevelPlaybackArtifacts(parsed.Samples, parsed.SampleRate, parsed.Channels);
+            // The backend already normalizes TTS audio. Re-gating here can misclassify
+            // softer phonemes as static and introduce metallic, choppy playback.
             ApplyPlaybackEdgeFade(parsed.Samples, parsed.SampleRate, parsed.Channels);
             AudioClip clip = AudioClip.Create("TTS_Audio", parsed.FrameCount, parsed.Channels, parsed.SampleRate, false);
             clip.SetData(parsed.Samples, 0);
@@ -365,197 +356,6 @@ namespace DesktopAI
                         Mathf.Clamp(samples[sampleOffset + channelIndex] - offsets[channelIndex], -1f, 1f);
                 }
             }
-        }
-
-        private static void SuppressLowLevelPlaybackArtifacts(float[] samples, int sampleRate, int channels)
-        {
-            if (samples == null || samples.Length == 0 || sampleRate <= 0)
-            {
-                return;
-            }
-
-            int safeChannels = Mathf.Max(1, channels);
-            int sampleFrameCount = samples.Length / safeChannels;
-            if (sampleFrameCount < 8)
-            {
-                return;
-            }
-
-            int analysisFrameSize = Mathf.Clamp(
-                Mathf.RoundToInt(sampleRate * PlaybackNoiseGateFrameSeconds),
-                48,
-                640);
-            int analysisFrameCount = Mathf.Max(1, Mathf.CeilToInt(sampleFrameCount / (float)analysisFrameSize));
-
-            float[] frameRms = new float[analysisFrameCount];
-            float[] framePeak = new float[analysisFrameCount];
-            float maxRms = 0f;
-            float maxPeak = 0f;
-
-            for (int analysisFrameIndex = 0; analysisFrameIndex < analysisFrameCount; analysisFrameIndex++)
-            {
-                int startFrame = analysisFrameIndex * analysisFrameSize;
-                int endFrame = Mathf.Min(sampleFrameCount, startFrame + analysisFrameSize);
-                if (endFrame <= startFrame)
-                {
-                    continue;
-                }
-
-                float localPeak = 0f;
-                double sumSquares = 0d;
-                int countedFrames = 0;
-                for (int frameIndex = startFrame; frameIndex < endFrame; frameIndex++)
-                {
-                    int sampleOffset = frameIndex * safeChannels;
-                    float monoSample = 0f;
-                    for (int channelIndex = 0; channelIndex < safeChannels; channelIndex++)
-                    {
-                        monoSample += samples[sampleOffset + channelIndex];
-                    }
-
-                    monoSample /= safeChannels;
-                    float absolute = Mathf.Abs(monoSample);
-                    if (absolute > localPeak)
-                    {
-                        localPeak = absolute;
-                    }
-
-                    sumSquares += monoSample * monoSample;
-                    countedFrames++;
-                }
-
-                if (countedFrames <= 0)
-                {
-                    continue;
-                }
-
-                float rms = Mathf.Sqrt((float)(sumSquares / countedFrames));
-                frameRms[analysisFrameIndex] = rms;
-                framePeak[analysisFrameIndex] = localPeak;
-                if (rms > maxRms)
-                {
-                    maxRms = rms;
-                }
-
-                if (localPeak > maxPeak)
-                {
-                    maxPeak = localPeak;
-                }
-            }
-
-            if (maxPeak < PlaybackNoiseGateMinPeak * 0.85f)
-            {
-                return;
-            }
-
-            float noiseFloorRms = ComputePercentile(frameRms, 0.35f);
-            float noiseFloorPeak = ComputePercentile(framePeak, 0.35f);
-            float gateRmsThreshold = Mathf.Max(
-                PlaybackNoiseGateMinRms,
-                noiseFloorRms * 1.85f,
-                maxRms * PlaybackNoiseGateRmsRatio);
-            float gatePeakThreshold = Mathf.Max(
-                PlaybackNoiseGateMinPeak,
-                noiseFloorPeak * 1.75f,
-                maxPeak * PlaybackNoiseGatePeakRatio,
-                gateRmsThreshold * 2.1f);
-
-            if (maxRms <= gateRmsThreshold * 1.12f && maxPeak <= gatePeakThreshold * 1.08f)
-            {
-                return;
-            }
-
-            bool[] speechActive = new bool[analysisFrameCount];
-            for (int analysisFrameIndex = 0; analysisFrameIndex < analysisFrameCount; analysisFrameIndex++)
-            {
-                speechActive[analysisFrameIndex] =
-                    frameRms[analysisFrameIndex] >= gateRmsThreshold ||
-                    framePeak[analysisFrameIndex] >= gatePeakThreshold;
-            }
-
-            bool[] expandedSpeechActive = new bool[analysisFrameCount];
-            for (int analysisFrameIndex = 0; analysisFrameIndex < analysisFrameCount; analysisFrameIndex++)
-            {
-                if (!speechActive[analysisFrameIndex])
-                {
-                    continue;
-                }
-
-                expandedSpeechActive[analysisFrameIndex] = true;
-                if (analysisFrameIndex > 0)
-                {
-                    expandedSpeechActive[analysisFrameIndex - 1] = true;
-                }
-
-                if (analysisFrameIndex + 1 < analysisFrameCount)
-                {
-                    expandedSpeechActive[analysisFrameIndex + 1] = true;
-                }
-            }
-
-            float closeCoefficient = Mathf.Exp(-1f / Mathf.Max(1f, sampleRate * PlaybackNoiseGateCloseSeconds));
-            float openCoefficient = Mathf.Exp(-1f / Mathf.Max(1f, sampleRate * PlaybackNoiseGateOpenSeconds));
-            float runningGain = 1f;
-
-            int frameCursor = 0;
-            for (int analysisFrameIndex = 0; analysisFrameIndex < analysisFrameCount; analysisFrameIndex++)
-            {
-                int startFrame = frameCursor;
-                int endFrame = Mathf.Min(sampleFrameCount, startFrame + analysisFrameSize);
-                frameCursor = endFrame;
-                if (endFrame <= startFrame)
-                {
-                    continue;
-                }
-
-                bool isSpeechFrame = expandedSpeechActive[analysisFrameIndex];
-                bool isDeepQuietFrame =
-                    !isSpeechFrame &&
-                    frameRms[analysisFrameIndex] < gateRmsThreshold * 0.58f &&
-                    framePeak[analysisFrameIndex] < gatePeakThreshold * 0.58f;
-                float targetGain = isSpeechFrame
-                    ? 1f
-                    : (isDeepQuietFrame ? 0f : PlaybackNoiseGateFloorGain);
-
-                for (int frameIndex = startFrame; frameIndex < endFrame; frameIndex++)
-                {
-                    float coefficient = targetGain < runningGain ? closeCoefficient : openCoefficient;
-                    runningGain = targetGain + (runningGain - targetGain) * coefficient;
-                    int sampleOffset = frameIndex * safeChannels;
-                    for (int channelIndex = 0; channelIndex < safeChannels; channelIndex++)
-                    {
-                        float adjusted = samples[sampleOffset + channelIndex] * runningGain;
-                        if (!isSpeechFrame && Mathf.Abs(adjusted) < PlaybackNoiseGateQuietZeroThreshold)
-                        {
-                            adjusted = 0f;
-                        }
-
-                        samples[sampleOffset + channelIndex] = adjusted;
-                    }
-                }
-            }
-        }
-
-        private static float ComputePercentile(float[] values, float percentile)
-        {
-            if (values == null || values.Length == 0)
-            {
-                return 0f;
-            }
-
-            float[] sorted = (float[])values.Clone();
-            Array.Sort(sorted);
-            if (sorted.Length == 1)
-            {
-                return sorted[0];
-            }
-
-            float clampedPercentile = Mathf.Clamp01(percentile);
-            float scaledIndex = clampedPercentile * (sorted.Length - 1);
-            int lowerIndex = Mathf.FloorToInt(scaledIndex);
-            int upperIndex = Mathf.Min(sorted.Length - 1, lowerIndex + 1);
-            float blend = scaledIndex - lowerIndex;
-            return Mathf.Lerp(sorted[lowerIndex], sorted[upperIndex], blend);
         }
 
         private static bool LooksLikeWavPayload(byte[] wavData)

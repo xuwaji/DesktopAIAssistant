@@ -419,6 +419,15 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["metadata"]["thread_id"], "thread-1")
         self.assertEqual(payload["metadata"]["user_id"], "user-1")
 
+    async def test_synthesize_json_payload_switches_pure_english_text_to_en_language(self) -> None:
+        service = self._build_service()
+
+        await service.synthesize("Please read this sentence in natural English.")
+
+        payload = self.requests[0]["payload"]
+        self.assertEqual(payload["text_lang"], "en")
+        self.assertEqual(payload["prompt_lang"], "zh")
+
     async def test_synthesize_json_payload_includes_model_and_speaker_when_configured(self) -> None:
         service = self._build_service(profile_overrides={"model_id": "aili-model-v2", "speaker_id": "aili-speaker"})
 

@@ -128,6 +128,41 @@ def _normalize_output_format(value: Optional[str], fallback: str = "wav") -> str
     return fallback
 
 
+def _is_cjk_character(value: str) -> bool:
+    if not value:
+        return False
+
+    code_point = ord(value)
+    return (
+        0x3400 <= code_point <= 0x4DBF
+        or 0x4E00 <= code_point <= 0x9FFF
+        or 0xF900 <= code_point <= 0xFAFF
+    )
+
+
+def _looks_like_chinese_text_lang(value: str) -> bool:
+    normalized = str(value or "").strip().lower()
+    return normalized in {"zh", "zh-cn", "zh_cn", "zh-hans", "all_zh"}
+
+
+def _resolve_text_lang_for_input(text: str, configured_text_lang: str) -> str:
+    normalized_configured_lang = str(configured_text_lang or "").strip().lower() or "zh"
+    if not _looks_like_chinese_text_lang(normalized_configured_lang):
+        return normalized_configured_lang
+
+    normalized_text = str(text or "").strip()
+    if not normalized_text:
+        return normalized_configured_lang
+
+    latin_letter_count = sum(1 for character in normalized_text if character.isascii() and character.isalpha())
+    cjk_character_count = sum(1 for character in normalized_text if _is_cjk_character(character))
+    english_words = re.findall(r"[A-Za-z]{2,}", normalized_text)
+    if cjk_character_count == 0 and latin_letter_count >= 6 and len(english_words) >= 2:
+        return "en"
+
+    return normalized_configured_lang
+
+
 PRIMARY_STREAM_SEGMENT_PATTERN = re.compile(r'.+?(?:[。！？!?；;]+["”’」』）)\]]*|[\r\n]+|$)', re.S)
 SECONDARY_STREAM_SEGMENT_PATTERN = re.compile(r'.+?(?:[，,、：:]+["”’」』）)\]]*|$)', re.S)
 MAX_STREAM_SEGMENT_CHARACTERS = 80
@@ -1070,11 +1105,14 @@ class GptSoVitsService:
             options.get("audio_format") or options.get("format"),
             voice_profile.output_format or self.output_format,
         )
+        explicit_text_lang = str(options.get("text_lang") or "").strip().lower()
+        configured_text_lang = str(voice_profile.text_lang or "zh").strip().lower() or "zh"
+        resolved_text_lang = explicit_text_lang or _resolve_text_lang_for_input(text, configured_text_lang)
         payload: Dict[str, Any] = {
             "text": text,
             "voice": voice_profile.voice_id,
             "output_format": requested_format,
-            "text_lang": str(options.get("text_lang") or voice_profile.text_lang or "zh").strip() or "zh",
+            "text_lang": resolved_text_lang,
             "prompt_lang": str(options.get("prompt_lang") or voice_profile.prompt_lang or "zh").strip() or "zh",
             "stream": False,
             "metadata": {
