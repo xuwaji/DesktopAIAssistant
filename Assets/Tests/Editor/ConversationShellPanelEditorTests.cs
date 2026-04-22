@@ -228,6 +228,54 @@ namespace DesktopAI.Tests.Editor
         }
 
         [Test]
+        public void UpdateConversationLayout_AddsBottomSafetyPaddingToPreventLastLineClipping()
+        {
+            MethodInfo createMethod = typeof(ConversationShellPanel).GetMethod(
+                "CreateConversationDisplay",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            MethodInfo updateLayoutMethod = typeof(ConversationShellPanel).GetMethod(
+                "UpdateConversationLayout",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            FieldInfo conversationContentField = typeof(ConversationShellPanel).GetField(
+                "conversationContent",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+
+            Assert.NotNull(createMethod, "Expected ConversationShellPanel.CreateConversationDisplay to exist.");
+            Assert.NotNull(updateLayoutMethod, "Expected ConversationShellPanel.UpdateConversationLayout to exist.");
+            Assert.NotNull(conversationContentField, "Expected ConversationShellPanel.conversationContent to exist.");
+
+            GameObject panelObject = new GameObject("ConversationShellPanel", typeof(RectTransform));
+            GameObject parent = new GameObject("ConversationCard", typeof(RectTransform));
+            try
+            {
+                ConversationShellPanel panel = panelObject.AddComponent<ConversationShellPanel>();
+                TextMeshProUGUI label = (TextMeshProUGUI)createMethod.Invoke(panel, new object[] { parent.transform });
+                label.text =
+                    "**（Windows/macOS 需确保默认用 Python 打开 `.py` 文件，或通过终端执行更可靠）\n\n" +
+                    "小提示：\n`range(1,6)` 是左闭右开区间，所以包含 1，不包含 6。\n" +
+                    "正好是 1~5；\n使用 `if __name__ == \"__main__\"` 可以避免导入时自动执行。";
+
+                const float LayoutWidth = 280f;
+                updateLayoutMethod.Invoke(panel, new object[] { LayoutWidth });
+
+                RectTransform content = conversationContentField.GetValue(panel) as RectTransform;
+                Assert.NotNull(content);
+
+                float preferredHeight = label.GetPreferredValues(label.text, LayoutWidth, 0f).y;
+                float resolvedHeight = -content.offsetMin.y;
+                Assert.GreaterOrEqual(
+                    resolvedHeight + 0.5f,
+                    preferredHeight + 16f,
+                    "Expected extra bottom safety padding so the last conversation line remains fully visible.");
+            }
+            finally
+            {
+                Object.DestroyImmediate(parent);
+                Object.DestroyImmediate(panelObject);
+            }
+        }
+
+        [Test]
         public void BuildContent_ReservesEnoughHeightForAtLeastOneConversationExchange()
         {
             MethodInfo method = typeof(ConversationShellPanel).GetMethod(

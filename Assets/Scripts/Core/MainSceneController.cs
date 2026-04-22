@@ -45,6 +45,10 @@ namespace DesktopAI
         private const int WakeFollowUpPreRollRecognitionTimeoutSeconds = 12;
         private const float WakeFollowUpStreamingCompletionTimeoutSeconds = 24f;
         private const int WakeFollowUpStreamingPromptTailChars = 20;
+        private const float WakeFollowUpSpeakerGuardMinimumDurationSeconds = 0.34f;
+        private const float WakeFollowUpSpeakerSimilarityThreshold = 0.76f;
+        private const float WakeFollowUpSpeakerShortSegmentSimilarityThreshold = 0.79f;
+        private const float WakeFollowUpSpeakerConfidenceTightenThreshold = 0.48f;
         private const int MaxConversationEntries = 120;
         private const float AssistantStreamChunkGapHoldSeconds = 2.6f;
         private const string ConversationInputSourceTyped = "typed";
@@ -171,6 +175,10 @@ namespace DesktopAI
         private Task wakeWordFollowUpStreamingRecognitionTask = Task.CompletedTask;
         private string wakeWordFollowUpPreRollTranscript;
         private Task<string> wakeWordFollowUpPreRollRecognitionTask = Task.FromResult<string>(null);
+        private WakeWordSpeakerVoiceGuard.SpeakerSignature wakeWordFollowUpSpeakerAnchor;
+        private float wakeWordFollowUpSpeakerAnchorSilenceThreshold = 0.0016f;
+        private float wakeWordFollowUpSpeakerAnchorArmedAt = -999f;
+        private string wakeWordFollowUpSpeakerAnchorTranscript;
         private string activeAssistantStreamId = string.Empty;
         private bool assistantStreamAwaitingFinalChunk;
         private float lastAssistantStreamChunkQueuedAt = -999f;
@@ -816,11 +824,13 @@ namespace DesktopAI
         {
             if (backendClient == null || backendClient.IsRecording)
             {
+                ClearWakeWordFollowUpSpeakerAnchor();
                 return;
             }
 
             if (isProcessing && !CanAcceptVoiceInputWhileBusy)
             {
+                ClearWakeWordFollowUpSpeakerAnchor();
                 return;
             }
 
@@ -1936,6 +1946,19 @@ namespace DesktopAI
                 return;
             }
 
+            if (!ShouldAcceptWakeWordFollowUpSpeakerAudio(
+                    segmentWav,
+                    segmentDurationSeconds,
+                    $"segment {segmentIndex}"))
+            {
+                if (sessionId == wakeWordRecordingSessionId)
+                {
+                    wakeWordFollowUpIgnoredSegmentStreak = Mathf.Clamp(wakeWordFollowUpIgnoredSegmentStreak + 1, 0, 9999);
+                }
+
+                return;
+            }
+
             string promptHint = BuildWakeWordFollowUpStreamingPromptHint();
             string transcript = null;
             try
@@ -2040,6 +2063,158 @@ namespace DesktopAI
                 : $"{basePrompt} 当前前缀：{normalizedPrefix}";
         }
 
+        internal void ArmWakeWordFollowUpSpeakerAnchor(
+            float[] samples,
+            int sampleRate,
+            float silenceThreshold,
+            string transcript = null)
+        {
+            ClearWakeWordFollowUpSpeakerAnchor();
+            if (!WakeWordSpeakerVoiceGuard.TryCreateSignature(
+                    samples,
+                    sampleRate,
+                    silenceThreshold,
+                    out WakeWordSpeakerVoiceGuard.SpeakerSignature signature))
+            {
+                if (Application.isEditor || Debug.isDebugBuild)
+                {
+                    Debug.Log(
+                        $"[FollowUp] Failed to arm speaker anchor from local wake audio. transcript={NormalizeWakeWordCommand(transcript) ?? "<null>"}, sampleRate={sampleRate}, samples={(samples != null ? samples.Length : 0)}");
+                }
+
+                return;
+            }
+
+            wakeWordFollowUpSpeakerAnchor = signature;
+            wakeWordFollowUpSpeakerAnchorSilenceThreshold = Mathf.Max(0.0008f, silenceThreshold);
+            wakeWordFollowUpSpeakerAnchorArmedAt = Time.realtimeSinceStartup;
+            wakeWordFollowUpSpeakerAnchorTranscript = NormalizeWakeWordCommand(transcript);
+
+            if (Application.isEditor || Debug.isDebugBuild)
+            {
+                Debug.Log(
+                    $"[FollowUp] Armed speaker anchor from local wake audio. transcript={wakeWordFollowUpSpeakerAnchorTranscript ?? "<null>"}, confidence={signature.Confidence:F2}, duration={signature.DurationSeconds:F2}s");
+            }
+        }
+
+        internal void ArmWakeWordFollowUpSpeakerAnchorFromWav(
+            byte[] wavData,
+            float silenceThreshold,
+            string transcript = null)
+        {
+            ClearWakeWordFollowUpSpeakerAnchor();
+            if (!WakeWordSpeakerVoiceGuard.TryCreateSignatureFromWav(
+                    wavData,
+                    silenceThreshold,
+                    out WakeWordSpeakerVoiceGuard.SpeakerSignature signature))
+            {
+                if (Application.isEditor || Debug.isDebugBuild)
+                {
+                    Debug.Log(
+                        $"[FollowUp] Failed to arm speaker anchor from wake wav. transcript={NormalizeWakeWordCommand(transcript) ?? "<null>"}, wavBytes={(wavData != null ? wavData.Length : 0)}");
+                }
+
+                return;
+            }
+
+            wakeWordFollowUpSpeakerAnchor = signature;
+            wakeWordFollowUpSpeakerAnchorSilenceThreshold = Mathf.Max(0.0008f, silenceThreshold);
+            wakeWordFollowUpSpeakerAnchorArmedAt = Time.realtimeSinceStartup;
+            wakeWordFollowUpSpeakerAnchorTranscript = NormalizeWakeWordCommand(transcript);
+
+            if (Application.isEditor || Debug.isDebugBuild)
+            {
+                Debug.Log(
+                    $"[FollowUp] Armed speaker anchor from wake wav. transcript={wakeWordFollowUpSpeakerAnchorTranscript ?? "<null>"}, confidence={signature.Confidence:F2}, duration={signature.DurationSeconds:F2}s");
+            }
+        }
+
+        private void ClearWakeWordFollowUpSpeakerAnchor()
+        {
+            wakeWordFollowUpSpeakerAnchor = null;
+            wakeWordFollowUpSpeakerAnchorSilenceThreshold = 0.0016f;
+            wakeWordFollowUpSpeakerAnchorArmedAt = -999f;
+            wakeWordFollowUpSpeakerAnchorTranscript = null;
+        }
+
+        private float ResolveWakeWordFollowUpSpeakerGuardSilenceThreshold()
+        {
+            if (wakeWordFollowUpSpeakerAnchorSilenceThreshold > 0f)
+            {
+                return Mathf.Max(0.0008f, wakeWordFollowUpSpeakerAnchorSilenceThreshold);
+            }
+
+            return Mathf.Max(
+                0.0008f,
+                AppSettingsLoader.ResolveWakeWordSilenceThreshold(
+                    settings,
+                    backendClient != null ? backendClient.CurrentMicrophoneDeviceName : null,
+                    0.0016f));
+        }
+
+        private bool ShouldAcceptWakeWordFollowUpSpeakerAudio(
+            byte[] wavData,
+            float durationSeconds,
+            string stageLabel)
+        {
+            if (wavData == null || wavData.Length <= 44)
+            {
+                return false;
+            }
+
+            if (wakeWordFollowUpSpeakerAnchor == null)
+            {
+                return true;
+            }
+
+            if (durationSeconds > 0f && durationSeconds < WakeFollowUpSpeakerGuardMinimumDurationSeconds)
+            {
+                if (Application.isEditor || Debug.isDebugBuild)
+                {
+                    Debug.Log(
+                        $"[FollowUp] Skipped speaker guard for short {stageLabel}. duration={durationSeconds:F2}s, sinceAnchor={Time.realtimeSinceStartup - wakeWordFollowUpSpeakerAnchorArmedAt:F2}s");
+                }
+
+                return true;
+            }
+
+            if (!WakeWordSpeakerVoiceGuard.TryCreateSignatureFromWav(
+                    wavData,
+                    ResolveWakeWordFollowUpSpeakerGuardSilenceThreshold(),
+                    out WakeWordSpeakerVoiceGuard.SpeakerSignature candidateSignature))
+            {
+                if (Application.isEditor || Debug.isDebugBuild)
+                {
+                    Debug.Log(
+                        $"[FollowUp] Rejected {stageLabel} because speaker signature extraction failed. duration={durationSeconds:F2}s, sinceAnchor={Time.realtimeSinceStartup - wakeWordFollowUpSpeakerAnchorArmedAt:F2}s");
+                }
+
+                return false;
+            }
+
+            float requiredSimilarity = durationSeconds < 0.58f
+                ? WakeFollowUpSpeakerShortSegmentSimilarityThreshold
+                : WakeFollowUpSpeakerSimilarityThreshold;
+            if (candidateSignature.Confidence < WakeFollowUpSpeakerConfidenceTightenThreshold ||
+                wakeWordFollowUpSpeakerAnchor.Confidence < WakeFollowUpSpeakerConfidenceTightenThreshold)
+            {
+                requiredSimilarity += 0.03f;
+            }
+
+            float similarity = WakeWordSpeakerVoiceGuard.ComputeSimilarity(
+                wakeWordFollowUpSpeakerAnchor,
+                candidateSignature);
+            bool accepted = similarity >= requiredSimilarity;
+
+            if (Application.isEditor || Debug.isDebugBuild)
+            {
+                Debug.Log(
+                    $"[FollowUp] Speaker guard {(accepted ? "accepted" : "rejected")} {stageLabel}. similarity={similarity:F2}, required={requiredSimilarity:F2}, duration={durationSeconds:F2}s, anchorConfidence={wakeWordFollowUpSpeakerAnchor.Confidence:F2}, candidateConfidence={candidateSignature.Confidence:F2}, anchorTranscript={wakeWordFollowUpSpeakerAnchorTranscript ?? "<null>"}");
+            }
+
+            return accepted;
+        }
+
         private void PrimeWakeWordFollowUpPreRollRecognition(int sessionId, string commandPrefix)
         {
             wakeWordFollowUpPreRollTranscript = null;
@@ -2079,6 +2254,11 @@ namespace DesktopAI
             string promptHint)
         {
             if (backendClient == null || preRollWav == null || preRollWav.Length <= 44)
+            {
+                return null;
+            }
+
+            if (!ShouldAcceptWakeWordFollowUpSpeakerAudio(preRollWav, durationSeconds, "pre-roll"))
             {
                 return null;
             }
@@ -2237,6 +2417,7 @@ namespace DesktopAI
             if (backendClient == null ||
                 (isProcessing && !voiceInputInterruptionPending && !CanAcceptVoiceInputWhileBusy))
             {
+                ClearWakeWordFollowUpSpeakerAnchor();
                 return;
             }
 
@@ -2267,6 +2448,7 @@ namespace DesktopAI
                 voiceInputInterruptionPending = false;
                 pendingWakeWordCommandPrefix = null;
                 pendingWakeWordDisplayPrefix = null;
+                ClearWakeWordFollowUpSpeakerAnchor();
                 ResetWakeWordFollowUpStreamingState(sessionId);
                 ResumeWakeWordListeningAfterCaptureStop();
                 behaviorController?.ReturnToIdle();
@@ -2402,6 +2584,7 @@ namespace DesktopAI
                 pendingWakeWordCommandPrefix = null;
                 pendingWakeWordDisplayPrefix = null;
                 ResetWakeWordFollowUpStreamingState(sessionId);
+                ClearWakeWordFollowUpSpeakerAnchor();
                 suppressWakeFollowUpRetryableError = false;
                 isWakeWordFollowUpRecordingActive = false;
                 isProcessing = false;
@@ -2450,12 +2633,21 @@ namespace DesktopAI
                 }
                 else
                 {
-                    string promptHint = BuildWakeWordFollowUpOneShotPromptHint(prefix);
-                    Task<string> followUpRecognitionTask = backendClient.StopRecordingAndRecognizeSilentlyAsync(
-                        promptHint,
-                        WakeFollowUpSttPurpose,
-                        WakeFollowUpOneShotRecognitionTimeoutSeconds);
-                    followUpTranscript = CanonicalizeWakeWordFollowUpTranscript(await followUpRecognitionTask);
+                    byte[] followUpWav = await backendClient.StopRecordingAndBuildWavSilentlyAsync();
+                    if (followUpWav != null &&
+                        ShouldAcceptWakeWordFollowUpSpeakerAudio(
+                            followUpWav,
+                            backendClient.LastCapturedRecordingDurationSeconds,
+                            "one-shot follow-up"))
+                    {
+                        string promptHint = BuildWakeWordFollowUpOneShotPromptHint(prefix);
+                        followUpTranscript = CanonicalizeWakeWordFollowUpTranscript(
+                            await backendClient.RecognizeSpeechSilentlyWithHintAsync(
+                                followUpWav,
+                                promptHint,
+                                WakeFollowUpSttPurpose,
+                                WakeFollowUpOneShotRecognitionTimeoutSeconds));
+                    }
                 }
 
                 string preRollTranscript = await ResolveWakeWordFollowUpPreRollTranscriptAsync(sessionId, preRollRecognitionTask);
@@ -2467,6 +2659,7 @@ namespace DesktopAI
                 ResumeWakeWordListeningAfterCaptureStop();
                 suppressWakeFollowUpRetryableError = false;
                 ResetWakeWordFollowUpStreamingState(sessionId);
+                ClearWakeWordFollowUpSpeakerAnchor();
             }
 
             if (string.IsNullOrWhiteSpace(followUpTranscript))

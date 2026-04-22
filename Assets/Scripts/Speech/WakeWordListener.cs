@@ -3700,6 +3700,10 @@ namespace DesktopAI
                 lastWakeCycleCompletedAt = -999f;
                 lastTriggeredWakeKey = dedupeKey;
                 lastTriggeredWakeAt = Time.unscaledTime;
+                controller?.ArmWakeWordFollowUpSpeakerAnchorFromWav(
+                    wavData,
+                    GetActiveSilenceThreshold(),
+                    transcript);
                 Debug.Log($"[WakeWord] Triggered by transcript: {transcript}");
                 nextListenAllowedAt = Time.unscaledTime + cooldownSeconds;
                 await controller.HandleWakeWordTriggerAsync(transcript, commandText, commandWindowSeconds);
@@ -4423,6 +4427,194 @@ namespace DesktopAI
             float leadingToTrailingEnergyRatio = leadingEnergy / Mathf.Max(trailingEnergy, 0.0001f);
             return leadingToTrailingEnergyRatio >= RemoteWakeRecognitionExactShortFrontHeavyRescueMinLeadingToTrailingEnergyRatio &&
                    trailingPeakFrameRms >= activeFrameThreshold * 1.04f;
+        }
+
+        private static bool HasCompactCloseTalkWakeEnvelope(
+            float[] samples,
+            int sampleRate,
+            float activeSilenceThreshold)
+        {
+            if (samples == null || samples.Length == 0 || sampleRate <= 0)
+            {
+                return false;
+            }
+
+            int frameSize = Mathf.Max(128, Mathf.RoundToInt(sampleRate * 0.02f));
+            int hopSize = Mathf.Max(64, Mathf.RoundToInt(sampleRate * 0.01f));
+            if (samples.Length < frameSize * 4)
+            {
+                return false;
+            }
+
+            List<float> frameRms = new List<float>();
+            for (int start = 0; start <= samples.Length - frameSize; start += hopSize)
+            {
+                double sum = 0d;
+                for (int index = 0; index < frameSize; index++)
+                {
+                    float sample = samples[start + index];
+                    sum += sample * sample;
+                }
+
+                frameRms.Add(Mathf.Sqrt((float)(sum / frameSize)));
+            }
+
+            if (frameRms.Count < 5)
+            {
+                return false;
+            }
+
+            List<float> sortedFrameRms = frameRms.OrderBy(value => value).ToList();
+            float peakFrameRms = frameRms.Max();
+            float lowerQuartileRms = sortedFrameRms[Mathf.Clamp(
+                Mathf.RoundToInt((sortedFrameRms.Count - 1) * 0.25f),
+                0,
+                sortedFrameRms.Count - 1)];
+            float activeFrameThreshold = Mathf.Max(
+                activeSilenceThreshold * 1.02f,
+                lowerQuartileRms * 1.28f,
+                peakFrameRms * 0.17f,
+                0.00105f);
+            List<int> activeFrameIndices = new List<int>();
+            for (int index = 0; index < frameRms.Count; index++)
+            {
+                if (frameRms[index] >= activeFrameThreshold)
+                {
+                    activeFrameIndices.Add(index);
+                }
+            }
+
+            if (activeFrameIndices.Count < 4)
+            {
+                return false;
+            }
+
+            float activeFrameFraction = activeFrameIndices.Count / (float)frameRms.Count;
+            if (activeFrameFraction < 0.16f || activeFrameFraction > 0.84f)
+            {
+                return false;
+            }
+
+            int firstActiveFrame = activeFrameIndices[0];
+            int lastActiveFrame = activeFrameIndices[activeFrameIndices.Count - 1];
+            int activeSpanFrameCount = lastActiveFrame - firstActiveFrame + 1;
+            if (activeSpanFrameCount < 4 ||
+                activeSpanFrameCount > Mathf.CeilToInt(frameRms.Count * 0.82f))
+            {
+                return false;
+            }
+
+            int peakFrameIndex = frameRms.IndexOf(peakFrameRms);
+            int maxPeakFrameIndex = firstActiveFrame + Mathf.CeilToInt(activeSpanFrameCount * 0.82f);
+            if (peakFrameIndex > maxPeakFrameIndex)
+            {
+                return false;
+            }
+
+            float totalActiveEnergy = 0f;
+            List<float> activeFrameEnergy = new List<float>();
+            for (int index = firstActiveFrame; index <= lastActiveFrame; index++)
+            {
+                if (frameRms[index] < activeFrameThreshold)
+                {
+                    continue;
+                }
+
+                totalActiveEnergy += frameRms[index];
+                activeFrameEnergy.Add(frameRms[index]);
+            }
+
+            if (totalActiveEnergy <= 0f || activeFrameEnergy.Count < 4)
+            {
+                return false;
+            }
+
+            activeFrameEnergy.Sort((left, right) => right.CompareTo(left));
+            float topFrameEnergy = 0f;
+            int topFrameCount = Mathf.Min(3, activeFrameEnergy.Count);
+            for (int index = 0; index < topFrameCount; index++)
+            {
+                topFrameEnergy += activeFrameEnergy[index];
+            }
+
+            float burstRatio = peakFrameRms / Mathf.Max(lowerQuartileRms, activeSilenceThreshold * 0.8f, 0.0009f);
+            return topFrameEnergy / totalActiveEnergy >= 0.4f && burstRatio >= 1.7f;
+        }
+
+        private bool CanAcceptMediumConfidenceCompactCloseTalkShortLocalKeyword(
+            string transcript,
+            ConfidenceLevel confidence,
+            float[] samples,
+            float rms,
+            float peak,
+            bool isReplyBargeIn)
+        {
+            if (isReplyBargeIn ||
+                string.IsNullOrWhiteSpace(transcript) ||
+                samples == null ||
+                samples.Length == 0 ||
+                !IsExactShortStrictLocalKeyword(transcript))
+            {
+                return false;
+            }
+
+            if (confidence != ConfidenceLevel.Medium && confidence != ConfidenceLevel.High)
+            {
+                return false;
+            }
+
+            if (LooksLikeFlatAmbientWakeAudio(samples, monitoringSampleRate))
+            {
+                return false;
+            }
+
+            float localKeywordThresholdScale = GetActiveLocalKeywordThresholdScale();
+            if (localKeywordThresholdScale > 1.08f)
+            {
+                return false;
+            }
+
+            float activeSilenceThreshold = GetActiveSilenceThreshold();
+            float scaledThreshold = Mathf.Clamp(localKeywordThresholdScale * 0.86f, 0.76f, 0.96f);
+            float requiredRms = Mathf.Max(
+                activeSilenceThreshold * 0.88f,
+                ExactShortLocalKeywordFocusedNearFieldMinRms * scaledThreshold,
+                0.0036f);
+            float requiredPeak = Mathf.Max(
+                activeSilenceThreshold * 4.35f,
+                ExactShortLocalKeywordFocusedNearFieldMinPeak * scaledThreshold,
+                0.0185f);
+            if (rms < requiredRms || peak < requiredPeak)
+            {
+                return false;
+            }
+
+            float peakToRmsRatio = peak / Mathf.Max(rms, 0.0001f);
+            if (peakToRmsRatio < 3.25f)
+            {
+                return false;
+            }
+
+            bool hasCompactEnvelope = HasCompactCloseTalkWakeEnvelope(
+                samples,
+                monitoringSampleRate,
+                activeSilenceThreshold);
+            bool hasCompactSpeechContent = HasSubstantialSpeechContentForRemoteWakeRecognition(
+                samples,
+                monitoringSampleRate,
+                activeSilenceThreshold,
+                Mathf.Max(4, ExactShortLocalKeywordFocusedNearFieldCompactMinActiveFrameCount - 1),
+                ExactShortLocalKeywordFocusedNearFieldCompactMinActiveFrameFraction * 0.78f);
+            bool hasSpeakerLikeVoicing = WakeWordSpeakerVoiceGuard.TryCreateSignature(
+                samples,
+                monitoringSampleRate,
+                activeSilenceThreshold,
+                out _);
+
+            return hasSpeakerLikeVoicing &&
+                   (hasCompactEnvelope ||
+                    hasCompactSpeechContent ||
+                    HasFrontHeavySpeechProfileForShortWake(samples, monitoringSampleRate, activeSilenceThreshold));
         }
 
         private bool CanAcceptNearThresholdShortLocalKeyword(
@@ -5155,6 +5347,7 @@ namespace DesktopAI
             bool allowEarbudShortKeyword = false;
             bool allowFlatAmbientRescueShortKeyword = false;
             bool allowBorderlineCloseTalkShortKeyword = false;
+            bool allowMediumConfidenceCompactCloseTalkShortKeyword = false;
             if (isReplyBargeIn)
             {
                 requiredRms = Mathf.Max(requiredRms, ReplyBargeInLocalKeywordVerificationMinRms * localKeywordThresholdScale);
@@ -5310,6 +5503,25 @@ namespace DesktopAI
                         requiredRms,
                         requiredPeak,
                         isReplyBargeIn);
+                allowMediumConfidenceCompactCloseTalkShortKeyword = !allowRelaxedShortKeyword &&
+                    !allowNearThresholdShortKeyword &&
+                    !allowStrongLevelShortKeyword &&
+                    !allowAdaptiveLowLevelShortKeyword &&
+                    !allowUltraLowCloseTalkShortKeyword &&
+                    !allowTunedCloseTalkShortKeyword &&
+                    !allowFocusedNearFieldShortKeyword &&
+                    !allowReplyBargeInShortKeyword &&
+                    !allowPostWakeRepeatShortKeyword &&
+                    !allowEarbudShortKeyword &&
+                    !allowFlatAmbientRescueShortKeyword &&
+                    !allowBorderlineCloseTalkShortKeyword &&
+                    CanAcceptMediumConfidenceCompactCloseTalkShortLocalKeyword(
+                        transcript,
+                        confidence,
+                        recentSamples,
+                        recentRms,
+                        recentPeak,
+                        isReplyBargeIn);
                 bool acceptedShortKeywordRescue =
                     allowRelaxedShortKeyword ||
                     allowNearThresholdShortKeyword ||
@@ -5322,13 +5534,15 @@ namespace DesktopAI
                     allowPostWakeRepeatShortKeyword ||
                     allowEarbudShortKeyword ||
                     allowFlatAmbientRescueShortKeyword ||
-                    allowBorderlineCloseTalkShortKeyword;
+                    allowBorderlineCloseTalkShortKeyword ||
+                    allowMediumConfidenceCompactCloseTalkShortKeyword;
                 if (acceptedShortKeywordRescue &&
                     !HasReliableNearFieldShortLocalKeywordSignature(
                         recentSamples,
                         recentRms,
                         recentPeak,
-                        activeSilenceThreshold))
+                        activeSilenceThreshold) &&
+                    !allowMediumConfidenceCompactCloseTalkShortKeyword)
                 {
                     allowRelaxedShortKeyword = false;
                     allowNearThresholdShortKeyword = false;
@@ -5342,6 +5556,7 @@ namespace DesktopAI
                     allowEarbudShortKeyword = false;
                     allowFlatAmbientRescueShortKeyword = false;
                     allowBorderlineCloseTalkShortKeyword = false;
+                    allowMediumConfidenceCompactCloseTalkShortKeyword = false;
 
                     if (Application.isEditor || Debug.isDebugBuild)
                     {
@@ -5446,6 +5661,14 @@ namespace DesktopAI
                             $"[WakeWord] Accepted exact short local keyword with borderline close-talk rescue. Phrase={transcript}, device={activeMicrophoneDevice}, rms={recentRms:F4}, peak={recentPeak:F4}, peakToRms={recentPeakToRmsRatio:F2}, localScale={localKeywordThresholdScale:F2}");
                     }
                 }
+                else if (allowMediumConfidenceCompactCloseTalkShortKeyword)
+                {
+                    if (Application.isEditor || Debug.isDebugBuild)
+                    {
+                        Debug.Log(
+                            $"[WakeWord] Accepted exact short local keyword with medium-confidence compact close-talk rescue. Phrase={transcript}, confidence={confidence}, device={activeMicrophoneDevice}, rms={recentRms:F4}, peak={recentPeak:F4}, peakToRms={recentPeakToRmsRatio:F2}, localScale={localKeywordThresholdScale:F2}");
+                    }
+                }
                 else
                 {
                     RememberRejectedExactShortLocalKeyword(transcript, recentRms, recentPeak);
@@ -5462,6 +5685,18 @@ namespace DesktopAI
 
                     return;
                 }
+            }
+
+            if (!allowMediumConfidenceCompactCloseTalkShortKeyword)
+            {
+                allowMediumConfidenceCompactCloseTalkShortKeyword =
+                    CanAcceptMediumConfidenceCompactCloseTalkShortLocalKeyword(
+                        transcript,
+                        confidence,
+                        recentSamples,
+                        recentRms,
+                        recentPeak,
+                        isReplyBargeIn);
             }
 
             bool passedStrictLocalKeywordLevelGate =
@@ -5481,14 +5716,16 @@ namespace DesktopAI
                 allowPostWakeRepeatShortKeyword ||
                 allowEarbudShortKeyword ||
                 allowFlatAmbientRescueShortKeyword ||
-                allowBorderlineCloseTalkShortKeyword;
+                allowBorderlineCloseTalkShortKeyword ||
+                allowMediumConfidenceCompactCloseTalkShortKeyword;
             if (exactShortStrictLocalKeyword &&
                 hasAnyShortKeywordAcceptancePath &&
                 !HasReliableNearFieldShortLocalKeywordSignature(
                     recentSamples,
                     recentRms,
                     recentPeak,
-                    activeSilenceThreshold))
+                    activeSilenceThreshold) &&
+                !allowMediumConfidenceCompactCloseTalkShortKeyword)
             {
                 passedStrictLocalKeywordLevelGate = false;
                 allowRelaxedShortKeyword = false;
@@ -5503,6 +5740,7 @@ namespace DesktopAI
                 allowEarbudShortKeyword = false;
                 allowFlatAmbientRescueShortKeyword = false;
                 allowBorderlineCloseTalkShortKeyword = false;
+                allowMediumConfidenceCompactCloseTalkShortKeyword = false;
 
                 if (Application.isEditor || Debug.isDebugBuild)
                 {
@@ -5525,7 +5763,8 @@ namespace DesktopAI
                  allowPostWakeRepeatShortKeyword ||
                  allowEarbudShortKeyword ||
                  allowFlatAmbientRescueShortKeyword ||
-                 allowBorderlineCloseTalkShortKeyword) &&
+                 allowBorderlineCloseTalkShortKeyword ||
+                 allowMediumConfidenceCompactCloseTalkShortKeyword) &&
                 recentPeakToRmsRatio >= 2.85f;
 
             if (LooksLikeFlatAmbientWakeAudio(recentSamples, monitoringSampleRate) && !acceptedShortKeywordBypass)
@@ -5576,6 +5815,11 @@ namespace DesktopAI
 
             try
             {
+                controller?.ArmWakeWordFollowUpSpeakerAnchor(
+                    recentSamples,
+                    monitoringSampleRate,
+                    activeSilenceThreshold,
+                    transcript);
                 Debug.Log($"[WakeWord] Local keyword triggered: {transcript}");
                 await controller.HandleWakeWordTriggerAsync(transcript, commandText, commandWindowSeconds);
             }

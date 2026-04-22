@@ -171,6 +171,10 @@ namespace DesktopAI
             activeRecordingSampleRate > 0
                 ? activeRecordingSampleRate
                 : (recordedClip != null ? recordedClip.frequency : 16000);
+        public float LastCapturedRecordingDurationSeconds =>
+            activeRecordingSampleRate > 0 && activeRecordingSampleCount > 0
+                ? activeRecordingSampleCount / (float)activeRecordingSampleRate
+                : 0f;
         public string CurrentMicrophoneDisplayName =>
             string.IsNullOrWhiteSpace(CurrentMicrophoneDeviceName)
                 ? (HasPreferredMicrophoneSelection ? $"{preferredMicrophoneDevice} (不可用)" : "未检测到麦克风")
@@ -388,6 +392,11 @@ namespace DesktopAI
             processTimer.Stop();
             Debug.Log($"[Backend] Silent speech recognition pipeline finished in {processTimer.ElapsedMilliseconds} ms.");
             return result;
+        }
+
+        public async Task<byte[]> StopRecordingAndBuildWavSilentlyAsync()
+        {
+            return await StopRecordingAndBuildWavAsync(reportErrors: false);
         }
 
         public Task<string> RecognizeSpeechAsync(byte[] audioData)

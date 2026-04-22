@@ -134,26 +134,29 @@ MAX_STREAM_SEGMENT_CHARACTERS = 80
 TTS_AUDIO_HEADROOM_PEAK = 0.92
 WAV_DECLIP_THRESHOLD = 0.999
 WAV_NOISE_GATE_FRAME_SECONDS = 0.01
-WAV_NOISE_GATE_ACTIVATION_RATIO = 0.35
-WAV_NOISE_GATE_MIN_RMS = 0.0035
+WAV_NOISE_GATE_ACTIVATION_RATIO = 0.28
+WAV_NOISE_GATE_MIN_RMS = 0.003
 WAV_NOISE_GATE_MIN_THRESHOLD = 56
 WAV_NOISE_GATE_MAX_THRESHOLD = 240
 WAV_NOISE_GATE_PEAK_RATIO = 0.006
-WAV_NOISE_GATE_SOFT_KNEE_MULTIPLIER = 3.0
-WAV_NOISE_GATE_FLOOR_GAIN = 0.22
+WAV_NOISE_GATE_SOFT_KNEE_MULTIPLIER = 2.6
+WAV_NOISE_GATE_FLOOR_GAIN = 0.0
 WAV_HIGHPASS_CUTOFF_HZ = 45.0
 WAV_DEBUZZ_LOWPASS_CUTOFF_HZ = 7200.0
-WAV_QUIET_GAP_MIN_SPEECH_RMS = 0.04
-WAV_QUIET_GAP_THRESHOLD_RATIO = 0.1
-WAV_QUIET_GAP_MAX_THRESHOLD = 0.022
-WAV_QUIET_GAP_FADE_SECONDS = 0.003
+WAV_QUIET_GAP_MIN_SPEECH_RMS = 0.02
+WAV_QUIET_GAP_THRESHOLD_RATIO = 0.14
+WAV_QUIET_GAP_MAX_THRESHOLD = 0.03
+WAV_QUIET_GAP_FADE_SECONDS = 0.004
 WAV_TRAILING_BUZZ_MAX_SECONDS = 0.018
 WAV_TRAILING_BUZZ_MIN_SAMPLES = 24
-WAV_TRAILING_BUZZ_MAX_RMS_RATIO = 0.24
-WAV_TRAILING_BUZZ_MAX_PEAK_RATIO = 0.14
+WAV_TRAILING_BUZZ_MAX_RMS_RATIO = 0.32
+WAV_TRAILING_BUZZ_MAX_PEAK_RATIO = 0.18
 WAV_TRAILING_BUZZ_MIN_ZERO_CROSSING_RATIO = 0.22
 WAV_TRAILING_BUZZ_MIN_DC_RATIO = 0.65
 WAV_TRAILING_BUZZ_FADE_SECONDS = 0.0025
+WAV_LEADING_STATIC_MAX_SECONDS = 0.22
+WAV_LEADING_STATIC_MIN_SPEECH_RMS = 0.018
+WAV_LEADING_STATIC_FADE_SECONDS = 0.004
 
 
 def split_text_for_streaming(text: str) -> List[str]:
@@ -324,6 +327,7 @@ def _normalize_wav_headroom(audio_bytes: bytes, audio_format: str) -> bytes:
     dc_changed = _remove_dc_offset_pcm(pcm)
     highpass_changed = _highpass_pcm16(pcm, sample_rate, WAV_HIGHPASS_CUTOFF_HZ)
     lowpass_changed = _lowpass_pcm16(pcm, sample_rate, WAV_DEBUZZ_LOWPASS_CUTOFF_HZ)
+    leading_static_changed = _suppress_leading_static_pcm(pcm, sample_rate)
     noise_gate_changed = _suppress_noise_floor_pcm(pcm, sample_rate)
     quiet_gap_changed = _suppress_quiet_gap_artifacts_pcm(pcm, sample_rate)
     trailing_buzz_changed = _suppress_short_trailing_buzz_pcm(pcm, sample_rate)
@@ -337,6 +341,7 @@ def _normalize_wav_headroom(audio_bytes: bytes, audio_format: str) -> bytes:
         dc_changed or
         highpass_changed or
         lowpass_changed or
+        leading_static_changed or
         noise_gate_changed or
         quiet_gap_changed or
         trailing_buzz_changed
@@ -434,6 +439,72 @@ def _lowpass_pcm16(pcm: array, sample_rate: int, cutoff_hz: float) -> bool:
         x1 = x0
         y2 = y1
         y1 = y0
+    return changed
+
+
+def _suppress_leading_static_pcm(pcm: array, sample_rate: int) -> bool:
+    total = len(pcm)
+    if total < 8 or sample_rate <= 0:
+        return False
+
+    frame_size = max(1, int(round(sample_rate * WAV_NOISE_GATE_FRAME_SECONDS)))
+    frame_rms: List[float] = []
+    frame_spans: List[Tuple[int, int]] = []
+    for start in range(0, total, frame_size):
+        end = min(total, start + frame_size)
+        span = end - start
+        if span <= 0:
+            continue
+        energy = 0.0
+        for sample in pcm[start:end]:
+            normalized = sample / 32768.0
+            energy += normalized * normalized
+        frame_rms.append((energy / float(span)) ** 0.5)
+        frame_spans.append((start, end))
+
+    if not frame_spans:
+        return False
+
+    max_frame_rms = max(frame_rms)
+    if max_frame_rms < WAV_LEADING_STATIC_MIN_SPEECH_RMS:
+        return False
+
+    speech_threshold = max(max_frame_rms * 0.24, WAV_LEADING_STATIC_MIN_SPEECH_RMS)
+    first_speech_frame_index = -1
+    for frame_index, rms in enumerate(frame_rms):
+        if rms >= speech_threshold:
+            first_speech_frame_index = frame_index
+            break
+
+    if first_speech_frame_index <= 0:
+        return False
+
+    leading_end = frame_spans[first_speech_frame_index][0]
+    max_leading_samples = int(round(sample_rate * WAV_LEADING_STATIC_MAX_SECONDS))
+    if max_leading_samples <= 0:
+        return False
+    leading_end = min(leading_end, max_leading_samples, total)
+    if leading_end <= 0:
+        return False
+
+    changed = False
+    for sample_index in range(0, leading_end):
+        if pcm[sample_index] != 0:
+            pcm[sample_index] = 0
+            changed = True
+
+    fade_samples = max(12, int(round(sample_rate * WAV_LEADING_STATIC_FADE_SECONDS)))
+    fade_end = min(total, leading_end + fade_samples)
+    fade_length = fade_end - leading_end
+    if fade_length > 0:
+        for offset in range(fade_length):
+            sample_index = leading_end + offset
+            gain = (offset + 1) / float(fade_length)
+            adjusted = int(round(pcm[sample_index] * gain))
+            if adjusted != pcm[sample_index]:
+                pcm[sample_index] = adjusted
+                changed = True
+
     return changed
 
 

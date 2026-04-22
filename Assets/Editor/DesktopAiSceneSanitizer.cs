@@ -28,6 +28,11 @@ namespace DesktopAI.Editor
 
         static DesktopAiSceneSanitizer()
         {
+            if (ShouldSkipSceneRepairWork())
+            {
+                return;
+            }
+
             QueueRepair();
             EditorSceneManager.sceneOpened += (_, __) => QueueRepair();
         }
@@ -41,6 +46,11 @@ namespace DesktopAI.Editor
 
         private static void QueueRepair()
         {
+            if (ShouldSkipSceneRepairWork())
+            {
+                return;
+            }
+
             if (repairQueued)
             {
                 return;
@@ -53,7 +63,9 @@ namespace DesktopAI.Editor
         private static void RunQueuedRepair()
         {
             repairQueued = false;
-            if (EditorApplication.isCompiling || EditorApplication.isPlayingOrWillChangePlaymode)
+            if (ShouldSkipSceneRepairWork() ||
+                EditorApplication.isCompiling ||
+                EditorApplication.isPlayingOrWillChangePlaymode)
             {
                 return;
             }
@@ -62,6 +74,11 @@ namespace DesktopAI.Editor
             EnsureLegacySceneAssetSanitized();
             RestoreCanonicalSceneIfBackupLoaded();
             TrySanitizeActiveScene();
+        }
+
+        private static bool ShouldSkipSceneRepairWork()
+        {
+            return Application.isBatchMode;
         }
 
         private static void TrySanitizeActiveScene()

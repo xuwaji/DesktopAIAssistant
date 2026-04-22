@@ -36,6 +36,8 @@ namespace DesktopAI
         private const float SidebarSessionListDefaultHeight = 168f;
         private const float ConversationDisplayMinHeight = 144f;
         private const float ConversationCardMinHeight = 232f;
+        private const float ConversationMinimumResolvedTextHeight = 24f;
+        private const float ConversationLayoutSafetyBottomPadding = 18f;
         private const int SidebarSessionTitleMaxCharacters = 18;
         private const float UiFontScale = 0.88f;
         private const float UiHeightScale = 0.86f;
@@ -2853,7 +2855,7 @@ namespace DesktopAI
             conversationContent.anchorMax = new Vector2(1f, 1f);
             conversationContent.pivot = new Vector2(0.5f, 1f);
             conversationContent.anchoredPosition = Vector2.zero;
-            conversationContent.offsetMin = new Vector2(0f, -24f);
+            conversationContent.offsetMin = new Vector2(0f, -ConversationMinimumResolvedTextHeight);
             conversationContent.offsetMax = Vector2.zero;
 
             TextMeshProUGUI label = new GameObject(
@@ -2865,7 +2867,7 @@ namespace DesktopAI
             label.rectTransform.anchorMax = new Vector2(1f, 1f);
             label.rectTransform.pivot = new Vector2(0.5f, 1f);
             label.rectTransform.anchoredPosition = Vector2.zero;
-            label.rectTransform.offsetMin = new Vector2(0f, -24f);
+            label.rectTransform.offsetMin = new Vector2(0f, -ConversationMinimumResolvedTextHeight);
             label.rectTransform.offsetMax = Vector2.zero;
             label.fontSize = 12f;
             label.color = ConversationTextColor;
@@ -3132,7 +3134,9 @@ namespace DesktopAI
                 string.IsNullOrWhiteSpace(conversationText.text) ? " " : conversationText.text,
                 availableWidth,
                 0f);
-            float resolvedHeight = Mathf.Round(Mathf.Max(24f, preferred.y + 8f));
+            float resolvedHeight = Mathf.Round(Mathf.Max(
+                ConversationMinimumResolvedTextHeight,
+                preferred.y + ConversationLayoutSafetyBottomPadding));
 
             conversationText.rectTransform.offsetMin = new Vector2(0f, -resolvedHeight);
             conversationText.rectTransform.offsetMax = Vector2.zero;

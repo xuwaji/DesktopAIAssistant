@@ -26,6 +26,11 @@ namespace DesktopAI.Editor
 
         static DesktopAiFontSetup()
         {
+            if (Application.isBatchMode)
+            {
+                return;
+            }
+
             EditorApplication.delayCall += EnsureFontsAndBindings;
             EditorSceneManager.sceneOpened += (_, __) => EditorApplication.delayCall += EnsureFontsAndBindings;
         }
@@ -87,7 +92,11 @@ namespace DesktopAI.Editor
             bool isPlayingOrWillChangePlaymode,
             bool isBuildingPlayer)
         {
-            return isCompiling || isPlaying || isPlayingOrWillChangePlaymode || isBuildingPlayer;
+            return Application.isBatchMode ||
+                   isCompiling ||
+                   isPlaying ||
+                   isPlayingOrWillChangePlaymode ||
+                   isBuildingPlayer;
         }
 
         private static bool EnsureEmojiSourceFontImported()

@@ -49,6 +49,8 @@ Assets/Scripts/*
 Assets/Tests/*
 !Assets/Tests/Editor/
 Assets/Tests/Editor/*
+!Assets/Tests/Editor/WakeWordSpeakerVoiceGuardEditorTests.cs
+!Assets/Tests/Editor/WakeWordSpeakerVoiceGuardEditorTests.cs.meta
 !Assets/Scripts/Core/
 Assets/Scripts/Core/*
 !Assets/Scripts/Pet/
@@ -73,6 +75,8 @@ Assets/Scripts/Frontend/JieMian/ShuRu/*
 !Assets/Scripts/Frontend/JieMian/ShuRu/ShuRuKuangJieMian.cs.meta
 !Assets/Scripts/Speech/
 Assets/Scripts/Speech/*
+!Assets/Scripts/Speech/WakeWordSpeakerVoiceGuard.cs
+!Assets/Scripts/Speech/WakeWordSpeakerVoiceGuard.cs.meta
 !Assets/Models/
 Assets/Models/*
 !Assets/Models/爱莉希雅—霁月婵娟2.0/
