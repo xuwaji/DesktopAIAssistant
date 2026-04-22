@@ -6904,6 +6904,31 @@ def build_panel_bootstrap_payload(session_limit: int = 30, recent_limit: int = 6
     }
 
 
+def build_lightweight_panel_payload(state: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    resolved_state = dict(state or get_control_panel_state())
+    current_mode = normalize_session_mode(resolved_state.get("current_mode"))
+    active_thread_id = str(resolved_state.get("current_thread_id", "") or "").strip()
+    current_avatar_preset_id = str(resolved_state.get("current_avatar_preset_id", "") or "").strip()
+
+    payload = {
+        "active_thread_id": active_thread_id,
+        "current_mode": current_mode,
+        "current_avatar_preset_id": current_avatar_preset_id,
+        "active_panel": str(resolved_state.get("active_panel", "conversation") or "conversation"),
+        "selected_settings_section": str(resolved_state.get("selected_settings_section", "") or "").strip(),
+        "expanded_task_id": str(resolved_state.get("expanded_task_id", "") or "").strip(),
+    }
+
+    if active_thread_id:
+        payload["current_session"] = {
+            "thread_id": active_thread_id,
+            "mode": current_mode,
+            "avatar_preset_id": current_avatar_preset_id,
+        }
+
+    return payload
+
+
 def classify_control_intent(text: str) -> Dict[str, Any]:
     normalized = str(text or "").strip().lower()
     if not normalized:
@@ -7016,11 +7041,14 @@ def apply_panel_command(command: str, payload: Optional[Dict[str, Any]] = None) 
 
     if normalized_command == "set_mode":
         next_mode = normalize_session_mode(data.get("mode") or state.get("current_mode"))
-        update_control_panel_state({"current_mode": next_mode})
+        updated_state = update_control_panel_state({"current_mode": next_mode})
         current_thread_id = str(state.get("current_thread_id", "") or "").strip()
         if current_thread_id:
             RUNTIME.update_session_metadata(current_thread_id, {"mode": next_mode, "is_current": True})
-        return True, build_panel_bootstrap_payload(), None
+        response_state = dict(state)
+        response_state.update(updated_state or {})
+        response_state["current_mode"] = next_mode
+        return True, build_lightweight_panel_payload(response_state), None
 
     if normalized_command == "set_panel":
         update_control_panel_state({"active_panel": str(data.get("panel", "conversation") or "conversation").strip() or "conversation"})
@@ -7165,20 +7193,23 @@ def publish_panel_state_event() -> None:
     except RuntimeError:
         return
 
+    loop.create_task(_broadcast_panel_state_event_async())
+
+
+async def _broadcast_panel_state_event_async() -> None:
     payload = {"type": "panel_state", "payload": build_panel_bootstrap_payload()}
-    loop.create_task(EVENT_HUB.broadcast_panel(payload))
-    loop.create_task(
-        EVENT_HUB.broadcast_avatar(
-            {
-                "type": "avatar_state",
-                "payload": {
-                    "active_thread_id": payload["payload"].get("active_thread_id", ""),
-                    "current_mode": payload["payload"].get("current_mode", "chat"),
-                    "current_avatar_preset_id": payload["payload"].get("current_avatar_preset_id", ""),
-                    "active_panel": payload["payload"].get("active_panel", "conversation"),
-                },
-            }
-        )
+    avatar_payload = {
+        "type": "avatar_state",
+        "payload": {
+            "active_thread_id": payload["payload"].get("active_thread_id", ""),
+            "current_mode": payload["payload"].get("current_mode", "chat"),
+            "current_avatar_preset_id": payload["payload"].get("current_avatar_preset_id", ""),
+            "active_panel": payload["payload"].get("active_panel", "conversation"),
+        },
+    }
+    await asyncio.gather(
+        EVENT_HUB.broadcast_panel(payload),
+        EVENT_HUB.broadcast_avatar(avatar_payload),
     )
 
 

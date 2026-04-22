@@ -28,6 +28,7 @@ namespace DesktopAI
         private const int StableRequestTimeoutSeconds = 300;
         private const int StableChatRequestTimeoutSeconds = 60;
         private const int RecommendedLocalChatRequestTimeoutSeconds = 90;
+        private const int PanelRequestTimeoutSeconds = 20;
         private const int WakeWordRecognitionTimeoutSeconds = 7;
         private const float ShortTransientRejectDurationSeconds = 0.62f;
         private const float VeryShortTransientRejectDurationSeconds = 0.36f;
@@ -1348,7 +1349,7 @@ namespace DesktopAI
             {
                 UnityWebRequest request = UnityWebRequest.Get($"{serverUrl}/panel/bootstrap");
                 ApplyBackendAuthorizationHeaders(request);
-                request.timeout = 10;
+                request.timeout = PanelRequestTimeoutSeconds;
                 await request.SendWebRequest();
 
                 if (request.result == UnityWebRequest.Result.Success)
@@ -1450,7 +1451,7 @@ namespace DesktopAI
                 request.downloadHandler = new DownloadHandlerBuffer();
                 request.SetRequestHeader("Content-Type", "application/json");
                 ApplyBackendAuthorizationHeaders(request);
-                request.timeout = 10;
+                request.timeout = PanelRequestTimeoutSeconds;
                 await request.SendWebRequest();
 
                 if (request.result == UnityWebRequest.Result.Success)
@@ -1537,7 +1538,7 @@ namespace DesktopAI
                 request.downloadHandler = new DownloadHandlerBuffer();
                 request.SetRequestHeader("Content-Type", "application/json");
                 ApplyBackendAuthorizationHeaders(request);
-                request.timeout = 10;
+                request.timeout = PanelRequestTimeoutSeconds;
                 await request.SendWebRequest();
 
                 if (request.result == UnityWebRequest.Result.Success)
@@ -5670,6 +5671,15 @@ namespace DesktopAI
                         "Chat failed: 对话请求超时。语音识别可能已经完成，但聊天模型未在时限内返回。",
                         null,
                         string.IsNullOrWhiteSpace(errorCode) ? "chat_timeout" : errorCode);
+                }
+
+                if (operationName.IndexOf("Panel", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    operationName.IndexOf("Control intent", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return new RequestErrorInfo(
+                        $"{operationName} failed: 控制面板请求超时。后端没有在时限内返回最新状态，请稍后重试。",
+                        null,
+                        timeoutCode);
                 }
 
                 return new RequestErrorInfo(
