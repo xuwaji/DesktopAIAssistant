@@ -220,7 +220,8 @@ def split_text_for_streaming(text: str) -> List[str]:
 
             resolved_segments.extend(_split_long_stream_segment(secondary_segment, MAX_STREAM_SEGMENT_CHARACTERS))
 
-    return [segment for segment in (value.strip() for value in resolved_segments) if segment]
+    compact_segments = [segment for segment in (value.strip() for value in resolved_segments) if segment]
+    return _merge_adjacent_stream_segments(compact_segments, MAX_STREAM_SEGMENT_CHARACTERS)
 
 
 def _split_segments_with_pattern(text: str, pattern: re.Pattern[str]) -> List[str]:
@@ -249,6 +250,57 @@ def _split_long_stream_segment(text: str, max_characters: int) -> List[str]:
     if remaining:
         segments.append(remaining)
     return segments
+
+
+def _merge_adjacent_stream_segments(segments: List[str], max_characters: int) -> List[str]:
+    if not segments:
+        return []
+
+    merged: List[str] = []
+    current = str(segments[0] or "").strip()
+    for raw_segment in segments[1:]:
+        segment = str(raw_segment or "").strip()
+        if not segment:
+            continue
+
+        candidate = _join_stream_segments(current, segment)
+        if current and len(candidate) > max_characters:
+            merged.append(current)
+            current = segment
+            continue
+
+        current = candidate
+
+    if current:
+        merged.append(current)
+
+    return merged
+
+
+def _join_stream_segments(left: str, right: str) -> str:
+    if not left:
+        return right
+    if not right:
+        return left
+
+    last_character = left[-1]
+    first_character = right[0]
+    if (
+        last_character in {".", "!", "?", ";", ":", ","}
+        and first_character.isascii()
+        and first_character.isalnum()
+    ):
+        return f"{left} {right}"
+
+    if (
+        last_character.isascii()
+        and first_character.isascii()
+        and last_character.isalnum()
+        and first_character.isalnum()
+    ):
+        return f"{left} {right}"
+
+    return f"{left}{right}"
 
 
 def _find_stream_split_index(text: str, max_characters: int) -> int:
