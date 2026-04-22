@@ -150,7 +150,7 @@ class GptSoVitsRuntimeServiceTests(unittest.TestCase):
             self.assertEqual(payload["speed"], 1.0)
             self.assertEqual(payload["top_k"], 15)
 
-    def test_split_text_for_streaming_keeps_short_multi_sentence_reply_in_single_chunk(self) -> None:
+    def test_split_text_for_streaming_prefers_sentences_then_secondary_breaks(self) -> None:
         text = (
             "第一句先出来。第二句也要保留！"
             "第三句比较长，需要在逗号这里拆开一点，避免单段太长，"
@@ -159,20 +159,9 @@ class GptSoVitsRuntimeServiceTests(unittest.TestCase):
 
         segments = split_text_for_streaming(text)
 
-        self.assertEqual(segments, [text])
-
-    def test_split_text_for_streaming_still_breaks_long_reply_at_sentence_and_secondary_pauses(self) -> None:
-        text = (
-            "第一句先出来，给出开头。第二句继续补充，让语气更完整！"
-            "第三句比较长，需要在逗号这里拆开一点，避免单段太长，"
-            "这样首句和后续句子都能更快播放，同时又不会把整段语音拆得太碎。"
-            "第四句收尾，确认长回复依然可以继续流式输出。"
-        )
-
-        segments = split_text_for_streaming(text)
-
-        self.assertGreaterEqual(len(segments), 2)
-        self.assertTrue(any(segment.endswith("！") for segment in segments))
+        self.assertGreaterEqual(len(segments), 3)
+        self.assertEqual(segments[0], "第一句先出来。")
+        self.assertEqual(segments[1], "第二句也要保留！")
         self.assertTrue(any("第三句比较长" in segment for segment in segments))
         self.assertTrue(all(segment.strip() for segment in segments))
 

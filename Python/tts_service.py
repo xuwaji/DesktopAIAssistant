@@ -11,7 +11,7 @@ import wave
 from array import array
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import aiohttp
 
@@ -192,6 +192,10 @@ WAV_TRAILING_BUZZ_FADE_SECONDS = 0.0025
 WAV_LEADING_STATIC_MAX_SECONDS = 0.22
 WAV_LEADING_STATIC_MIN_SPEECH_RMS = 0.018
 WAV_LEADING_STATIC_FADE_SECONDS = 0.004
+WAV_SPEECHLIKE_SPAN_MIN_RMS = 0.006
+WAV_SPEECHLIKE_SPAN_MIN_PEAK = 220
+WAV_SPEECHLIKE_SPAN_MAX_ZERO_CROSSING_RATIO = 0.12
+WAV_SPEECHLIKE_SPAN_MIN_RELATIVE_RMS = 0.08
 
 
 def split_text_for_streaming(text: str) -> List[str]:
@@ -220,8 +224,7 @@ def split_text_for_streaming(text: str) -> List[str]:
 
             resolved_segments.extend(_split_long_stream_segment(secondary_segment, MAX_STREAM_SEGMENT_CHARACTERS))
 
-    compact_segments = [segment for segment in (value.strip() for value in resolved_segments) if segment]
-    return _merge_adjacent_stream_segments(compact_segments, MAX_STREAM_SEGMENT_CHARACTERS)
+    return [segment for segment in (value.strip() for value in resolved_segments) if segment]
 
 
 def _split_segments_with_pattern(text: str, pattern: re.Pattern[str]) -> List[str]:
@@ -250,57 +253,6 @@ def _split_long_stream_segment(text: str, max_characters: int) -> List[str]:
     if remaining:
         segments.append(remaining)
     return segments
-
-
-def _merge_adjacent_stream_segments(segments: List[str], max_characters: int) -> List[str]:
-    if not segments:
-        return []
-
-    merged: List[str] = []
-    current = str(segments[0] or "").strip()
-    for raw_segment in segments[1:]:
-        segment = str(raw_segment or "").strip()
-        if not segment:
-            continue
-
-        candidate = _join_stream_segments(current, segment)
-        if current and len(candidate) > max_characters:
-            merged.append(current)
-            current = segment
-            continue
-
-        current = candidate
-
-    if current:
-        merged.append(current)
-
-    return merged
-
-
-def _join_stream_segments(left: str, right: str) -> str:
-    if not left:
-        return right
-    if not right:
-        return left
-
-    last_character = left[-1]
-    first_character = right[0]
-    if (
-        last_character in {".", "!", "?", ";", ":", ","}
-        and first_character.isascii()
-        and first_character.isalnum()
-    ):
-        return f"{left} {right}"
-
-    if (
-        last_character.isascii()
-        and first_character.isascii()
-        and last_character.isalnum()
-        and first_character.isalnum()
-    ):
-        return f"{left} {right}"
-
-    return f"{left}{right}"
 
 
 def _find_stream_split_index(text: str, max_characters: int) -> int:
@@ -529,6 +481,52 @@ def _lowpass_pcm16(pcm: array, sample_rate: int, cutoff_hz: float) -> bool:
     return changed
 
 
+def _measure_pcm_span(segment: Sequence[int]) -> Tuple[float, int, float]:
+    segment_length = len(segment)
+    if segment_length <= 0:
+        return 0.0, 0, 0.0
+
+    peak = 0
+    energy = 0.0
+    previous_sign = 0
+    zero_crossings = 0
+    for sample in segment:
+        magnitude = abs(sample)
+        if magnitude > peak:
+            peak = magnitude
+
+        normalized = sample / 32768.0
+        energy += normalized * normalized
+
+        sign = -1 if sample < 0 else (1 if sample > 0 else 0)
+        if sign == 0:
+            continue
+        if previous_sign != 0 and sign != previous_sign:
+            zero_crossings += 1
+        previous_sign = sign
+
+    rms = (energy / float(segment_length)) ** 0.5
+    zero_crossing_ratio = zero_crossings / float(max(1, segment_length - 1))
+    return rms, peak, zero_crossing_ratio
+
+
+def _looks_like_speechlike_low_energy_span(segment: Sequence[int]) -> bool:
+    rms, peak, zero_crossing_ratio = _measure_pcm_span(segment)
+    if rms < WAV_SPEECHLIKE_SPAN_MIN_RMS or peak < WAV_SPEECHLIKE_SPAN_MIN_PEAK:
+        return False
+
+    return zero_crossing_ratio <= WAV_SPEECHLIKE_SPAN_MAX_ZERO_CROSSING_RATIO
+
+
+def _should_preserve_speechlike_span(segment: Sequence[int], reference_rms: float) -> bool:
+    if not _looks_like_speechlike_low_energy_span(segment):
+        return False
+
+    span_rms, _span_peak, _span_zero_crossing_ratio = _measure_pcm_span(segment)
+    required_rms = max(WAV_SPEECHLIKE_SPAN_MIN_RMS, float(reference_rms) * WAV_SPEECHLIKE_SPAN_MIN_RELATIVE_RMS)
+    return span_rms >= required_rms
+
+
 def _suppress_leading_static_pcm(pcm: array, sample_rate: int) -> bool:
     total = len(pcm)
     if total < 8 or sample_rate <= 0:
@@ -572,6 +570,9 @@ def _suppress_leading_static_pcm(pcm: array, sample_rate: int) -> bool:
         return False
     leading_end = min(leading_end, max_leading_samples, total)
     if leading_end <= 0:
+        return False
+
+    if _should_preserve_speechlike_span(pcm[0:leading_end], max_frame_rms):
         return False
 
     changed = False
@@ -707,7 +708,13 @@ def _suppress_quiet_gap_artifacts_pcm(pcm: array, sample_rate: int) -> bool:
         if not (left_has_speech or right_has_speech):
             continue
 
-        quiet_ranges.append((frame_spans[start_index][0], frame_spans[end_index - 1][1], left_has_speech, right_has_speech))
+        range_start = frame_spans[start_index][0]
+        range_end = frame_spans[end_index - 1][1]
+        speech_context_rms = max([*left_window, *right_window], default=max_frame_rms)
+        if _should_preserve_speechlike_span(pcm[range_start:range_end], speech_context_rms):
+            continue
+
+        quiet_ranges.append((range_start, range_end, left_has_speech, right_has_speech))
 
     if not quiet_ranges:
         return False

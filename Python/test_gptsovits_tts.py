@@ -122,6 +122,8 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
         app.router.add_post("/buzz_json_wav", self._buzz_json_wav_tts)
         app.router.add_post("/pause_buzz_json_wav", self._pause_buzz_json_wav_tts)
         app.router.add_post("/ending_buzz_json_wav", self._ending_buzz_json_wav_tts)
+        app.router.add_post("/soft_attack_json_wav", self._soft_attack_json_wav_tts)
+        app.router.add_post("/soft_bridge_json_wav", self._soft_bridge_json_wav_tts)
         app.router.add_post("/fail", self._failed_tts)
         self.runner = web.AppRunner(app)
         await self.runner.setup()
@@ -339,6 +341,68 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
             }
         )
 
+    async def _soft_attack_json_wav_tts(self, request: web.Request) -> web.Response:
+        payload = await request.json()
+        self.requests.append(
+            {
+                "path": request.path,
+                "authorization": request.headers.get("Authorization"),
+                "payload": payload,
+            }
+        )
+        sample_rate = 32000
+        soft_onset = [
+            int(round(900 * math.sin(2.0 * math.pi * 280.0 * index / sample_rate)))
+            for index in range(320)
+        ]
+        strong_speech = [
+            int(round(9000 * math.sin(2.0 * math.pi * 320.0 * index / sample_rate)))
+            for index in range(960)
+        ]
+        wav_bytes = make_wav(soft_onset + strong_speech, sample_rate)
+        return web.json_response(
+            {
+                "success": True,
+                "provider": "gptsovits",
+                "voice": payload.get("voice"),
+                "audio_base64": base64.b64encode(wav_bytes).decode("ascii"),
+                "audio_format": "wav",
+            }
+        )
+
+    async def _soft_bridge_json_wav_tts(self, request: web.Request) -> web.Response:
+        payload = await request.json()
+        self.requests.append(
+            {
+                "path": request.path,
+                "authorization": request.headers.get("Authorization"),
+                "payload": payload,
+            }
+        )
+        sample_rate = 32000
+        leading_speech = [
+            int(round(9000 * math.sin(2.0 * math.pi * 320.0 * index / sample_rate)))
+            for index in range(640)
+        ]
+        soft_bridge = [
+            int(round(900 * math.sin(2.0 * math.pi * 280.0 * index / sample_rate)))
+            for index in range(320)
+        ]
+        trailing_speech = [
+            int(round(8500 * math.sin(2.0 * math.pi * 360.0 * index / sample_rate)))
+            for index in range(640)
+        ]
+        wav_bytes = make_wav(leading_speech + soft_bridge + trailing_speech, sample_rate)
+        return web.json_response(
+            {
+                "success": True,
+                "provider": "gptsovits",
+                "voice": payload.get("voice"),
+                "audio_base64": base64.b64encode(wav_bytes).decode("ascii"),
+                "audio_format": "wav",
+            }
+        )
+
     async def _failed_tts(self, request: web.Request) -> web.Response:
         self.requests.append(
             {
@@ -523,6 +587,27 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(frame_rms(samples, 640, 760), 0.0065)
         self.assertLess(max(abs(sample) for sample in samples[640:760]), 900)
         self.assertGreater(frame_rms(samples, 0, 640), 0.14)
+
+    async def test_synthesize_json_wav_preserves_soft_sentence_onset(self) -> None:
+        service = self._build_service("/soft_attack_json_wav")
+
+        result = await service.synthesize("开头不要被切掉。")
+
+        samples = wav_samples(result.audio_bytes)
+        self.assertGreater(frame_rms(samples, 0, 320), 0.012)
+        self.assertGreater(max(abs(sample) for sample in samples[0:320]), 600)
+        self.assertGreater(frame_rms(samples, 320, 960), 0.12)
+
+    async def test_synthesize_json_wav_preserves_low_energy_voiced_bridge(self) -> None:
+        service = self._build_service("/soft_bridge_json_wav")
+
+        result = await service.synthesize("句中轻声衔接不要被抹掉。")
+
+        samples = wav_samples(result.audio_bytes)
+        self.assertGreater(frame_rms(samples, 640, 960), 0.012)
+        self.assertGreater(max(abs(sample) for sample in samples[640:960]), 600)
+        self.assertGreater(frame_rms(samples, 0, 640), 0.14)
+        self.assertGreater(frame_rms(samples, 960, 1600), 0.13)
 
     async def test_synthesize_json_wav_smooths_flat_topped_clipping_runs(self) -> None:
         service = self._build_service("/flat_top_json_wav")
