@@ -192,6 +192,10 @@ WAV_TRAILING_BUZZ_FADE_SECONDS = 0.0025
 WAV_LEADING_STATIC_MAX_SECONDS = 0.22
 WAV_LEADING_STATIC_MIN_SPEECH_RMS = 0.018
 WAV_LEADING_STATIC_FADE_SECONDS = 0.004
+WAV_LEADING_SUBFRAME_STATIC_MAX_SECONDS = 0.012
+WAV_LEADING_SUBFRAME_STATIC_CONTEXT_SECONDS = 0.008
+WAV_LEADING_SUBFRAME_STATIC_MAX_RELATIVE_RMS = 0.18
+WAV_LEADING_SUBFRAME_STATIC_MAX_RELATIVE_PEAK = 0.24
 WAV_SPEECHLIKE_SPAN_MIN_RMS = 0.006
 WAV_SPEECHLIKE_SPAN_MIN_PEAK = 220
 WAV_SPEECHLIKE_SPAN_MAX_ZERO_CROSSING_RATIO = 0.12
@@ -712,6 +716,75 @@ def _trim_zeroed_edges_from_span_bounds(pcm: Sequence[int], start: int, end: int
     return resolved_start, resolved_end
 
 
+def _trim_short_leading_non_speech_prefix_pcm(pcm: array, start: int, end: int, sample_rate: int) -> bool:
+    span_length = max(0, end - start)
+    if span_length < WAV_BOUNDARY_BUZZ_MIN_SAMPLES * 2 or sample_rate <= 0:
+        return False
+
+    max_trim_samples = min(
+        span_length - WAV_BOUNDARY_BUZZ_MIN_SAMPLES,
+        max(WAV_BOUNDARY_BUZZ_MIN_SAMPLES, int(round(sample_rate * WAV_LEADING_SUBFRAME_STATIC_MAX_SECONDS))),
+    )
+    context_samples = max(
+        WAV_BOUNDARY_BUZZ_MIN_SAMPLES,
+        int(round(sample_rate * WAV_LEADING_SUBFRAME_STATIC_CONTEXT_SECONDS)),
+    )
+    step_samples = max(8, int(round(sample_rate * WAV_BOUNDARY_BUZZ_STEP_SECONDS)))
+    fade_samples = max(12, int(round(sample_rate * WAV_BOUNDARY_BUZZ_FADE_SECONDS)))
+
+    trim_end = -1
+    candidate = WAV_BOUNDARY_BUZZ_MIN_SAMPLES
+    while candidate <= max_trim_samples:
+        context_end = min(end, start + candidate + context_samples)
+        if context_end - (start + candidate) < WAV_BOUNDARY_BUZZ_MIN_SAMPLES:
+            break
+
+        prefix = pcm[start:start + candidate]
+        context = pcm[start + candidate:context_end]
+        prefix_rms, prefix_peak, _prefix_zero_crossing_ratio = _measure_pcm_span(prefix)
+        context_rms, context_peak, _context_zero_crossing_ratio = _measure_pcm_span(context)
+        if context_rms < WAV_LEADING_STATIC_MIN_SPEECH_RMS or context_peak < WAV_SPEECHLIKE_SPAN_MIN_PEAK:
+            if trim_end >= 0:
+                break
+            candidate += step_samples
+            continue
+
+        peak_limit = max(WAV_SPEECHLIKE_SPAN_MIN_PEAK, int(round(context_peak * WAV_LEADING_SUBFRAME_STATIC_MAX_RELATIVE_PEAK)))
+        if (
+            prefix_rms <= context_rms * WAV_LEADING_SUBFRAME_STATIC_MAX_RELATIVE_RMS
+            and prefix_peak <= peak_limit
+        ):
+            trim_end = start + candidate
+            candidate += step_samples
+            continue
+
+        if trim_end >= 0:
+            break
+        candidate += step_samples
+
+    if trim_end < 0:
+        return False
+
+    changed = False
+    for sample_index in range(start, trim_end):
+        if pcm[sample_index] != 0:
+            pcm[sample_index] = 0
+            changed = True
+
+    fade_end = min(end, trim_end + fade_samples)
+    fade_length = fade_end - trim_end
+    if fade_length > 0:
+        for offset in range(fade_length):
+            sample_index = trim_end + offset
+            gain = (offset + 1) / float(fade_length)
+            adjusted = int(round(pcm[sample_index] * gain))
+            if adjusted != pcm[sample_index]:
+                pcm[sample_index] = adjusted
+                changed = True
+
+    return changed
+
+
 def _lowpass_active_speech_spans_pcm(pcm: array, sample_rate: int, cutoff_hz: float) -> bool:
     total = len(pcm)
     if total < WAV_ACTIVE_SPEECH_SPAN_MIN_SAMPLES or sample_rate <= 0 or cutoff_hz <= 0.0:
@@ -837,7 +910,14 @@ def _suppress_leading_static_pcm(pcm: array, sample_rate: int) -> bool:
             break
 
     if first_speech_frame_index <= 0:
-        return False
+        subframe_scan_end = min(
+            total,
+            max(
+                frame_size * 2,
+                int(round(sample_rate * (WAV_LEADING_SUBFRAME_STATIC_MAX_SECONDS + WAV_LEADING_SUBFRAME_STATIC_CONTEXT_SECONDS))),
+            ),
+        )
+        return _trim_short_leading_non_speech_prefix_pcm(pcm, 0, subframe_scan_end, sample_rate)
 
     leading_end = frame_spans[first_speech_frame_index][0]
     max_leading_samples = int(round(sample_rate * WAV_LEADING_STATIC_MAX_SECONDS))
