@@ -90,6 +90,26 @@ def high_frequency_energy_ratio(samples: List[int], sample_rate: int, cutoff_hz:
     return float(power[frequencies >= cutoff_hz].sum()) / total_power
 
 
+def low_frequency_energy_ratio(samples: List[int], sample_rate: int, cutoff_hz: float) -> float:
+    try:
+        import numpy as np
+    except Exception:
+        return 1.0
+
+    values = np.array(samples, dtype=np.float64) / 32768.0
+    if values.size == 0:
+        return 0.0
+
+    spectrum = np.fft.rfft(values * np.hanning(values.size))
+    power = np.abs(spectrum) ** 2
+    total_power = float(power.sum())
+    if total_power <= 0.0:
+        return 0.0
+
+    frequencies = np.fft.rfftfreq(values.size, d=1.0 / float(sample_rate))
+    return float(power[frequencies <= cutoff_hz].sum()) / total_power
+
+
 class RemovedIndexTTSProviderTests(unittest.TestCase):
     def test_indextts_provider_is_no_longer_supported(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -122,6 +142,7 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
         app.router.add_post("/buzz_json_wav", self._buzz_json_wav_tts)
         app.router.add_post("/pause_buzz_json_wav", self._pause_buzz_json_wav_tts)
         app.router.add_post("/ending_buzz_json_wav", self._ending_buzz_json_wav_tts)
+        app.router.add_post("/hum_json_wav", self._hum_json_wav_tts)
         app.router.add_post("/soft_attack_json_wav", self._soft_attack_json_wav_tts)
         app.router.add_post("/soft_bridge_json_wav", self._soft_bridge_json_wav_tts)
         app.router.add_post("/leading_mixed_buzz_json_wav", self._leading_mixed_buzz_json_wav_tts)
@@ -334,6 +355,32 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
             for index in range(120)
         ]
         wav_bytes = make_wav(leading_speech + trailing_buzz, sample_rate)
+        return web.json_response(
+            {
+                "success": True,
+                "provider": "gptsovits",
+                "voice": payload.get("voice"),
+                "audio_base64": base64.b64encode(wav_bytes).decode("ascii"),
+                "audio_format": "wav",
+            }
+        )
+
+    async def _hum_json_wav_tts(self, request: web.Request) -> web.Response:
+        payload = await request.json()
+        self.requests.append(
+            {
+                "path": request.path,
+                "authorization": request.headers.get("Authorization"),
+                "payload": payload,
+            }
+        )
+        sample_rate = 32000
+        samples: List[int] = []
+        for index in range(2048):
+            voice = 7000 * math.sin(2.0 * math.pi * 360.0 * index / sample_rate)
+            hum = 1300 * math.sin(2.0 * math.pi * 100.0 * index / sample_rate)
+            samples.append(int(round(voice + hum)))
+        wav_bytes = make_wav(samples, sample_rate)
         return web.json_response(
             {
                 "success": True,
@@ -693,6 +740,15 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(frame_rms(samples, 640, 760), 0.0065)
         self.assertLess(max(abs(sample) for sample in samples[640:760]), 900)
         self.assertGreater(frame_rms(samples, 0, 640), 0.14)
+
+    async def test_synthesize_json_wav_reduces_persistent_low_frequency_hum(self) -> None:
+        service = self._build_service("/hum_json_wav")
+
+        result = await service.synthesize("背景底噪不要持续嗡鸣。")
+
+        samples = wav_samples(result.audio_bytes)
+        self.assertLess(low_frequency_energy_ratio(samples, 32000, 180.0), 0.026)
+        self.assertGreater(frame_rms(samples, 0, len(samples)), 0.145)
 
     async def test_synthesize_json_wav_preserves_soft_sentence_onset(self) -> None:
         service = self._build_service("/soft_attack_json_wav")

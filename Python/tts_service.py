@@ -176,7 +176,7 @@ WAV_NOISE_GATE_MAX_THRESHOLD = 240
 WAV_NOISE_GATE_PEAK_RATIO = 0.006
 WAV_NOISE_GATE_SOFT_KNEE_MULTIPLIER = 2.6
 WAV_NOISE_GATE_FLOOR_GAIN = 0.0
-WAV_HIGHPASS_CUTOFF_HZ = 45.0
+WAV_HIGHPASS_CUTOFF_HZ = 75.0
 WAV_DEBUZZ_LOWPASS_CUTOFF_HZ = 7200.0
 WAV_QUIET_GAP_MIN_SPEECH_RMS = 0.02
 WAV_QUIET_GAP_THRESHOLD_RATIO = 0.14
@@ -210,6 +210,7 @@ WAV_BOUNDARY_BUZZ_EXTENSION_MAX_PEAK_RATIO = 1.12
 WAV_ACTIVE_SPEECH_SPAN_MIN_SAMPLES = 32
 WAV_ACTIVE_SPEECH_SPAN_GAP_SAMPLES = 12
 WAV_ACTIVE_SPEECH_SPAN_MIN_RMS = 0.01
+WAV_HIGHPASS_ACTIVE_SPAN_MIN_SECONDS = 0.012
 
 
 def split_text_for_streaming(text: str) -> List[str]:
@@ -382,6 +383,7 @@ def _normalize_wav_headroom(audio_bytes: bytes, audio_format: str) -> bytes:
     noise_gate_changed = _suppress_noise_floor_pcm(pcm, sample_rate)
     quiet_gap_changed = _suppress_quiet_gap_artifacts_pcm(pcm, sample_rate)
     trailing_buzz_changed = _suppress_short_trailing_buzz_pcm(pcm, sample_rate)
+    highpass_changed = _highpass_active_speech_spans_pcm(pcm, sample_rate, WAV_HIGHPASS_CUTOFF_HZ)
     lowpass_changed = _lowpass_active_speech_spans_pcm(pcm, sample_rate, WAV_DEBUZZ_LOWPASS_CUTOFF_HZ)
     peak = max((abs(sample) for sample in pcm), default=0)
     if peak <= 0:
@@ -391,6 +393,7 @@ def _normalize_wav_headroom(audio_bytes: bytes, audio_format: str) -> bytes:
     if peak <= target_peak and not (
         declip_changed or
         dc_changed or
+        highpass_changed or
         lowpass_changed or
         leading_static_changed or
         noise_gate_changed or
@@ -743,6 +746,53 @@ def _lowpass_active_speech_spans_pcm(pcm: array, sample_rate: int, cutoff_hz: fl
             if span_rms >= WAV_ACTIVE_SPEECH_SPAN_MIN_RMS and span_peak >= WAV_SPEECHLIKE_SPAN_MIN_PEAK:
                 filtered_span = array("h", span)
                 if _lowpass_pcm16(filtered_span, sample_rate, cutoff_hz):
+                    pcm[span_start:span_end] = filtered_span
+                    changed = True
+
+        if index == span_start:
+            index += 1
+
+    return changed
+
+
+def _highpass_active_speech_spans_pcm(pcm: array, sample_rate: int, cutoff_hz: float) -> bool:
+    total = len(pcm)
+    min_span_samples = max(
+        WAV_ACTIVE_SPEECH_SPAN_MIN_SAMPLES,
+        int(round(sample_rate * WAV_HIGHPASS_ACTIVE_SPAN_MIN_SECONDS)),
+    )
+    if total < min_span_samples or sample_rate <= 0 or cutoff_hz <= 0.0:
+        return False
+
+    changed = False
+    index = 0
+    while index < total:
+        while index < total and pcm[index] == 0:
+            index += 1
+
+        if index >= total:
+            break
+
+        span_start = index
+        zero_run = 0
+        while index < total:
+            if pcm[index] == 0:
+                zero_run += 1
+                if zero_run >= WAV_ACTIVE_SPEECH_SPAN_GAP_SAMPLES:
+                    index -= zero_run
+                    break
+            else:
+                zero_run = 0
+            index += 1
+
+        span_end = total if index >= total else index + 1
+        span_length = span_end - span_start
+        if span_length >= min_span_samples:
+            span = pcm[span_start:span_end]
+            span_rms, span_peak, _span_zero_crossing_ratio = _measure_pcm_span(span)
+            if span_rms >= WAV_ACTIVE_SPEECH_SPAN_MIN_RMS and span_peak >= WAV_SPEECHLIKE_SPAN_MIN_PEAK:
+                filtered_span = array("h", span)
+                if _highpass_pcm16(filtered_span, sample_rate, cutoff_hz):
                     pcm[span_start:span_end] = filtered_span
                     changed = True
 
