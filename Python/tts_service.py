@@ -196,6 +196,20 @@ WAV_SPEECHLIKE_SPAN_MIN_RMS = 0.006
 WAV_SPEECHLIKE_SPAN_MIN_PEAK = 220
 WAV_SPEECHLIKE_SPAN_MAX_ZERO_CROSSING_RATIO = 0.12
 WAV_SPEECHLIKE_SPAN_MIN_RELATIVE_RMS = 0.08
+WAV_BOUNDARY_BUZZ_MAX_SECONDS = 0.008
+WAV_BOUNDARY_BUZZ_MIN_SAMPLES = 24
+WAV_BOUNDARY_BUZZ_CONTEXT_SECONDS = 0.008
+WAV_BOUNDARY_BUZZ_STEP_SECONDS = 0.00075
+WAV_BOUNDARY_BUZZ_FADE_SECONDS = 0.0015
+WAV_BOUNDARY_BUZZ_MIN_ZERO_CROSSING_RATIO = 0.22
+WAV_BOUNDARY_BUZZ_MAX_RELATIVE_RMS = 0.9
+WAV_BOUNDARY_BUZZ_MAX_RELATIVE_PEAK = 0.92
+WAV_BOUNDARY_BUZZ_CONTEXT_MAX_ZERO_CROSSING_RATIO = 0.18
+WAV_BOUNDARY_BUZZ_EXTENSION_MIN_ZERO_CROSSING_RATIO = 0.9
+WAV_BOUNDARY_BUZZ_EXTENSION_MAX_PEAK_RATIO = 1.12
+WAV_ACTIVE_SPEECH_SPAN_MIN_SAMPLES = 32
+WAV_ACTIVE_SPEECH_SPAN_GAP_SAMPLES = 12
+WAV_ACTIVE_SPEECH_SPAN_MIN_RMS = 0.01
 
 
 def split_text_for_streaming(text: str) -> List[str]:
@@ -364,12 +378,11 @@ def _normalize_wav_headroom(audio_bytes: bytes, audio_format: str) -> bytes:
     pcm.frombytes(frames)
     declip_changed = _declip_flat_topped_pcm_runs(pcm)
     dc_changed = _remove_dc_offset_pcm(pcm)
-    highpass_changed = _highpass_pcm16(pcm, sample_rate, WAV_HIGHPASS_CUTOFF_HZ)
-    lowpass_changed = _lowpass_pcm16(pcm, sample_rate, WAV_DEBUZZ_LOWPASS_CUTOFF_HZ)
     leading_static_changed = _suppress_leading_static_pcm(pcm, sample_rate)
     noise_gate_changed = _suppress_noise_floor_pcm(pcm, sample_rate)
     quiet_gap_changed = _suppress_quiet_gap_artifacts_pcm(pcm, sample_rate)
     trailing_buzz_changed = _suppress_short_trailing_buzz_pcm(pcm, sample_rate)
+    lowpass_changed = _lowpass_active_speech_spans_pcm(pcm, sample_rate, WAV_DEBUZZ_LOWPASS_CUTOFF_HZ)
     peak = max((abs(sample) for sample in pcm), default=0)
     if peak <= 0:
         return audio_bytes
@@ -378,7 +391,6 @@ def _normalize_wav_headroom(audio_bytes: bytes, audio_format: str) -> bytes:
     if peak <= target_peak and not (
         declip_changed or
         dc_changed or
-        highpass_changed or
         lowpass_changed or
         leading_static_changed or
         noise_gate_changed or
@@ -527,6 +539,219 @@ def _should_preserve_speechlike_span(segment: Sequence[int], reference_rms: floa
     return span_rms >= required_rms
 
 
+def _looks_like_boundary_buzz(candidate: Sequence[int], context: Sequence[int]) -> bool:
+    candidate_rms, candidate_peak, candidate_zero_crossing_ratio = _measure_pcm_span(candidate)
+    context_rms, context_peak, context_zero_crossing_ratio = _measure_pcm_span(context)
+    if candidate_rms <= 0.0 or context_rms <= 0.0:
+        return False
+
+    if candidate_zero_crossing_ratio < WAV_BOUNDARY_BUZZ_MIN_ZERO_CROSSING_RATIO:
+        return False
+
+    if context_zero_crossing_ratio > WAV_BOUNDARY_BUZZ_CONTEXT_MAX_ZERO_CROSSING_RATIO:
+        return False
+
+    if context_zero_crossing_ratio >= candidate_zero_crossing_ratio * 0.7:
+        return False
+
+    if candidate_rms > context_rms * WAV_BOUNDARY_BUZZ_MAX_RELATIVE_RMS:
+        return False
+
+    if candidate_peak > max(WAV_SPEECHLIKE_SPAN_MIN_PEAK * 2, context_peak * WAV_BOUNDARY_BUZZ_MAX_RELATIVE_PEAK):
+        return False
+
+    return True
+
+
+def _trim_buzzy_prefix_from_span_pcm(pcm: array, start: int, end: int, sample_rate: int) -> bool:
+    span_length = max(0, end - start)
+    if span_length < WAV_BOUNDARY_BUZZ_MIN_SAMPLES * 2 or sample_rate <= 0:
+        return False
+
+    max_trim_samples = min(
+        span_length - WAV_BOUNDARY_BUZZ_MIN_SAMPLES,
+        max(WAV_BOUNDARY_BUZZ_MIN_SAMPLES, int(round(sample_rate * WAV_BOUNDARY_BUZZ_MAX_SECONDS))),
+    )
+    context_samples = max(WAV_BOUNDARY_BUZZ_MIN_SAMPLES, int(round(sample_rate * WAV_BOUNDARY_BUZZ_CONTEXT_SECONDS)))
+    step_samples = max(8, int(round(sample_rate * WAV_BOUNDARY_BUZZ_STEP_SECONDS)))
+    fade_samples = max(12, int(round(sample_rate * WAV_BOUNDARY_BUZZ_FADE_SECONDS)))
+
+    trim_end = -1
+    baseline_peak = 0
+    baseline_zero_crossing_ratio = 0.0
+    candidate = WAV_BOUNDARY_BUZZ_MIN_SAMPLES
+    while candidate <= max_trim_samples:
+        context_end = min(end, start + candidate + context_samples)
+        if context_end - (start + candidate) < WAV_BOUNDARY_BUZZ_MIN_SAMPLES:
+            break
+
+        prefix = pcm[start:start + candidate]
+        context = pcm[start + candidate:context_end]
+        _prefix_rms, prefix_peak, prefix_zero_crossing_ratio = _measure_pcm_span(prefix)
+        if _looks_like_boundary_buzz(prefix, context):
+            if trim_end >= 0 and (
+                prefix_zero_crossing_ratio < baseline_zero_crossing_ratio * WAV_BOUNDARY_BUZZ_EXTENSION_MIN_ZERO_CROSSING_RATIO
+                or prefix_peak > baseline_peak * WAV_BOUNDARY_BUZZ_EXTENSION_MAX_PEAK_RATIO
+            ):
+                break
+
+            if trim_end < 0:
+                baseline_peak = max(1, prefix_peak)
+                baseline_zero_crossing_ratio = max(prefix_zero_crossing_ratio, 1e-6)
+            trim_end = start + candidate
+            candidate += step_samples
+            continue
+
+        if trim_end >= 0:
+            break
+        candidate += step_samples
+
+    if trim_end < 0:
+        return False
+
+    changed = False
+    for sample_index in range(start, trim_end):
+        if pcm[sample_index] != 0:
+            pcm[sample_index] = 0
+            changed = True
+
+    fade_end = min(end, trim_end + fade_samples)
+    fade_length = fade_end - trim_end
+    if fade_length > 0:
+        for offset in range(fade_length):
+            sample_index = trim_end + offset
+            gain = (offset + 1) / float(fade_length)
+            adjusted = int(round(pcm[sample_index] * gain))
+            if adjusted != pcm[sample_index]:
+                pcm[sample_index] = adjusted
+                changed = True
+
+    return changed
+
+
+def _trim_buzzy_suffix_from_span_pcm(pcm: array, start: int, end: int, sample_rate: int) -> bool:
+    span_length = max(0, end - start)
+    if span_length < WAV_BOUNDARY_BUZZ_MIN_SAMPLES * 2 or sample_rate <= 0:
+        return False
+
+    max_trim_samples = min(
+        span_length - WAV_BOUNDARY_BUZZ_MIN_SAMPLES,
+        max(WAV_BOUNDARY_BUZZ_MIN_SAMPLES, int(round(sample_rate * WAV_BOUNDARY_BUZZ_MAX_SECONDS))),
+    )
+    context_samples = max(WAV_BOUNDARY_BUZZ_MIN_SAMPLES, int(round(sample_rate * WAV_BOUNDARY_BUZZ_CONTEXT_SECONDS)))
+    step_samples = max(8, int(round(sample_rate * WAV_BOUNDARY_BUZZ_STEP_SECONDS)))
+    fade_samples = max(12, int(round(sample_rate * WAV_BOUNDARY_BUZZ_FADE_SECONDS)))
+
+    trim_start = -1
+    baseline_peak = 0
+    baseline_zero_crossing_ratio = 0.0
+    candidate = WAV_BOUNDARY_BUZZ_MIN_SAMPLES
+    while candidate <= max_trim_samples:
+        candidate_start = end - candidate
+        context_start = max(start, candidate_start - context_samples)
+        if candidate_start - context_start < WAV_BOUNDARY_BUZZ_MIN_SAMPLES:
+            break
+
+        suffix = pcm[candidate_start:end]
+        context = pcm[context_start:candidate_start]
+        _suffix_rms, suffix_peak, suffix_zero_crossing_ratio = _measure_pcm_span(suffix)
+        if _looks_like_boundary_buzz(suffix, context):
+            if trim_start >= 0 and (
+                suffix_zero_crossing_ratio < baseline_zero_crossing_ratio * WAV_BOUNDARY_BUZZ_EXTENSION_MIN_ZERO_CROSSING_RATIO
+                or suffix_peak > baseline_peak * WAV_BOUNDARY_BUZZ_EXTENSION_MAX_PEAK_RATIO
+            ):
+                break
+
+            if trim_start < 0:
+                baseline_peak = max(1, suffix_peak)
+                baseline_zero_crossing_ratio = max(suffix_zero_crossing_ratio, 1e-6)
+            trim_start = candidate_start
+            candidate += step_samples
+            continue
+
+        if trim_start >= 0:
+            break
+        candidate += step_samples
+
+    if trim_start < 0:
+        return False
+
+    changed = False
+    fade_start = max(start, trim_start - fade_samples)
+    fade_length = trim_start - fade_start
+    if fade_length > 0:
+        for offset in range(fade_length):
+            sample_index = fade_start + offset
+            gain = (fade_length - (offset + 1)) / float(fade_length)
+            adjusted = int(round(pcm[sample_index] * gain))
+            if adjusted != pcm[sample_index]:
+                pcm[sample_index] = adjusted
+                changed = True
+
+    for sample_index in range(trim_start, end):
+        if pcm[sample_index] != 0:
+            pcm[sample_index] = 0
+            changed = True
+
+    return changed
+
+
+def _trim_zeroed_edges_from_span_bounds(pcm: Sequence[int], start: int, end: int) -> Tuple[int, int]:
+    resolved_start = max(0, start)
+    resolved_end = max(resolved_start, end)
+
+    while resolved_start < resolved_end and pcm[resolved_start] == 0:
+        resolved_start += 1
+
+    while resolved_end > resolved_start and pcm[resolved_end - 1] == 0:
+        resolved_end -= 1
+
+    return resolved_start, resolved_end
+
+
+def _lowpass_active_speech_spans_pcm(pcm: array, sample_rate: int, cutoff_hz: float) -> bool:
+    total = len(pcm)
+    if total < WAV_ACTIVE_SPEECH_SPAN_MIN_SAMPLES or sample_rate <= 0 or cutoff_hz <= 0.0:
+        return False
+
+    changed = False
+    index = 0
+    while index < total:
+        while index < total and pcm[index] == 0:
+            index += 1
+
+        if index >= total:
+            break
+
+        span_start = index
+        zero_run = 0
+        while index < total:
+            if pcm[index] == 0:
+                zero_run += 1
+                if zero_run >= WAV_ACTIVE_SPEECH_SPAN_GAP_SAMPLES:
+                    index -= zero_run
+                    break
+            else:
+                zero_run = 0
+            index += 1
+
+        span_end = total if index >= total else index + 1
+        span_length = span_end - span_start
+        if span_length >= WAV_ACTIVE_SPEECH_SPAN_MIN_SAMPLES:
+            span = pcm[span_start:span_end]
+            span_rms, span_peak, _span_zero_crossing_ratio = _measure_pcm_span(span)
+            if span_rms >= WAV_ACTIVE_SPEECH_SPAN_MIN_RMS and span_peak >= WAV_SPEECHLIKE_SPAN_MIN_PEAK:
+                filtered_span = array("h", span)
+                if _lowpass_pcm16(filtered_span, sample_rate, cutoff_hz):
+                    pcm[span_start:span_end] = filtered_span
+                    changed = True
+
+        if index == span_start:
+            index += 1
+
+    return changed
+
+
 def _suppress_leading_static_pcm(pcm: array, sample_rate: int) -> bool:
     total = len(pcm)
     if total < 8 or sample_rate <= 0:
@@ -571,6 +796,9 @@ def _suppress_leading_static_pcm(pcm: array, sample_rate: int) -> bool:
     leading_end = min(leading_end, max_leading_samples, total)
     if leading_end <= 0:
         return False
+
+    if _trim_buzzy_prefix_from_span_pcm(pcm, 0, leading_end, sample_rate):
+        return True
 
     if _should_preserve_speechlike_span(pcm[0:leading_end], max_frame_rms):
         return False
@@ -689,6 +917,7 @@ def _suppress_quiet_gap_artifacts_pcm(pcm: array, sample_rate: int) -> bool:
     )
     speech_threshold = max(max_frame_rms * 0.22, quiet_threshold * 2.5)
     quiet_ranges: List[Tuple[int, int, bool, bool]] = []
+    direct_changed = False
     frame_count = len(frame_spans)
     index = 0
     while index < frame_count:
@@ -705,19 +934,28 @@ def _suppress_quiet_gap_artifacts_pcm(pcm: array, sample_rate: int) -> bool:
         right_window = frame_rms[end_index:min(frame_count, end_index + 2)]
         left_has_speech = bool(left_window) and max(left_window) >= speech_threshold
         right_has_speech = bool(right_window) and max(right_window) >= speech_threshold
-        if not (left_has_speech or right_has_speech):
+        if not (left_has_speech and right_has_speech):
             continue
 
         range_start = frame_spans[start_index][0]
         range_end = frame_spans[end_index - 1][1]
         speech_context_rms = max([*left_window, *right_window], default=max_frame_rms)
-        if _should_preserve_speechlike_span(pcm[range_start:range_end], speech_context_rms):
+        if _trim_buzzy_prefix_from_span_pcm(pcm, range_start, range_end, sample_rate):
+            direct_changed = True
+        if _trim_buzzy_suffix_from_span_pcm(pcm, range_start, range_end, sample_rate):
+            direct_changed = True
+
+        core_start, core_end = _trim_zeroed_edges_from_span_bounds(pcm, range_start, range_end)
+        if (
+            core_end - core_start >= WAV_BOUNDARY_BUZZ_MIN_SAMPLES
+            and _should_preserve_speechlike_span(pcm[core_start:core_end], speech_context_rms)
+        ):
             continue
 
         quiet_ranges.append((range_start, range_end, left_has_speech, right_has_speech))
 
     if not quiet_ranges:
-        return False
+        return direct_changed
 
     fade_samples = max(
         16,
@@ -754,7 +992,7 @@ def _suppress_quiet_gap_artifacts_pcm(pcm: array, sample_rate: int) -> bool:
                         pcm[sample_index] = adjusted
                         changed = True
 
-    return changed
+    return direct_changed or changed
 
 
 def _suppress_short_trailing_buzz_pcm(pcm: array, sample_rate: int) -> bool:
@@ -788,6 +1026,9 @@ def _suppress_short_trailing_buzz_pcm(pcm: array, sample_rate: int) -> bool:
     )
     if max_tail_samples < WAV_TRAILING_BUZZ_MIN_SAMPLES:
         return False
+
+    if _trim_buzzy_suffix_from_span_pcm(pcm, max(0, total - max_tail_samples * 2), total, sample_rate):
+        return True
 
     min_tail_samples = min(max_tail_samples, WAV_TRAILING_BUZZ_MIN_SAMPLES)
     search_start = max(0, total - max_tail_samples)
