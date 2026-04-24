@@ -213,6 +213,13 @@ WAV_BOUNDARY_BUZZ_MAX_RELATIVE_PEAK = 0.92
 WAV_BOUNDARY_BUZZ_CONTEXT_MAX_ZERO_CROSSING_RATIO = 0.18
 WAV_BOUNDARY_BUZZ_EXTENSION_MIN_ZERO_CROSSING_RATIO = 0.9
 WAV_BOUNDARY_BUZZ_EXTENSION_MAX_PEAK_RATIO = 1.12
+WAV_BOUNDARY_IMPULSE_ACTIVITY_THRESHOLD = 180
+WAV_BOUNDARY_IMPULSE_MAX_ACTIVE_RATIO = 0.42
+WAV_BOUNDARY_IMPULSE_MIN_RUNS = 2
+WAV_BOUNDARY_IMPULSE_MIN_CONTEXT_RMS = 0.035
+WAV_BOUNDARY_IMPULSE_MIN_PEAK = 1200
+WAV_BOUNDARY_IMPULSE_MIN_RELATIVE_PEAK = 1.35
+WAV_BOUNDARY_IMPULSE_MAX_ZERO_CROSSING_RATIO = 0.12
 WAV_ACTIVE_SPEECH_SPAN_MIN_SAMPLES = 32
 WAV_ACTIVE_SPEECH_SPAN_GAP_SAMPLES = 12
 WAV_ACTIVE_SPEECH_SPAN_MIN_RMS = 0.01
@@ -572,6 +579,60 @@ def _looks_like_boundary_buzz(candidate: Sequence[int], context: Sequence[int]) 
     return True
 
 
+def _count_active_sample_runs(segment: Sequence[int], threshold: int) -> int:
+    if threshold <= 0:
+        threshold = 1
+
+    run_count = 0
+    in_run = False
+    for sample in segment:
+        if abs(sample) >= threshold:
+            if not in_run:
+                run_count += 1
+                in_run = True
+            continue
+
+        in_run = False
+
+    return run_count
+
+
+def _looks_like_boundary_impulse_train(candidate: Sequence[int], context: Sequence[int]) -> bool:
+    candidate_length = len(candidate)
+    if candidate_length <= 0:
+        return False
+
+    candidate_rms, candidate_peak, candidate_zero_crossing_ratio = _measure_pcm_span(candidate)
+    context_rms, context_peak, _context_zero_crossing_ratio = _measure_pcm_span(context)
+    if candidate_peak <= 0 or context_rms < WAV_BOUNDARY_IMPULSE_MIN_CONTEXT_RMS or context_peak <= 0:
+        return False
+
+    peak_threshold = max(
+        WAV_BOUNDARY_IMPULSE_MIN_PEAK,
+        int(round(context_peak * WAV_BOUNDARY_IMPULSE_MIN_RELATIVE_PEAK)),
+    )
+    if candidate_peak < peak_threshold:
+        return False
+
+    if candidate_zero_crossing_ratio > WAV_BOUNDARY_IMPULSE_MAX_ZERO_CROSSING_RATIO:
+        return False
+
+    activity_threshold = max(
+        WAV_BOUNDARY_IMPULSE_ACTIVITY_THRESHOLD,
+        int(round(context_peak * 0.06)),
+    )
+    active_samples = sum(1 for sample in candidate if abs(sample) >= activity_threshold)
+    active_ratio = active_samples / float(candidate_length)
+    if active_ratio > WAV_BOUNDARY_IMPULSE_MAX_ACTIVE_RATIO:
+        return False
+
+    active_run_count = _count_active_sample_runs(candidate, activity_threshold)
+    if active_run_count < WAV_BOUNDARY_IMPULSE_MIN_RUNS:
+        return False
+
+    return candidate_rms >= context_rms * 0.45
+
+
 def _trim_buzzy_prefix_from_span_pcm(pcm: array, start: int, end: int, sample_rate: int) -> bool:
     span_length = max(0, end - start)
     if span_length < WAV_BOUNDARY_BUZZ_MIN_SAMPLES * 2 or sample_rate <= 0:
@@ -597,7 +658,11 @@ def _trim_buzzy_prefix_from_span_pcm(pcm: array, start: int, end: int, sample_ra
         prefix = pcm[start:start + candidate]
         context = pcm[start + candidate:context_end]
         _prefix_rms, prefix_peak, prefix_zero_crossing_ratio = _measure_pcm_span(prefix)
-        if _looks_like_boundary_buzz(prefix, context):
+        looks_like_boundary_artifact = (
+            _looks_like_boundary_buzz(prefix, context) or
+            _looks_like_boundary_impulse_train(prefix, context)
+        )
+        if looks_like_boundary_artifact:
             if trim_end >= 0 and (
                 prefix_zero_crossing_ratio < baseline_zero_crossing_ratio * WAV_BOUNDARY_BUZZ_EXTENSION_MIN_ZERO_CROSSING_RATIO
                 or prefix_peak > baseline_peak * WAV_BOUNDARY_BUZZ_EXTENSION_MAX_PEAK_RATIO
@@ -664,7 +729,11 @@ def _trim_buzzy_suffix_from_span_pcm(pcm: array, start: int, end: int, sample_ra
         suffix = pcm[candidate_start:end]
         context = pcm[context_start:candidate_start]
         _suffix_rms, suffix_peak, suffix_zero_crossing_ratio = _measure_pcm_span(suffix)
-        if _looks_like_boundary_buzz(suffix, context):
+        looks_like_boundary_artifact = (
+            _looks_like_boundary_buzz(suffix, context) or
+            _looks_like_boundary_impulse_train(suffix, context)
+        )
+        if looks_like_boundary_artifact:
             if trim_start >= 0 and (
                 suffix_zero_crossing_ratio < baseline_zero_crossing_ratio * WAV_BOUNDARY_BUZZ_EXTENSION_MIN_ZERO_CROSSING_RATIO
                 or suffix_peak > baseline_peak * WAV_BOUNDARY_BUZZ_EXTENSION_MAX_PEAK_RATIO
@@ -932,6 +1001,17 @@ def _suppress_leading_static_pcm(pcm: array, sample_rate: int) -> bool:
 
     if _trim_buzzy_prefix_from_span_pcm(pcm, 0, leading_end, sample_rate):
         return True
+
+    onset_scan_end = min(
+        total,
+        leading_end + max(
+            frame_size,
+            int(round(sample_rate * (WAV_LEADING_SUBFRAME_STATIC_MAX_SECONDS + WAV_BOUNDARY_BUZZ_CONTEXT_SECONDS))),
+        ),
+    )
+    if onset_scan_end - leading_end >= WAV_BOUNDARY_BUZZ_MIN_SAMPLES * 2:
+        if _trim_buzzy_prefix_from_span_pcm(pcm, leading_end, onset_scan_end, sample_rate):
+            return True
 
     if _should_preserve_speechlike_span(pcm[0:leading_end], max_frame_rms):
         return False
