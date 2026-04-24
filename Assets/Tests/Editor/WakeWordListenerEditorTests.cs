@@ -414,6 +414,16 @@ namespace DesktopAI.Tests.Editor
         }
 
         [Test]
+        public void ConversationTurns_ResolveModeAwareConcurrencyLimit()
+        {
+            MethodInfo method = GetRequiredMainSceneControllerMethod("ResolveMaxConcurrentConversationTurns");
+
+            Assert.AreEqual(1, (int)method.Invoke(null, new object[] { "chat" }));
+            Assert.AreEqual(1, (int)method.Invoke(null, new object[] { "companion" }));
+            Assert.AreEqual(3, (int)method.Invoke(null, new object[] { "coding" }));
+        }
+
+        [Test]
         public void LocalKeywordRecognizerPhrases_ContainCoreVariantsAndLongName()
         {
             MethodInfo method = typeof(WakeWordListener).GetMethod(

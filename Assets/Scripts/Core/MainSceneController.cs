@@ -2771,6 +2771,13 @@ namespace DesktopAI
             return string.Equals(inputSource, ConversationInputSourceTyped, StringComparison.OrdinalIgnoreCase);
         }
 
+        private static int ResolveMaxConcurrentConversationTurns(string sessionMode)
+        {
+            return string.Equals(SessionModes.Normalize(sessionMode), SessionModes.Coding, StringComparison.OrdinalIgnoreCase)
+                ? MaxConcurrentConversationTurns
+                : 1;
+        }
+
         private static float GetWakeWordListeningSuspendSecondsForPresentation(float durationSeconds)
         {
             float clampedDuration = Mathf.Max(0f, durationSeconds);
@@ -2791,7 +2798,8 @@ namespace DesktopAI
             {
                 while (pendingConversationTurns.Count > 0)
                 {
-                    if (activeConversationTurnCount >= MaxConcurrentConversationTurns)
+                    int maxConcurrentTurns = ResolveMaxConcurrentConversationTurns(CurrentSessionMode);
+                    if (activeConversationTurnCount >= maxConcurrentTurns)
                     {
                         break;
                     }
@@ -3844,8 +3852,11 @@ namespace DesktopAI
             int autoStopSeconds = backendClient != null
                 ? Mathf.CeilToInt(backendClient.ManualRecordDurationSeconds)
                 : 5;
+            int maxConcurrentTurns = ResolveMaxConcurrentConversationTurns(CurrentSessionMode);
             return HasPendingConversationWork()
-                ? $"正在录音中，约 {autoStopSeconds} 秒后自动识别，新问题会最多 {MaxConcurrentConversationTurns} 条并行处理..."
+                ? maxConcurrentTurns > 1
+                    ? $"正在录音中，约 {autoStopSeconds} 秒后自动识别，新问题会最多 {maxConcurrentTurns} 条并行处理..."
+                    : $"正在录音中，约 {autoStopSeconds} 秒后自动识别，新问题会继续排队并按顺序处理..."
                 : $"正在录音，约 {autoStopSeconds} 秒后自动识别...";
         }
 
@@ -3876,17 +3887,29 @@ namespace DesktopAI
         private string BuildQueuedConversationAcceptedStatus()
         {
             int queuedTurns = GetOutstandingConversationTurnCount();
-            return queuedTurns > 0
-                ? $"已收到新输入，最多 {MaxConcurrentConversationTurns} 条并行处理（进行中/待处理 {queuedTurns} 条）..."
-                : "已收到新输入，会继续处理...";
+            int maxConcurrentTurns = ResolveMaxConcurrentConversationTurns(CurrentSessionMode);
+            if (queuedTurns <= 0)
+            {
+                return "已收到新输入，会继续处理...";
+            }
+
+            return maxConcurrentTurns > 1
+                ? $"已收到新输入，最多 {maxConcurrentTurns} 条并行处理（进行中/待处理 {queuedTurns} 条）..."
+                : $"已收到新输入，会按顺序继续处理（进行中/待处理 {queuedTurns} 条）...";
         }
 
         private string BuildConversationProcessingStatus()
         {
             int queuedTurns = GetOutstandingConversationTurnCount();
-            return queuedTurns > 0
+            int maxConcurrentTurns = ResolveMaxConcurrentConversationTurns(CurrentSessionMode);
+            if (queuedTurns <= 0)
+            {
+                return "爱莉希雅正在思考...";
+            }
+
+            return maxConcurrentTurns > 1
                 ? $"爱莉希雅正在并行处理 {queuedTurns} 条输入..."
-                : "爱莉希雅正在思考...";
+                : $"爱莉希雅正在按顺序处理输入（进行中/待处理 {queuedTurns} 条）...";
         }
 
         private string BuildConversationReplyingStatus()

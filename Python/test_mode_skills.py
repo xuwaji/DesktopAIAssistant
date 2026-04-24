@@ -3,20 +3,24 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from backend_server import (
     _build_editor_command_candidates,
     _ensure_file_request_materialization_response,
     _synthesize_write_file_command_from_response,
+    ChatProfile,
     build_turn_context,
+    build_chat_messages,
     classify_control_intent,
     coerce_chat_provider,
     execute_parsed_commands,
     is_supported_chat_provider,
     parse_chat_profile,
+    resolve_chat_generation_settings,
     _write_file_local,
     parse_commands,
+    chat_with_ai,
 )
 from mode_skills import (
     build_mode_system_messages,
@@ -31,6 +35,203 @@ from mode_skills import (
 
 
 class ModeSkillsTests(unittest.TestCase):
+    def test_remote_non_coding_generation_settings_cap_tokens_to_560(self) -> None:
+        remote_profile = ChatProfile(
+            profile_id="remote-chat",
+            name="Remote Chat",
+            provider="openai_compatible",
+            api_url="https://example.com/v1",
+            api_key="secret",
+            model="qwen-flash",
+            temperature=0.25,
+            max_tokens=900,
+        )
+        local_profile = ChatProfile(
+            profile_id="local-chat",
+            name="Local Chat",
+            provider="openai_compatible",
+            api_url="http://127.0.0.1:11434/v1",
+            api_key="",
+            model="deepseek-r1:8b",
+            temperature=0.25,
+            max_tokens=900,
+        )
+
+        self.assertEqual(
+            resolve_chat_generation_settings("我们随便聊聊吧", remote_profile, requested_mode="chat")[1],
+            560,
+        )
+        self.assertEqual(
+            resolve_chat_generation_settings("我们随便聊聊吧", remote_profile, requested_mode="companion")[1],
+            560,
+        )
+        self.assertEqual(
+            resolve_chat_generation_settings("我们随便聊聊吧", remote_profile, requested_mode="coding")[1],
+            640,
+        )
+        self.assertEqual(
+            resolve_chat_generation_settings("我们随便聊聊吧", local_profile, requested_mode="chat")[1],
+            640,
+        )
+
+    def test_remote_non_coding_build_chat_messages_trims_history_to_latest_turn_pair_budget(self) -> None:
+        profile = ChatProfile(
+            profile_id="remote-chat",
+            name="Remote Chat",
+            provider="openai_compatible",
+            api_url="https://example.com/v1",
+            api_key="secret",
+            model="qwen-flash",
+            temperature=0.25,
+            max_tokens=900,
+        )
+        history = [
+            {"role": "user", "content": "A" * 300},
+            {"role": "assistant", "content": "B" * 300},
+            {"role": "user", "content": "C" * 500},
+            {"role": "assistant", "content": "D" * 500},
+            {"role": "user", "content": "E" * 900},
+            {"role": "assistant", "content": "F" * 900},
+        ]
+
+        with patch.dict("backend_server.CONFIG", {"max_history_turns": 6}, clear=False), \
+             patch("backend_server.ensure_conversation_history_seeded"), \
+             patch("backend_server.trim_history"), \
+             patch("backend_server.get_conversation_history", return_value=history), \
+             patch("backend_server.build_character_system_messages", return_value=[]), \
+             patch("backend_server.build_task_system_messages", return_value=[]):
+            messages, stats = build_chat_messages(
+                "我们随便聊聊吧",
+                profile,
+                thread_id="thread-1",
+                requested_mode="chat",
+                include_history_stats=True,
+            )
+
+        history_messages = messages[:-1]
+        self.assertEqual(stats["history_message_count"], 2)
+        self.assertEqual(stats["history_char_count"], 1800)
+        self.assertEqual([item["content"] for item in history_messages[-2:]], ["E" * 900, "F" * 900])
+        self.assertNotIn("C" * 500, [item["content"] for item in history_messages])
+        self.assertEqual(messages[-1], {"role": "user", "content": "我们随便聊聊吧"})
+
+    def test_local_chat_build_chat_messages_keeps_full_history_without_remote_budget(self) -> None:
+        profile = ChatProfile(
+            profile_id="local-chat",
+            name="Local Chat",
+            provider="openai_compatible",
+            api_url="http://127.0.0.1:11434/v1",
+            api_key="",
+            model="deepseek-r1:8b",
+            temperature=0.25,
+            max_tokens=900,
+        )
+        history = [
+            {"role": "user", "content": "A" * 300},
+            {"role": "assistant", "content": "B" * 300},
+            {"role": "user", "content": "C" * 500},
+            {"role": "assistant", "content": "D" * 500},
+            {"role": "user", "content": "E" * 900},
+            {"role": "assistant", "content": "F" * 900},
+        ]
+
+        with patch.dict("backend_server.CONFIG", {"max_history_turns": 6}, clear=False), \
+             patch("backend_server.ensure_conversation_history_seeded"), \
+             patch("backend_server.trim_history"), \
+             patch("backend_server.get_conversation_history", return_value=history), \
+             patch("backend_server.build_character_system_messages", return_value=[]), \
+             patch("backend_server.build_task_system_messages", return_value=[]):
+            messages, stats = build_chat_messages(
+                "我们随便聊聊吧",
+                profile,
+                thread_id="thread-1",
+                requested_mode="chat",
+                include_history_stats=True,
+            )
+
+        history_messages = messages[:-1]
+        self.assertEqual(stats["history_message_count"], 6)
+        self.assertEqual(stats["history_char_count"], 3400)
+        self.assertEqual([item["content"] for item in history_messages[-2:]], ["E" * 900, "F" * 900])
+        self.assertIn("C" * 500, [item["content"] for item in history_messages])
+
+    def test_chat_with_ai_logs_remote_latency_context(self) -> None:
+        profile = ChatProfile(
+            profile_id="remote-chat",
+            name="Remote Chat",
+            provider="openai_compatible",
+            api_url="https://example.com/v1",
+            api_key="secret",
+            model="qwen-flash",
+            temperature=0.25,
+            max_tokens=900,
+        )
+
+        class FakeResponse:
+            status = 200
+
+            async def text(self):
+                return json.dumps(
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": "好的，这里是回复。",
+                                }
+                            }
+                        ]
+                    }
+                )
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        class FakeSession:
+            def __init__(self):
+                self.last_json = None
+
+            def post(self, _url, headers=None, json=None):
+                self.last_json = json
+                return FakeResponse()
+
+        fake_session = FakeSession()
+
+        with patch("backend_server.resolve_chat_profile", return_value=(profile, None)), \
+             patch("backend_server.get_http_session", new=AsyncMock(return_value=fake_session)), \
+             patch("backend_server.ensure_runtime_thread_id", return_value="thread-1"), \
+             patch(
+                 "backend_server.build_chat_messages",
+                 return_value=(
+                     [{"role": "system", "content": "system"}, {"role": "user", "content": "hello"}],
+                     {"history_message_count": 2, "history_char_count": 1800, "latency_policy_applied": True},
+                 ),
+             ), \
+             patch("backend_server.logging.info") as log_info, \
+             patch("backend_server.logging.warning") as log_warning:
+            response, error, _profile, error_code = asyncio.run(
+                chat_with_ai(
+                    "我们随便聊聊吧",
+                    model_id="remote-chat",
+                    thread_id="thread-1",
+                    requested_mode="chat",
+                )
+            )
+
+        self.assertEqual(response, "好的，这里是回复。")
+        self.assertIsNone(error)
+        self.assertIsNone(error_code)
+        self.assertEqual(fake_session.last_json["max_tokens"], 560)
+        self.assertEqual(fake_session.last_json["temperature"], 0.25)
+        self.assertTrue(log_info.called)
+        self.assertFalse(log_warning.called)
+        logged = " ".join(str(item) for item in log_info.call_args[0])
+        self.assertIn("mode=%s", logged)
+        self.assertIn("history_messages=%d", logged)
+        self.assertIn("history_chars=%d", logged)
+
     def test_normalize_mode_maps_legacy_values(self) -> None:
         self.assertEqual(normalize_mode("agent"), "coding")
         self.assertEqual(normalize_mode("execute"), "coding")

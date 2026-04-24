@@ -36,6 +36,7 @@ import re  # 导入模块 re
 import subprocess  # 导入模块 subprocess
 import sys  # 导入模块 sys
 import threading  # 导入模块 threading
+import time  # 导入模块 time
 import uuid  # 导入模块 uuid
 import wave  # 导入模块 wave
 import webbrowser  # 导入模块 webbrowser
@@ -2753,17 +2754,67 @@ def build_request_guidance_message(user_message: str) -> Optional[str]:
     return None
 
 
-def resolve_chat_generation_settings(user_message: str, profile: ChatProfile) -> Tuple[float, int]:
+REMOTE_NON_CODING_HISTORY_CHAR_BUDGET = 2400
+REMOTE_NON_CODING_MAX_TOKENS = 560
+SLOW_CHAT_PROVIDER_WARNING_MS = 8000
+
+
+def should_apply_remote_chat_latency_policy(profile: Optional[ChatProfile], requested_mode: Optional[str]) -> bool:
+    if profile is None or is_loopback_chat_endpoint(profile.api_url):
+        return False
+
+    return normalize_session_mode(requested_mode) != "coding"
+
+
+def _count_message_characters(messages: List[Dict[str, str]]) -> int:
+    total = 0
+    for message in messages:
+        total += len(str(message.get("content", "") or ""))
+    return total
+
+
+def trim_history_messages_to_char_budget(history: List[Dict[str, str]], char_budget: int) -> List[Dict[str, str]]:
+    if not history or char_budget <= 0:
+        return history[-2:] if history else []
+
+    end_index = len(history)
+    start_index = max(0, end_index - 2)
+    selected_history = history[start_index:end_index]
+    selected_characters = _count_message_characters(selected_history)
+
+    while start_index > 0:
+        candidate_start = max(0, start_index - 2)
+        candidate_history = history[candidate_start:start_index]
+        candidate_characters = _count_message_characters(candidate_history)
+        if selected_characters + candidate_characters > char_budget:
+            break
+
+        start_index = candidate_start
+        selected_characters += candidate_characters
+        selected_history = history[start_index:end_index]
+
+    return selected_history
+
+
+def resolve_chat_generation_settings(
+    user_message: str,
+    profile: ChatProfile,
+    requested_mode: Optional[str] = None,
+) -> Tuple[float, int]:
     temperature = profile.temperature
     max_tokens = profile.max_tokens
 
     if is_fact_request(user_message):
-        return min(temperature, 0.18), min(max_tokens, 320)
+        temperature, max_tokens = min(temperature, 0.18), min(max_tokens, 320)
+    elif is_code_request(user_message):
+        temperature, max_tokens = min(temperature, 0.20), min(max_tokens, 560)
+    else:
+        temperature, max_tokens = min(temperature, 0.30), min(max_tokens, 640)
 
-    if is_code_request(user_message):
-        return min(temperature, 0.20), min(max_tokens, 560)
+    if should_apply_remote_chat_latency_policy(profile, requested_mode):
+        max_tokens = min(max_tokens, REMOTE_NON_CODING_MAX_TOKENS)
 
-    return min(temperature, 0.30), min(max_tokens, 640)
+    return temperature, max_tokens
 
 
 def _build_profile_rule_message(title: str, values: List[str]) -> Optional[str]:
@@ -2821,13 +2872,28 @@ def build_chat_messages(
     profile: ChatProfile,
     thread_id: Optional[str] = None,
     extra_system_messages: Optional[List[str]] = None,
-) -> List[Dict[str, str]]:
+    requested_mode: Optional[str] = None,
+    include_history_stats: bool = False,
+) -> Any:
     configured_history_messages = max(0, int(CONFIG["max_history_turns"])) * 2
     if configured_history_messages > 0:
         ensure_conversation_history_seeded(profile.profile_id, thread_id, configured_history_messages)
     trim_history(profile.profile_id, thread_id)
     history = get_conversation_history(profile.profile_id, thread_id)
     max_messages = resolve_chat_history_turns(user_message) * 2
+    selected_history = history[-max_messages:] if max_messages > 0 else []
+    latency_policy_applied = should_apply_remote_chat_latency_policy(profile, requested_mode)
+    if latency_policy_applied:
+        selected_history = trim_history_messages_to_char_budget(
+            selected_history,
+            REMOTE_NON_CODING_HISTORY_CHAR_BUDGET,
+        )
+
+    history_stats = {
+        "history_message_count": len(selected_history),
+        "history_char_count": _count_message_characters(selected_history),
+        "latency_policy_applied": latency_policy_applied,
+    }
 
     messages = [{"role": "system", "content": profile.system_prompt or SYSTEM_PROMPT}]
     for profile_message in build_character_system_messages(thread_id):
@@ -2843,9 +2909,10 @@ def build_chat_messages(
             if content:
                 messages.append({"role": "system", "content": content})
 
-    if max_messages > 0:
-        messages.extend(history[-max_messages:])
+    messages.extend(selected_history)
     messages.append({"role": "user", "content": user_message})
+    if include_history_stats:
+        return messages, history_stats
     return messages
 
 def require_chat_api_key(profile: ChatProfile) -> Optional[str]:
@@ -5039,12 +5106,36 @@ def extract_chat_response_content(payload: Dict[str, Any]) -> str:
     return ""
 
 
+def log_chat_provider_latency(
+    requested_mode: Optional[str],
+    model_id: str,
+    history_message_count: int,
+    history_char_count: int,
+    max_tokens: int,
+    elapsed_ms: int,
+    status: str,
+) -> None:
+    normalized_mode = normalize_session_mode(requested_mode)
+    log_fn = logging.warning if elapsed_ms >= SLOW_CHAT_PROVIDER_WARNING_MS else logging.info
+    log_fn(
+        "[ChatLatency] mode=%s model_id=%s history_messages=%d history_chars=%d max_tokens=%d elapsed_ms=%d status=%s",
+        normalized_mode,
+        str(model_id or "").strip(),
+        max(0, int(history_message_count)),
+        max(0, int(history_char_count)),
+        max(0, int(max_tokens)),
+        max(0, int(elapsed_ms)),
+        str(status or "").strip(),
+    )
+
+
 async def chat_with_ai(
     user_message: str,
     model_id: Optional[str] = None,
     thread_id: Optional[str] = None,
     user_id: Optional[str] = None,
     extra_system_messages: Optional[List[str]] = None,
+    requested_mode: Optional[str] = None,
 ) -> Tuple[Optional[str], Optional[str], Optional[ChatProfile], Optional[str]]:
     """Send a chat request using the selected profile."""
     import aiohttp  # 导入模块 aiohttp
@@ -5054,16 +5145,23 @@ async def chat_with_ai(
         return None, config_error, None, infer_chat_error_code(config_error)
 
     runtime_thread_id = ensure_runtime_thread_id(thread_id)
-    temperature, max_tokens = resolve_chat_generation_settings(user_message, profile)
+    temperature, max_tokens = resolve_chat_generation_settings(
+        user_message,
+        profile,
+        requested_mode=requested_mode,
+    )
+    messages, history_stats = build_chat_messages(
+        user_message,
+        profile,
+        thread_id=runtime_thread_id,
+        extra_system_messages=extra_system_messages,
+        requested_mode=requested_mode,
+        include_history_stats=True,
+    )
 
     payload = {
         "model": profile.model,
-        "messages": build_chat_messages(
-            user_message,
-            profile,
-            thread_id=runtime_thread_id,
-            extra_system_messages=extra_system_messages,
-        ),
+        "messages": messages,
         "max_tokens": max_tokens,
         "temperature": temperature,
     }
@@ -5072,6 +5170,8 @@ async def chat_with_ai(
         "Authorization": f"Bearer {profile.api_key}",
         "Content-Type": "application/json",
     }
+    request_started_at = time.perf_counter()
+    resolved_model_id = profile.profile_id or model_id or profile.model
 
     try:
         session = await get_http_session()
@@ -5081,6 +5181,16 @@ async def chat_with_ai(
             json=payload,
         ) as response:
             response_text = await response.text()
+            elapsed_ms = int((time.perf_counter() - request_started_at) * 1000)
+            log_chat_provider_latency(
+                requested_mode,
+                resolved_model_id,
+                history_stats["history_message_count"],
+                history_stats["history_char_count"],
+                max_tokens,
+                elapsed_ms,
+                f"http_{response.status}",
+            )
             if response.status != 200:
                 error_message = f"API error {response.status}: {response_text}"
                 return None, error_message, profile, infer_chat_error_code(error_message)
@@ -5090,12 +5200,42 @@ async def chat_with_ai(
             clean_response = sanitize_model_response(raw_response)
             return clean_response or raw_response, None, profile, None
     except asyncio.TimeoutError:
+        elapsed_ms = int((time.perf_counter() - request_started_at) * 1000)
+        log_chat_provider_latency(
+            requested_mode,
+            resolved_model_id,
+            history_stats["history_message_count"],
+            history_stats["history_char_count"],
+            max_tokens,
+            elapsed_ms,
+            "timeout",
+        )
         error_message = "Chat request timed out"
         return None, error_message, profile, "chat_timeout"
     except aiohttp.ClientError as exception:
+        elapsed_ms = int((time.perf_counter() - request_started_at) * 1000)
+        log_chat_provider_latency(
+            requested_mode,
+            resolved_model_id,
+            history_stats["history_message_count"],
+            history_stats["history_char_count"],
+            max_tokens,
+            elapsed_ms,
+            "client_error",
+        )
         error_message = f"Chat request failed: {exception}"
         return None, error_message, profile, infer_chat_error_code(error_message)
     except Exception as exception:
+        elapsed_ms = int((time.perf_counter() - request_started_at) * 1000)
+        log_chat_provider_latency(
+            requested_mode,
+            resolved_model_id,
+            history_stats["history_message_count"],
+            history_stats["history_char_count"],
+            max_tokens,
+            elapsed_ms,
+            "exception",
+        )
         logging.exception("[Chat] Request failed")
         error_message = str(exception)
         return None, error_message, profile, infer_chat_error_code(error_message)
@@ -5849,6 +5989,7 @@ async def _ensure_file_request_materialization_response(
         thread_id=thread_id,
         user_id=user_id,
         extra_system_messages=repair_messages,
+        requested_mode=turn_context.get("mode"),
     )
     if repair_error:
         failure_response = _prepend_file_materialization_note(
@@ -6504,6 +6645,7 @@ async def run_direct_chat_turn(
         thread_id=thread_id,
         user_id=user_id,
         extra_system_messages=turn_context.get("extra_system_messages"),
+        requested_mode=turn_context.get("mode"),
     )
     if error:
         status = 503 if get_configuration_error(effective_model_id) == error else 500
