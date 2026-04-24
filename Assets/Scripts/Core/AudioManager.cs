@@ -10,15 +10,21 @@ namespace DesktopAI
     /// </summary>
     public class AudioManager : MonoBehaviour
     {
+        private const float MinimumAudibleVolume = 0.0001f;
         private const float PlaybackFadeInSeconds = 0.006f;
-        private const float PlaybackFadeOutSeconds = 0.09f;
+        // The backend already strips true sentence-end buzz, so the frontend only needs
+        // a short click-suppression taper here. A long tail fade audibly eats the final
+        // syllable and makes sentence-ending characters sound buzzy or over-accented.
+        private const float PlaybackFadeOutSeconds = 0.015f;
         private const int PlaybackFadeInMinFrames = 16;
-        private const int PlaybackFadeOutMinFrames = 96;
+        private const int PlaybackFadeOutMinFrames = 24;
         private const float ContinuationFadeInSeconds = 0.002f;
         private const float ContinuationFadeOutSeconds = 0.008f;
         private const int ContinuationFadeInMinFrames = 8;
         private const int ContinuationFadeOutMinFrames = 24;
         private const float PlaybackDcOffsetNeutralizeThreshold = 0.00005f;
+        private const int PlaybackStartProbeDelayMilliseconds = 30;
+        private const float PlaybackStartProbeMinimumClipLengthSeconds = 0.05f;
         private AudioSource audioSource;
         private AudioClip currentClip;
         private int playbackVersion;
@@ -28,13 +34,7 @@ namespace DesktopAI
 
         private void Awake()
         {
-            audioSource = GetComponent<AudioSource>();
-            if (audioSource == null)
-            {
-                audioSource = gameObject.AddComponent<AudioSource>();
-            }
-
-            audioSource.playOnAwake = false;
+            EnsureOutputSourceReady();
         }
 
         public void PlayAudioAsync(AudioClip clip)
@@ -50,11 +50,13 @@ namespace DesktopAI
                 return;
             }
 
+            EnsureOutputSourceReady();
             cancellationToken.ThrowIfCancellationRequested();
             int activePlaybackVersion = ++playbackVersion;
             currentClip = clip;
             audioSource.clip = currentClip;
-            audioSource.Play();
+            StartPlaybackWithRecovery(activePlaybackVersion, currentClip);
+            await ProbePlaybackStartAsync(activePlaybackVersion, currentClip, cancellationToken);
             OnAudioStarted?.Invoke();
 
             bool completed = false;
@@ -113,6 +115,16 @@ namespace DesktopAI
 
             ParsedWavData parsed = await ParseWavAsync(audioData, audioContentType, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
+            if (parsed == null)
+            {
+                string normalizedContentType = string.IsNullOrWhiteSpace(audioContentType)
+                    ? "(unknown)"
+                    : audioContentType.Trim().ToLowerInvariant();
+                Debug.LogWarning(
+                    $"AudioManager: Failed to parse audio clip payload. contentType={normalizedContentType}, bytes={audioData.Length}.");
+                return null;
+            }
+
             return CreateAudioClip(parsed, boundaryStyle);
         }
 
@@ -135,6 +147,117 @@ namespace DesktopAI
             catch (Exception e)
             {
                 Debug.LogError($"AudioManager: Failed to play audio - {e.Message}");
+            }
+        }
+
+        private void EnsureOutputSourceReady()
+        {
+            audioSource = GetComponent<AudioSource>();
+            if (audioSource == null)
+            {
+                audioSource = gameObject.AddComponent<AudioSource>();
+            }
+
+            ConfigureOutputSource(audioSource);
+        }
+
+        private static void ConfigureOutputSource(AudioSource outputSource)
+        {
+            if (outputSource == null)
+            {
+                return;
+            }
+
+            outputSource.enabled = true;
+            outputSource.playOnAwake = false;
+            outputSource.loop = false;
+            outputSource.mute = false;
+            if (outputSource.volume <= MinimumAudibleVolume)
+            {
+                outputSource.volume = 1f;
+            }
+
+            outputSource.spatialBlend = 0f;
+            outputSource.dopplerLevel = 0f;
+            outputSource.panStereo = 0f;
+        }
+
+        private void StartPlaybackWithRecovery(int activePlaybackVersion, AudioClip clip)
+        {
+            if (audioSource == null || clip == null)
+            {
+                return;
+            }
+
+            try
+            {
+                audioSource.Play();
+            }
+            catch (Exception exception) when (RuntimeAudioRecovery.IsOutputDeviceInitializationFailure(exception))
+            {
+                string recoveryDetails = string.Empty;
+                RuntimeAudioRecovery.TryRecoverOutputDevice("[AudioManager]", out recoveryDetails);
+                Debug.LogWarning(
+                    $"AudioManager: Audio output failed to start playback for clip '{clip.name}'. {exception.Message} {recoveryDetails}".Trim());
+
+                if (activePlaybackVersion != playbackVersion)
+                {
+                    return;
+                }
+
+                EnsureOutputSourceReady();
+                audioSource.clip = clip;
+                audioSource.Play();
+            }
+        }
+
+        private async Task ProbePlaybackStartAsync(
+            int activePlaybackVersion,
+            AudioClip clip,
+            CancellationToken cancellationToken)
+        {
+            if (clip == null ||
+                clip.length <= PlaybackStartProbeMinimumClipLengthSeconds ||
+                audioSource == null)
+            {
+                return;
+            }
+
+            await Task.Delay(PlaybackStartProbeDelayMilliseconds, cancellationToken);
+            if (activePlaybackVersion != playbackVersion ||
+                audioSource == null ||
+                currentClip != clip ||
+                audioSource.isPlaying)
+            {
+                return;
+            }
+
+            string recoveryDetails = string.Empty;
+            bool recoveredOutput = RuntimeAudioRecovery.TryRecoverOutputDevice("[AudioManager]", out recoveryDetails);
+            Debug.LogWarning(
+                $"AudioManager: Playback did not enter the playing state for clip '{clip.name}' ({clip.length:F2}s). " +
+                $"Attempting Unity audio recovery. recovered={recoveredOutput}. {recoveryDetails}");
+
+            if (activePlaybackVersion != playbackVersion)
+            {
+                return;
+            }
+
+            EnsureOutputSourceReady();
+            audioSource.clip = clip;
+            audioSource.Play();
+
+            await Task.Delay(PlaybackStartProbeDelayMilliseconds, cancellationToken);
+            if (activePlaybackVersion != playbackVersion || audioSource == null || currentClip != clip)
+            {
+                return;
+            }
+
+            if (!audioSource.isPlaying)
+            {
+                Debug.LogWarning(
+                    $"AudioManager: Playback is still inactive after recovery for clip '{clip.name}'. " +
+                    $"{RuntimeAudioRecovery.DescribeAudioState()}");
             }
         }
 

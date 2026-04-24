@@ -184,11 +184,12 @@ WAV_QUIET_GAP_THRESHOLD_RATIO = 0.14
 WAV_QUIET_GAP_MAX_THRESHOLD = 0.03
 WAV_QUIET_GAP_FADE_SECONDS = 0.004
 WAV_TRAILING_BUZZ_MAX_SECONDS = 0.018
-WAV_TRAILING_BUZZ_MIN_SAMPLES = 24
+WAV_TRAILING_BUZZ_MIN_SAMPLES = 12
 # Sentence-ending electrical tails can be noticeably louder than the quiet gap/static
 # artifacts we suppress elsewhere because the model may emit a short release burst
 # right after voiced speech. Keep this bounded, but allow enough headroom to catch
-# the obviously synthetic tail the user still hears at sentence ends.
+# the obviously synthetic tail the user still hears at sentence ends, including the
+# very short double-tap "zizi" clicks that can trail the final syllable.
 WAV_TRAILING_BUZZ_MAX_RMS_RATIO = 0.5
 WAV_TRAILING_BUZZ_MAX_PEAK_RATIO = 0.18
 WAV_TRAILING_BUZZ_MIN_ZERO_CROSSING_RATIO = 0.22

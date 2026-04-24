@@ -208,6 +208,10 @@ namespace DesktopAI
                 token);
             if (clip == null)
             {
+                Debug.LogWarning(
+                    $"TextSpeechPresenter: Falling back to text-only presentation because clip creation failed. " +
+                    $"streamId={request.StreamId}, boundary={request.AudioBoundaryStyle}, contentType={request.AudioContentType}, " +
+                    $"audioBytes={(request.AudioData != null ? request.AudioData.Length : 0)}");
                 return new PreparedPresentation(
                     new SpeechPresentationSession(
                         displayText,

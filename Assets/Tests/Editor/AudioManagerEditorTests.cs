@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Reflection;
 using DesktopAI;
 using NUnit.Framework;
 using UnityEngine;
@@ -30,6 +31,43 @@ namespace DesktopAI.Tests.Editor
                 Assert.Less(MaxAbs(samples, 0, 24), 0.03f, "Expected a faded-in clip start.");
                 Assert.Less(MaxAbs(samples, samples.Length - 24, 24), 0.03f, "Expected a faded-out clip end.");
                 Assert.Greater(MaxAbs(samples, 160, 64), 0.18f, "Expected the fade to preserve interior speech amplitude.");
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(gameObject);
+            }
+        }
+
+        [Test]
+        public void Awake_ConfiguresExistingAudioSourceForAudibleSpeechPlayback()
+        {
+            GameObject gameObject = new GameObject("AudioManagerEditorTests_OutputSource");
+            try
+            {
+                AudioSource outputSource = gameObject.AddComponent<AudioSource>();
+                outputSource.enabled = false;
+                outputSource.playOnAwake = true;
+                outputSource.loop = true;
+                outputSource.mute = true;
+                outputSource.volume = 0f;
+                outputSource.spatialBlend = 1f;
+
+                AudioManager audioManager = gameObject.AddComponent<AudioManager>();
+                MethodInfo awakeMethod = typeof(AudioManager).GetMethod(
+                    "Awake",
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+                Assert.NotNull(awakeMethod);
+
+                awakeMethod.Invoke(audioManager, null);
+
+                Assert.NotNull(audioManager.OutputSource);
+                Assert.AreSame(outputSource, audioManager.OutputSource);
+                Assert.True(outputSource.enabled);
+                Assert.False(outputSource.playOnAwake);
+                Assert.False(outputSource.loop);
+                Assert.False(outputSource.mute);
+                Assert.Greater(outputSource.volume, 0.9f);
+                Assert.AreEqual(0f, outputSource.spatialBlend);
             }
             finally
             {
@@ -151,6 +189,48 @@ namespace DesktopAI.Tests.Editor
                     MaxAbs(continuationSamples, continuationSamples.Length - 12, 12),
                     0.04f,
                     "Expected continuation chunks to still settle close to silence at the final boundary.");
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(gameObject);
+            }
+        }
+
+        [Test]
+        public void CreateClipAsync_PreservesSentenceEndingSyllableBeforeFinalFade()
+        {
+            GameObject gameObject = new GameObject("AudioManagerEditorTests_SentenceEndingSyllable");
+            try
+            {
+                AudioManager audioManager = gameObject.AddComponent<AudioManager>();
+                const int sampleRate = 32000;
+                float[] sourceSamples = CreateSentenceEndingSyllableSamples(sampleRate);
+                byte[] wavBytes = BuildMonoPcm16Wav(sourceSamples, sampleRate);
+
+                AudioClip clip = audioManager.CreateClipAsync(
+                    wavBytes,
+                    "audio/wav",
+                    SpeechAudioBoundaryStyle.StreamEnd).GetAwaiter().GetResult();
+
+                Assert.NotNull(clip);
+
+                float[] samples = new float[clip.samples * clip.channels];
+                Assert.True(clip.GetData(samples, 0));
+
+                int endingTailLength = 320;
+                int endingTailStart = samples.Length - endingTailLength;
+                Assert.Greater(
+                    Rms(samples, endingTailStart, endingTailLength),
+                    0.01f,
+                    "Expected the final spoken syllable to remain audible instead of being flattened by the end fade.");
+                Assert.Greater(
+                    MaxAbs(samples, endingTailStart, endingTailLength),
+                    0.03f,
+                    "Expected the final spoken syllable to keep enough peak energy to avoid buzzy, over-compressed endings.");
+                Assert.Less(
+                    MaxAbs(samples, samples.Length - 24, 24),
+                    0.004f,
+                    "Expected the final boundary to still settle to silence to avoid clicks.");
             }
             finally
             {
@@ -283,6 +363,35 @@ namespace DesktopAI.Tests.Editor
                 samples[trailingOffset + index] =
                     0.15f * Mathf.Sin(2f * Mathf.PI * 240f * time) +
                     0.03f * Mathf.Sin(2f * Mathf.PI * 480f * time);
+            }
+
+            return samples;
+        }
+
+        private static float[] CreateSentenceEndingSyllableSamples(int sampleRate)
+        {
+            int leadSpeechSamples = sampleRate;
+            int terminalSamples = 960;
+            float[] samples = new float[leadSpeechSamples + terminalSamples];
+
+            for (int index = 0; index < leadSpeechSamples; index++)
+            {
+                float time = index / (float)sampleRate;
+                samples[index] =
+                    0.24f * Mathf.Sin(2f * Mathf.PI * 330f * time) +
+                    0.05f * Mathf.Sin(2f * Mathf.PI * 660f * time);
+            }
+
+            int terminalOffset = leadSpeechSamples;
+            for (int index = 0; index < terminalSamples; index++)
+            {
+                float time = index / (float)sampleRate;
+                float envelope = 0.65f + (0.35f * (1f - (index / (float)terminalSamples)));
+                samples[terminalOffset + index] =
+                    envelope * (
+                        0.052f * Mathf.Sin(2f * Mathf.PI * 280f * time) +
+                        0.040f * Mathf.Sin(2f * Mathf.PI * 3600f * time) +
+                        0.021f * Mathf.Sin(2f * Mathf.PI * 5200f * time));
             }
 
             return samples;
