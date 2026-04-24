@@ -147,9 +147,12 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
         app.router.add_post("/soft_bridge_json_wav", self._soft_bridge_json_wav_tts)
         app.router.add_post("/leading_blank_hum_json_wav", self._leading_blank_hum_json_wav_tts)
         app.router.add_post("/leading_blank_buzz_json_wav", self._leading_blank_buzz_json_wav_tts)
+        app.router.add_post("/leading_blank_short_buzz_json_wav", self._leading_blank_short_buzz_json_wav_tts)
+        app.router.add_post("/leading_short_buzz_json_wav", self._leading_short_buzz_json_wav_tts)
         app.router.add_post("/leading_mixed_buzz_json_wav", self._leading_mixed_buzz_json_wav_tts)
         app.router.add_post("/bridge_prefix_buzz_json_wav", self._bridge_prefix_buzz_json_wav_tts)
         app.router.add_post("/ending_mixed_buzz_json_wav", self._ending_mixed_buzz_json_wav_tts)
+        app.router.add_post("/ending_double_tap_buzz_json_wav", self._ending_double_tap_buzz_json_wav_tts)
         app.router.add_post("/fail", self._failed_tts)
         self.runner = web.AppRunner(app)
         await self.runner.setup()
@@ -548,6 +551,65 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
             }
         )
 
+    async def _leading_blank_short_buzz_json_wav_tts(self, request: web.Request) -> web.Response:
+        payload = await request.json()
+        self.requests.append(
+            {
+                "path": request.path,
+                "authorization": request.headers.get("Authorization"),
+                "payload": payload,
+            }
+        )
+        sample_rate = 32000
+        leading_blank = [0 for _ in range(24)]
+        leading_buzz = [
+            int(round(620 * math.sin(2.0 * math.pi * 9800.0 * index / sample_rate)))
+            for index in range(12)
+        ]
+        strong_speech = [
+            int(round(9000 * math.sin(2.0 * math.pi * 320.0 * index / sample_rate)))
+            for index in range(960)
+        ]
+        wav_bytes = make_wav(leading_blank + leading_buzz + strong_speech, sample_rate)
+        return web.json_response(
+            {
+                "success": True,
+                "provider": "gptsovits",
+                "voice": payload.get("voice"),
+                "audio_base64": base64.b64encode(wav_bytes).decode("ascii"),
+                "audio_format": "wav",
+            }
+        )
+
+    async def _leading_short_buzz_json_wav_tts(self, request: web.Request) -> web.Response:
+        payload = await request.json()
+        self.requests.append(
+            {
+                "path": request.path,
+                "authorization": request.headers.get("Authorization"),
+                "payload": payload,
+            }
+        )
+        sample_rate = 32000
+        leading_buzz = [
+            int(round(620 * math.sin(2.0 * math.pi * 9800.0 * index / sample_rate)))
+            for index in range(12)
+        ]
+        strong_speech = [
+            int(round(9000 * math.sin(2.0 * math.pi * 320.0 * index / sample_rate)))
+            for index in range(960)
+        ]
+        wav_bytes = make_wav(leading_buzz + strong_speech, sample_rate)
+        return web.json_response(
+            {
+                "success": True,
+                "provider": "gptsovits",
+                "voice": payload.get("voice"),
+                "audio_base64": base64.b64encode(wav_bytes).decode("ascii"),
+                "audio_format": "wav",
+            }
+        )
+
     async def _bridge_prefix_buzz_json_wav_tts(self, request: web.Request) -> web.Response:
         payload = await request.json()
         self.requests.append(
@@ -608,6 +670,40 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
             for index in range(96)
         ]
         wav_bytes = make_wav(leading_speech + soft_release + trailing_buzz, sample_rate)
+        return web.json_response(
+            {
+                "success": True,
+                "provider": "gptsovits",
+                "voice": payload.get("voice"),
+                "audio_base64": base64.b64encode(wav_bytes).decode("ascii"),
+                "audio_format": "wav",
+            }
+        )
+
+    async def _ending_double_tap_buzz_json_wav_tts(self, request: web.Request) -> web.Response:
+        payload = await request.json()
+        self.requests.append(
+            {
+                "path": request.path,
+                "authorization": request.headers.get("Authorization"),
+                "payload": payload,
+            }
+        )
+        sample_rate = 32000
+        leading_speech = [
+            int(round(9000 * math.sin(2.0 * math.pi * 330.0 * index / sample_rate)))
+            for index in range(960)
+        ]
+        soft_release = [
+            int(round(950 * math.sin(2.0 * math.pi * 260.0 * index / sample_rate)))
+            for index in range(224)
+        ]
+        tap_buzz = [
+            int(round(620 * math.sin(2.0 * math.pi * 9800.0 * index / sample_rate)))
+            for index in range(12)
+        ]
+        tap_gap = [0 for _ in range(12)]
+        wav_bytes = make_wav(leading_speech + soft_release + tap_buzz + tap_gap + tap_buzz, sample_rate)
         return web.json_response(
             {
                 "success": True,
@@ -844,6 +940,28 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(frame_rms(samples, 96, 320), 0.15)
         self.assertGreater(max(abs(sample) for sample in samples[96:320]), 1200)
 
+    async def test_synthesize_json_wav_trims_sentence_start_short_buzz_before_first_speech(self) -> None:
+        service = self._build_service("/leading_blank_short_buzz_json_wav")
+
+        result = await service.synthesize("开口前那一下短电噪不要先响。")
+
+        samples = wav_samples(result.audio_bytes)
+        self.assertLess(frame_rms(samples, 0, 36), 0.0035)
+        self.assertLess(max(abs(sample) for sample in samples[0:36]), 180)
+        self.assertGreater(frame_rms(samples, 36, 320), 0.16)
+        self.assertGreater(max(abs(sample) for sample in samples[36:320]), 1200)
+
+    async def test_synthesize_json_wav_trims_immediate_start_short_buzz_before_speech(self) -> None:
+        service = self._build_service("/leading_short_buzz_json_wav")
+
+        result = await service.synthesize("刚开始播放不要先啪一下电噪。")
+
+        samples = wav_samples(result.audio_bytes)
+        self.assertLess(frame_rms(samples, 0, 12), 0.0035)
+        self.assertLess(max(abs(sample) for sample in samples[0:12]), 180)
+        self.assertGreater(frame_rms(samples, 12, 320), 0.16)
+        self.assertGreater(max(abs(sample) for sample in samples[12:320]), 1200)
+
     async def test_synthesize_json_wav_preserves_low_energy_voiced_bridge(self) -> None:
         service = self._build_service("/soft_bridge_json_wav")
 
@@ -887,6 +1005,18 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(max(abs(sample) for sample in samples[640:864]), 600)
         self.assertLess(frame_rms(samples, 864, 960), 0.0065)
         self.assertLess(max(abs(sample) for sample in samples[864:960]), 420)
+
+    async def test_synthesize_json_wav_trims_sentence_end_double_tap_buzz_after_release(self) -> None:
+        service = self._build_service("/ending_double_tap_buzz_json_wav")
+
+        result = await service.synthesize("句尾的哒哒两下电噪不要留下。")
+
+        samples = wav_samples(result.audio_bytes)
+        total = len(samples)
+        self.assertGreater(frame_rms(samples, 960, 1184), 0.02)
+        self.assertGreater(max(abs(sample) for sample in samples[960:1184]), 600)
+        self.assertLess(frame_rms(samples, total - 72, total), 0.0035)
+        self.assertLess(max(abs(sample) for sample in samples[total - 72:total]), 180)
 
     async def test_synthesize_json_wav_smooths_flat_topped_clipping_runs(self) -> None:
         service = self._build_service("/flat_top_json_wav")

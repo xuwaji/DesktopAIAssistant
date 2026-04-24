@@ -193,9 +193,11 @@ WAV_LEADING_STATIC_MAX_SECONDS = 0.22
 WAV_LEADING_STATIC_MIN_SPEECH_RMS = 0.018
 WAV_LEADING_STATIC_FADE_SECONDS = 0.004
 WAV_LEADING_SUBFRAME_STATIC_MAX_SECONDS = 0.012
+WAV_LEADING_SUBFRAME_STATIC_MIN_SAMPLES = 12
 WAV_LEADING_SUBFRAME_STATIC_CONTEXT_SECONDS = 0.008
 WAV_LEADING_SUBFRAME_STATIC_MAX_RELATIVE_RMS = 0.18
 WAV_LEADING_SUBFRAME_STATIC_MAX_RELATIVE_PEAK = 0.24
+WAV_LEADING_SUBFRAME_STATIC_STEP_SAMPLES = 4
 WAV_SPEECHLIKE_SPAN_MIN_RMS = 0.006
 WAV_SPEECHLIKE_SPAN_MIN_PEAK = 220
 WAV_SPEECHLIKE_SPAN_MAX_ZERO_CROSSING_RATIO = 0.12
@@ -718,25 +720,26 @@ def _trim_zeroed_edges_from_span_bounds(pcm: Sequence[int], start: int, end: int
 
 def _trim_short_leading_non_speech_prefix_pcm(pcm: array, start: int, end: int, sample_rate: int) -> bool:
     span_length = max(0, end - start)
-    if span_length < WAV_BOUNDARY_BUZZ_MIN_SAMPLES * 2 or sample_rate <= 0:
+    min_trim_samples = max(8, WAV_LEADING_SUBFRAME_STATIC_MIN_SAMPLES)
+    if span_length < min_trim_samples * 2 or sample_rate <= 0:
         return False
 
     max_trim_samples = min(
-        span_length - WAV_BOUNDARY_BUZZ_MIN_SAMPLES,
-        max(WAV_BOUNDARY_BUZZ_MIN_SAMPLES, int(round(sample_rate * WAV_LEADING_SUBFRAME_STATIC_MAX_SECONDS))),
+        span_length - min_trim_samples,
+        max(min_trim_samples, int(round(sample_rate * WAV_LEADING_SUBFRAME_STATIC_MAX_SECONDS))),
     )
     context_samples = max(
-        WAV_BOUNDARY_BUZZ_MIN_SAMPLES,
+        min_trim_samples,
         int(round(sample_rate * WAV_LEADING_SUBFRAME_STATIC_CONTEXT_SECONDS)),
     )
-    step_samples = max(8, int(round(sample_rate * WAV_BOUNDARY_BUZZ_STEP_SECONDS)))
+    step_samples = max(2, WAV_LEADING_SUBFRAME_STATIC_STEP_SAMPLES)
     fade_samples = max(12, int(round(sample_rate * WAV_BOUNDARY_BUZZ_FADE_SECONDS)))
 
     trim_end = -1
-    candidate = WAV_BOUNDARY_BUZZ_MIN_SAMPLES
+    candidate = min_trim_samples
     while candidate <= max_trim_samples:
         context_end = min(end, start + candidate + context_samples)
-        if context_end - (start + candidate) < WAV_BOUNDARY_BUZZ_MIN_SAMPLES:
+        if context_end - (start + candidate) < min_trim_samples:
             break
 
         prefix = pcm[start:start + candidate]
@@ -1126,6 +1129,17 @@ def _suppress_quiet_gap_artifacts_pcm(pcm: array, sample_rate: int) -> bool:
 
 
 def _suppress_short_trailing_buzz_pcm(pcm: array, sample_rate: int) -> bool:
+    changed = False
+    for _ in range(3):
+        pass_changed = _suppress_short_trailing_buzz_single_pass_pcm(pcm, sample_rate)
+        if not pass_changed:
+            break
+        changed = True
+
+    return changed
+
+
+def _suppress_short_trailing_buzz_single_pass_pcm(pcm: array, sample_rate: int) -> bool:
     total = len(pcm)
     if total < 64 or sample_rate <= 0:
         return False
