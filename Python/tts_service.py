@@ -164,8 +164,9 @@ def _resolve_text_lang_for_input(text: str, configured_text_lang: str) -> str:
 
 
 PRIMARY_STREAM_SEGMENT_PATTERN = re.compile(r'.+?(?:[。！？!?；;]+["”’」』）)\]]*|[\r\n]+|$)', re.S)
-SECONDARY_STREAM_SEGMENT_PATTERN = re.compile(r'.+?(?:[，,、：:]+["”’」』）)\]]*|$)', re.S)
-MAX_STREAM_SEGMENT_CHARACTERS = 80
+# Clause-level punctuation is a poor streaming boundary because each chunk is synthesized
+# and played as a fresh clip, which makes per-chunk attack noise audible at commas.
+MAX_STREAM_SEGMENT_CHARACTERS = 140
 TTS_AUDIO_HEADROOM_PEAK = 0.92
 WAV_DECLIP_THRESHOLD = 0.999
 WAV_NOISE_GATE_FRAME_SECONDS = 0.01
@@ -241,16 +242,7 @@ def split_text_for_streaming(text: str) -> List[str]:
             resolved_segments.append(segment)
             continue
 
-        secondary_segments = _split_segments_with_pattern(segment, SECONDARY_STREAM_SEGMENT_PATTERN)
-        if not secondary_segments:
-            secondary_segments = [segment]
-
-        for secondary_segment in secondary_segments:
-            if len(secondary_segment) <= MAX_STREAM_SEGMENT_CHARACTERS:
-                resolved_segments.append(secondary_segment)
-                continue
-
-            resolved_segments.extend(_split_long_stream_segment(secondary_segment, MAX_STREAM_SEGMENT_CHARACTERS))
+        resolved_segments.extend(_split_long_stream_segment(segment, MAX_STREAM_SEGMENT_CHARACTERS))
 
     return [segment for segment in (value.strip() for value in resolved_segments) if segment]
 
@@ -285,7 +277,7 @@ def _split_long_stream_segment(text: str, max_characters: int) -> List[str]:
 
 def _find_stream_split_index(text: str, max_characters: int) -> int:
     candidate_window = text[:max_characters]
-    for delimiter in ("，", ",", "、", "：", ":", " "):
+    for delimiter in (" ", "\t"):
         delimiter_index = candidate_window.rfind(delimiter)
         if delimiter_index >= max_characters // 2:
             return delimiter_index + 1

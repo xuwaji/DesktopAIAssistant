@@ -165,6 +165,21 @@ class GptSoVitsRuntimeServiceTests(unittest.TestCase):
         self.assertTrue(any("第三句比较长" in segment for segment in segments))
         self.assertTrue(all(segment.strip() for segment in segments))
 
+    def test_split_text_for_streaming_avoids_comma_breaks_within_single_sentence(self) -> None:
+        text = (
+            "这是一段比较长的单句说明，用来模拟语音播报时那种带多个逗号的回答，"
+            "我们希望流式 TTS 不要在这些逗号位置切成多个独立音频块，"
+            "否则每个分块开头的瞬态噪音都会被放大出来。"
+        )
+
+        segments = split_text_for_streaming(text)
+
+        self.assertEqual(
+            segments,
+            [text],
+            "Expected a single sentence with commas to stay in one stream segment so playback does not restart at each comma.",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
