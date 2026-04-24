@@ -2282,7 +2282,13 @@ namespace DesktopAI
         {
             string resolvedConversationText = AIResponseSanitizer.SanitizeForDisplay(conversationText, "……");
             string resolvedPresentationText = AIResponseSanitizer.SanitizeForDisplay(presentationText, resolvedConversationText);
-            SpeechPresentationRequest presentationRequest = BuildSpeechPresentationRequest(resolvedPresentationText, streamEvent != null ? streamEvent.tts : null);
+            bool isFinalStreamChunk = streamEvent != null && streamEvent.is_final;
+            SpeechPresentationRequest presentationRequest = BuildSpeechPresentationRequest(
+                resolvedPresentationText,
+                streamEvent != null ? streamEvent.tts : null,
+                streamId,
+                skipConversationLine,
+                isFinalStreamChunk);
             return new AssistantReply(
                 resolvedConversationText,
                 presentationRequest,
@@ -2291,22 +2297,37 @@ namespace DesktopAI
                 modelName,
                 streamId,
                 skipConversationLine,
-                streamEvent != null && streamEvent.is_final);
+                isFinalStreamChunk);
         }
 
-        private SpeechPresentationRequest BuildSpeechPresentationRequest(string displayResponse, TtsPayload ttsPayload)
+        private SpeechPresentationRequest BuildSpeechPresentationRequest(
+            string displayResponse,
+            TtsPayload ttsPayload,
+            string streamId = null,
+            bool isStreamContinuation = false,
+            bool isFinalStreamChunk = true)
         {
             float? preferredDuration = ResolvePreferredDuration(ttsPayload != null ? ttsPayload.duration_seconds : 0f);
             string presentationText = BuildModeAwarePresentationText(displayResponse);
             if (ttsPayload == null || string.IsNullOrWhiteSpace(ttsPayload.audio_base64))
             {
-                return SpeechPresentationRequest.FromText(presentationText, preferredDuration);
+                return SpeechPresentationRequest.FromText(
+                    presentationText,
+                    preferredDuration,
+                    streamId,
+                    isStreamContinuation,
+                    isFinalStreamChunk);
             }
 
             byte[] audioData = TryDecodeBase64Audio(ttsPayload.audio_base64);
             if (audioData == null || audioData.Length == 0)
             {
-                return SpeechPresentationRequest.FromText(presentationText, preferredDuration);
+                return SpeechPresentationRequest.FromText(
+                    presentationText,
+                    preferredDuration,
+                    streamId,
+                    isStreamContinuation,
+                    isFinalStreamChunk);
             }
 
             return new SpeechPresentationRequest(
@@ -2315,7 +2336,10 @@ namespace DesktopAI
                 ResolveAudioContentType(ttsPayload.audio_format),
                 preferredDuration,
                 ttsPayload.lip_sync,
-                ttsPayload.lip_sync_format);
+                ttsPayload.lip_sync_format,
+                streamId,
+                isStreamContinuation,
+                isFinalStreamChunk);
         }
 
         private string BuildModeAwarePresentationText(string displayResponse)

@@ -236,17 +236,23 @@ def split_text_for_streaming(text: str) -> List[str]:
     if not normalized:
         return []
 
-    primary_segments = _split_segments_with_pattern(normalized, PRIMARY_STREAM_SEGMENT_PATTERN)
-    if not primary_segments:
-        primary_segments = [normalized]
-
     resolved_segments: List[str] = []
-    for segment in primary_segments:
-        if len(segment) <= MAX_STREAM_SEGMENT_CHARACTERS:
-            resolved_segments.append(segment)
-            continue
+    paragraphs = [paragraph.strip() for paragraph in normalized.split("\n") if paragraph.strip()]
+    if not paragraphs:
+        paragraphs = [normalized]
 
-        resolved_segments.extend(_split_long_stream_segment(segment, MAX_STREAM_SEGMENT_CHARACTERS))
+    for paragraph in paragraphs:
+        primary_segments = _split_segments_with_pattern(paragraph, PRIMARY_STREAM_SEGMENT_PATTERN)
+        if not primary_segments:
+            primary_segments = [paragraph]
+
+        packed_segments = _pack_short_stream_segments(primary_segments, MAX_STREAM_SEGMENT_CHARACTERS)
+        for segment in packed_segments:
+            if len(segment) <= MAX_STREAM_SEGMENT_CHARACTERS:
+                resolved_segments.append(segment)
+                continue
+
+            resolved_segments.extend(_split_long_stream_segment(segment, MAX_STREAM_SEGMENT_CHARACTERS))
 
     return [segment for segment in (value.strip() for value in resolved_segments) if segment]
 
@@ -258,6 +264,50 @@ def _split_segments_with_pattern(text: str, pattern: re.Pattern[str]) -> List[st
         if value:
             segments.append(value)
     return segments
+
+
+def _pack_short_stream_segments(segments: Sequence[str], max_characters: int) -> List[str]:
+    packed_segments: List[str] = []
+    current = ""
+
+    for raw_segment in segments:
+        segment = str(raw_segment or "").strip()
+        if not segment:
+            continue
+
+        if not current:
+            current = segment
+            continue
+
+        candidate = _join_stream_segments(current, segment)
+        if len(candidate) <= max_characters:
+            current = candidate
+            continue
+
+        packed_segments.append(current)
+        current = segment
+
+    if current:
+        packed_segments.append(current)
+
+    return packed_segments
+
+
+def _join_stream_segments(left: str, right: str) -> str:
+    if not left:
+        return right
+    if not right:
+        return left
+
+    last_character = left[-1]
+    first_character = right[0]
+    if last_character.isspace() or first_character.isspace():
+        return left + right
+
+    if _is_cjk_character(last_character) or _is_cjk_character(first_character):
+        return left + right
+
+    return left + " " + right
 
 
 def _split_long_stream_segment(text: str, max_characters: int) -> List[str]:

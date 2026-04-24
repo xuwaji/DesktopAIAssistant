@@ -14,6 +14,10 @@ namespace DesktopAI
         private const float PlaybackFadeOutSeconds = 0.09f;
         private const int PlaybackFadeInMinFrames = 16;
         private const int PlaybackFadeOutMinFrames = 96;
+        private const float ContinuationFadeInSeconds = 0.002f;
+        private const float ContinuationFadeOutSeconds = 0.008f;
+        private const int ContinuationFadeInMinFrames = 8;
+        private const int ContinuationFadeOutMinFrames = 24;
         private const float PlaybackDcOffsetNeutralizeThreshold = 0.00005f;
         private AudioSource audioSource;
         private AudioClip currentClip;
@@ -84,12 +88,21 @@ namespace DesktopAI
 
         public async Task<AudioClip> CreateClipAsync(byte[] audioData, CancellationToken cancellationToken = default)
         {
-            return await CreateClipAsync(audioData, null, cancellationToken);
+            return await CreateClipAsync(audioData, null, SpeechAudioBoundaryStyle.Standalone, cancellationToken);
         }
 
         public async Task<AudioClip> CreateClipAsync(
             byte[] audioData,
             string audioContentType,
+            CancellationToken cancellationToken = default)
+        {
+            return await CreateClipAsync(audioData, audioContentType, SpeechAudioBoundaryStyle.Standalone, cancellationToken);
+        }
+
+        public async Task<AudioClip> CreateClipAsync(
+            byte[] audioData,
+            string audioContentType,
+            SpeechAudioBoundaryStyle boundaryStyle,
             CancellationToken cancellationToken = default)
         {
             if (audioData == null || audioData.Length == 0)
@@ -100,7 +113,7 @@ namespace DesktopAI
 
             ParsedWavData parsed = await ParseWavAsync(audioData, audioContentType, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
-            return CreateAudioClip(parsed);
+            return CreateAudioClip(parsed, boundaryStyle);
         }
 
         /// <summary>
@@ -291,7 +304,7 @@ namespace DesktopAI
             }, cancellationToken);
         }
 
-        private AudioClip CreateAudioClip(ParsedWavData parsed)
+        private AudioClip CreateAudioClip(ParsedWavData parsed, SpeechAudioBoundaryStyle boundaryStyle)
         {
             if (parsed == null || parsed.Samples == null)
             {
@@ -301,7 +314,7 @@ namespace DesktopAI
             RemoveDcOffset(parsed.Samples, parsed.Channels);
             // The backend already normalizes TTS audio. Re-gating here can misclassify
             // softer phonemes as static and introduce metallic, choppy playback.
-            ApplyPlaybackEdgeFade(parsed.Samples, parsed.SampleRate, parsed.Channels);
+            ApplyPlaybackEdgeFade(parsed.Samples, parsed.SampleRate, parsed.Channels, boundaryStyle);
             AudioClip clip = AudioClip.Create("TTS_Audio", parsed.FrameCount, parsed.Channels, parsed.SampleRate, false);
             clip.SetData(parsed.Samples, 0);
             return clip;
@@ -404,6 +417,15 @@ namespace DesktopAI
 
         private static void ApplyPlaybackEdgeFade(float[] samples, int sampleRate, int channels)
         {
+            ApplyPlaybackEdgeFade(samples, sampleRate, channels, SpeechAudioBoundaryStyle.Standalone);
+        }
+
+        private static void ApplyPlaybackEdgeFade(
+            float[] samples,
+            int sampleRate,
+            int channels,
+            SpeechAudioBoundaryStyle boundaryStyle)
+        {
             if (samples == null || samples.Length == 0 || sampleRate <= 0)
             {
                 return;
@@ -417,14 +439,7 @@ namespace DesktopAI
             }
 
             int maxFadeBudget = Mathf.Max(1, frameCount - 1);
-            int fadeInFrames = Mathf.Clamp(
-                Mathf.RoundToInt(sampleRate * PlaybackFadeInSeconds),
-                PlaybackFadeInMinFrames,
-                maxFadeBudget);
-            int fadeOutFrames = Mathf.Clamp(
-                Mathf.RoundToInt(sampleRate * PlaybackFadeOutSeconds),
-                PlaybackFadeOutMinFrames,
-                maxFadeBudget);
+            ResolveEdgeFadeFrameCounts(boundaryStyle, sampleRate, maxFadeBudget, out int fadeInFrames, out int fadeOutFrames);
 
             if (fadeInFrames + fadeOutFrames > maxFadeBudget)
             {
@@ -458,11 +473,54 @@ namespace DesktopAI
                 }
             }
 
-            int lastFrameSampleIndex = (frameCount - 1) * safeChannels;
-            for (int channelIndex = 0; channelIndex < safeChannels; channelIndex++)
+            if (fadeOutFrames > 0)
             {
-                samples[lastFrameSampleIndex + channelIndex] = 0f;
+                int lastFrameSampleIndex = (frameCount - 1) * safeChannels;
+                for (int channelIndex = 0; channelIndex < safeChannels; channelIndex++)
+                {
+                    samples[lastFrameSampleIndex + channelIndex] = 0f;
+                }
             }
+        }
+
+        private static void ResolveEdgeFadeFrameCounts(
+            SpeechAudioBoundaryStyle boundaryStyle,
+            int sampleRate,
+            int maxFadeBudget,
+            out int fadeInFrames,
+            out int fadeOutFrames)
+        {
+            float fadeInSeconds = PlaybackFadeInSeconds;
+            float fadeOutSeconds = PlaybackFadeOutSeconds;
+            int fadeInMinFrames = PlaybackFadeInMinFrames;
+            int fadeOutMinFrames = PlaybackFadeOutMinFrames;
+
+            switch (boundaryStyle)
+            {
+                case SpeechAudioBoundaryStyle.StreamStart:
+                    fadeOutSeconds = ContinuationFadeOutSeconds;
+                    fadeOutMinFrames = ContinuationFadeOutMinFrames;
+                    break;
+                case SpeechAudioBoundaryStyle.StreamMiddle:
+                    fadeInSeconds = ContinuationFadeInSeconds;
+                    fadeOutSeconds = ContinuationFadeOutSeconds;
+                    fadeInMinFrames = ContinuationFadeInMinFrames;
+                    fadeOutMinFrames = ContinuationFadeOutMinFrames;
+                    break;
+                case SpeechAudioBoundaryStyle.StreamEnd:
+                    fadeInSeconds = ContinuationFadeInSeconds;
+                    fadeInMinFrames = ContinuationFadeInMinFrames;
+                    break;
+            }
+
+            fadeInFrames = Mathf.Clamp(
+                Mathf.RoundToInt(sampleRate * fadeInSeconds),
+                fadeInMinFrames,
+                maxFadeBudget);
+            fadeOutFrames = Mathf.Clamp(
+                Mathf.RoundToInt(sampleRate * fadeOutSeconds),
+                fadeOutMinFrames,
+                maxFadeBudget);
         }
 
         /// <summary>

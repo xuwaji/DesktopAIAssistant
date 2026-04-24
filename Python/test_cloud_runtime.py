@@ -150,19 +150,22 @@ class GptSoVitsRuntimeServiceTests(unittest.TestCase):
             self.assertEqual(payload["speed"], 1.0)
             self.assertEqual(payload["top_k"], 15)
 
-    def test_split_text_for_streaming_prefers_sentences_then_secondary_breaks(self) -> None:
+    def test_split_text_for_streaming_packs_adjacent_sentences_until_max_length(self) -> None:
         text = (
             "第一句先出来。第二句也要保留！"
-            "第三句比较长，需要在逗号这里拆开一点，避免单段太长，"
-            "这样首句和后续句子都能更快播放。"
+            "第三句比较长，需要继续补充很多很多的细节，来模拟一整段回复超过流式上限时的情况。"
+            "为了避免每句话都重启一次合成，我们希望前面几个短句先并到一起，"
+            "真正超过上限之后再往后拆。"
+            "这里再追加一段补充说明，让这一整段文本稳定超过流式上限，"
+            "这样测试才能覆盖到先合并再拆分的行为。"
         )
 
         segments = split_text_for_streaming(text)
 
-        self.assertGreaterEqual(len(segments), 3)
-        self.assertEqual(segments[0], "第一句先出来。")
-        self.assertEqual(segments[1], "第二句也要保留！")
-        self.assertTrue(any("第三句比较长" in segment for segment in segments))
+        self.assertGreaterEqual(len(segments), 2)
+        self.assertTrue(segments[0].startswith("第一句先出来。第二句也要保留！"))
+        self.assertIn("第三句比较长", segments[0])
+        self.assertEqual(sum(len(segment) for segment in segments), len(text))
         self.assertTrue(all(segment.strip() for segment in segments))
 
     def test_split_text_for_streaming_avoids_comma_breaks_within_single_sentence(self) -> None:
@@ -178,6 +181,17 @@ class GptSoVitsRuntimeServiceTests(unittest.TestCase):
             segments,
             [text],
             "Expected a single sentence with commas to stay in one stream segment so playback does not restart at each comma.",
+        )
+
+    def test_split_text_for_streaming_keeps_short_adjacent_sentences_in_one_chunk(self) -> None:
+        text = "第一句先说完。第二句紧接着继续，不要在中间重新起一个带电噪的音频块。"
+
+        segments = split_text_for_streaming(text)
+
+        self.assertEqual(
+            segments,
+            [text],
+            "Expected short adjacent sentences to stay in one stream segment so playback does not restart at each sentence boundary.",
         )
 
 

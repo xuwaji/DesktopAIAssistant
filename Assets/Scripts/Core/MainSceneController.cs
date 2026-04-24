@@ -50,7 +50,7 @@ namespace DesktopAI
         private const float WakeFollowUpSpeakerShortSegmentSimilarityThreshold = 0.79f;
         private const float WakeFollowUpSpeakerConfidenceTightenThreshold = 0.48f;
         private const int MaxConversationEntries = 120;
-        private const float AssistantStreamChunkGapHoldSeconds = 2.6f;
+        internal const float AssistantStreamChunkGapHoldSeconds = 2.6f;
         private const string ConversationInputSourceTyped = "typed";
         private const string ConversationInputSourceVoice = "voice";
         private const string WakeFollowUpSttPurpose = "wake_followup";
@@ -3647,6 +3647,13 @@ namespace DesktopAI
         {
             AssistantReply resolvedReply = reply ?? AssistantReply.CreateTextOnly("……");
             TrackAssistantStreamReply(resolvedReply);
+            if (TryAppendAssistantReplyToActivePresentation(resolvedReply))
+            {
+                CompleteAssistantTurnOutputWait();
+                FinalizeConversationPipelineIfIdle();
+                return;
+            }
+
             InsertAssistantReplyForPlayback(resolvedReply);
             if (!resolvedReply.SkipConversationLine && !string.IsNullOrWhiteSpace(resolvedReply.StreamId))
             {
@@ -3654,6 +3661,20 @@ namespace DesktopAI
             }
             CompleteAssistantTurnOutputWait();
             FinalizeConversationPipelineIfIdle();
+        }
+
+        private bool TryAppendAssistantReplyToActivePresentation(AssistantReply reply)
+        {
+            if (reply == null ||
+                textSpeechPresenter == null ||
+                !isAssistantPresentationActive ||
+                reply.PresentationRequest == null ||
+                string.IsNullOrWhiteSpace(reply.StreamId))
+            {
+                return false;
+            }
+
+            return textSpeechPresenter.TryAppendStreamChunk(reply.PresentationRequest);
         }
 
         private void InsertAssistantReplyForPlayback(AssistantReply reply)
