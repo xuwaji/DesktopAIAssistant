@@ -687,6 +687,8 @@ def load_config() -> Dict[str, Any]:
 
     if config["stt_provider"] == "local" and config["stt_fallback_provider"] in {"", "none"} and config["dashscope_api_key"]:
         config["stt_fallback_provider"] = "dashscope"
+    elif config["stt_provider"] == "dashscope" and config["stt_fallback_provider"] in {"", "none"} and config["whisper_model"]:
+        config["stt_fallback_provider"] = "local"
 
     if "local" in {config["stt_provider"], config["stt_fallback_provider"]}:
         config["request_timeout_seconds"] = max(300, int(config["request_timeout_seconds"]))
