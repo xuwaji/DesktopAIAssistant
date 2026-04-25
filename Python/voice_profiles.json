@@ -17,7 +17,8 @@
       "split_bucket": true,
       "text_split_method": "cut0",
       "seed": 3562752253,
-      "prompt_text": "晚安,不要不要偷看女孩子的睡颜啊."
+      "ref_audio_path": "/workspace/voices/aili/aili_000526_normal.wav",
+      "prompt_text": "你的黑眼圈好像比前两天又加深了，要注意休息才行哦。"
     }
   }
 }
