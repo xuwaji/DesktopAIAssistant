@@ -17,8 +17,8 @@
       "split_bucket": true,
       "text_split_method": "cut0",
       "seed": 3562752253,
-      "ref_audio_path": "/workspace/voices/aili/aili_000526_normal.wav",
-      "prompt_text": "你的黑眼圈好像比前两天又加深了，要注意休息才行哦。"
+      "ref_audio_path": "/workspace/voices/aili/aili_002753_happy.wav",
+      "prompt_text": "你竟然没有去问更专业的梅比乌斯。而是直接来找我了，真令人开心。"
     }
   }
 }
