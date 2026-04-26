@@ -257,6 +257,7 @@ WAV_BOUNDARY_IMPULSE_MIN_CONTEXT_RMS = 0.035
 WAV_BOUNDARY_IMPULSE_MIN_PEAK = 1200
 WAV_BOUNDARY_IMPULSE_MIN_RELATIVE_PEAK = 1.35
 WAV_BOUNDARY_IMPULSE_MAX_ZERO_CROSSING_RATIO = 0.12
+WAV_PRE_PAUSE_TAIL_BUZZ_MIN_GAP_SECONDS = 0.006
 WAV_DELAYED_TRAILING_ARTIFACT_ACTIVE_THRESHOLD = 180
 WAV_DELAYED_TRAILING_ARTIFACT_MIN_PRE_GAP_SECONDS = 0.012
 WAV_DELAYED_TRAILING_ARTIFACT_MAX_INTERNAL_GAP_SECONDS = 0.04
@@ -622,6 +623,7 @@ def _normalize_wav_headroom(audio_bytes: bytes, audio_format: str) -> bytes:
     leading_static_changed = _suppress_leading_static_pcm(pcm, sample_rate)
     noise_gate_changed = _suppress_noise_floor_pcm(pcm, sample_rate)
     quiet_gap_changed = _suppress_quiet_gap_artifacts_pcm(pcm, sample_rate)
+    pre_pause_tail_buzz_changed = _suppress_pre_pause_tail_buzz_pcm(pcm, sample_rate)
     delayed_trailing_artifact_changed = _suppress_delayed_trailing_artifacts_pcm(pcm, sample_rate)
     trailing_buzz_changed = _suppress_short_trailing_buzz_pcm(pcm, sample_rate)
     highpass_changed = _highpass_active_speech_spans_pcm(pcm, sample_rate, WAV_HIGHPASS_CUTOFF_HZ)
@@ -639,6 +641,7 @@ def _normalize_wav_headroom(audio_bytes: bytes, audio_format: str) -> bytes:
         leading_static_changed or
         noise_gate_changed or
         quiet_gap_changed or
+        pre_pause_tail_buzz_changed or
         delayed_trailing_artifact_changed or
         trailing_buzz_changed
     ):
@@ -1441,6 +1444,65 @@ def _suppress_quiet_gap_artifacts_pcm(pcm: array, sample_rate: int) -> bool:
                         changed = True
 
     return direct_changed or changed
+
+
+def _suppress_pre_pause_tail_buzz_pcm(pcm: array, sample_rate: int) -> bool:
+    total = len(pcm)
+    if total < WAV_BOUNDARY_BUZZ_MIN_SAMPLES * 3 or sample_rate <= 0:
+        return False
+
+    active_threshold = max(1, WAV_DELAYED_TRAILING_ARTIFACT_ACTIVE_THRESHOLD)
+    active_gap_samples = max(1, WAV_ACTIVE_SPEECH_SPAN_GAP_SAMPLES)
+    min_active_samples = max(WAV_BOUNDARY_BUZZ_MIN_SAMPLES, int(round(sample_rate * 0.001)))
+    min_pause_samples = max(
+        WAV_BOUNDARY_BUZZ_MIN_SAMPLES,
+        int(round(sample_rate * WAV_PRE_PAUSE_TAIL_BUZZ_MIN_GAP_SECONDS)),
+    )
+    active_spans: List[Tuple[int, int]] = []
+    span_start = -1
+    last_active = -1
+
+    for sample_index, sample in enumerate(pcm):
+        if abs(sample) >= active_threshold:
+            if span_start < 0:
+                span_start = sample_index
+            last_active = sample_index
+            continue
+
+        if span_start >= 0 and sample_index - last_active > active_gap_samples:
+            if last_active - span_start + 1 >= min_active_samples:
+                active_spans.append((span_start, last_active + 1))
+            span_start = -1
+            last_active = -1
+
+    if span_start >= 0 and last_active - span_start + 1 >= min_active_samples:
+        active_spans.append((span_start, last_active + 1))
+
+    if len(active_spans) < 2:
+        return False
+
+    changed = False
+    for span_index in range(len(active_spans) - 1):
+        span_start, span_end = active_spans[span_index]
+        next_span_start, next_span_end = active_spans[span_index + 1]
+        if next_span_start - span_end < min_pause_samples:
+            continue
+
+        if span_end - span_start < WAV_BOUNDARY_BUZZ_MIN_SAMPLES * 2:
+            continue
+
+        gap_rms, gap_peak, _gap_zero_crossing_ratio = _measure_pcm_span(pcm[span_end:next_span_start])
+        _next_rms, next_peak, _next_zero_crossing_ratio = _measure_pcm_span(pcm[next_span_start:next_span_end])
+        if gap_rms > WAV_NOISE_GATE_MIN_RMS * 1.4 or gap_peak > WAV_SPEECHLIKE_SPAN_MIN_PEAK:
+            continue
+
+        if next_peak < WAV_SPEECHLIKE_SPAN_MIN_PEAK:
+            continue
+
+        if _trim_buzzy_suffix_from_span_pcm(pcm, span_start, span_end, sample_rate):
+            changed = True
+
+    return changed
 
 
 def _suppress_delayed_trailing_artifacts_pcm(pcm: array, sample_rate: int) -> bool:

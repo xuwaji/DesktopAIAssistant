@@ -141,6 +141,7 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
         app.router.add_post("/noisy_floor_json_wav", self._noisy_floor_json_wav_tts)
         app.router.add_post("/buzz_json_wav", self._buzz_json_wav_tts)
         app.router.add_post("/pause_buzz_json_wav", self._pause_buzz_json_wav_tts)
+        app.router.add_post("/comma_tail_buzz_json_wav", self._comma_tail_buzz_json_wav_tts)
         app.router.add_post("/pause_and_onset_buzz_json_wav", self._pause_and_onset_buzz_json_wav_tts)
         app.router.add_post("/repeating_pause_buzz_json_wav", self._repeating_pause_buzz_json_wav_tts)
         app.router.add_post("/ending_buzz_json_wav", self._ending_buzz_json_wav_tts)
@@ -337,6 +338,40 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
             for index in range(640)
         ]
         wav_bytes = make_wav(leading_speech + buzzing_pause + trailing_speech, sample_rate)
+        return web.json_response(
+            {
+                "success": True,
+                "provider": "gptsovits",
+                "voice": payload.get("voice"),
+                "audio_base64": base64.b64encode(wav_bytes).decode("ascii"),
+                "audio_format": "wav",
+            }
+        )
+
+    async def _comma_tail_buzz_json_wav_tts(self, request: web.Request) -> web.Response:
+        payload = await request.json()
+        self.requests.append(
+            {
+                "path": request.path,
+                "authorization": request.headers.get("Authorization"),
+                "payload": payload,
+            }
+        )
+        sample_rate = 32000
+        leading_speech = [
+            int(round(9000 * math.sin(2.0 * math.pi * 320.0 * index / sample_rate)))
+            for index in range(640)
+        ]
+        comma_tail_buzz = [
+            int(round(2500 * math.sin(2.0 * math.pi * 9800.0 * index / sample_rate)))
+            for index in range(96)
+        ]
+        comma_pause = [0 for _ in range(320)]
+        trailing_speech = [
+            int(round(8500 * math.sin(2.0 * math.pi * 380.0 * index / sample_rate)))
+            for index in range(640)
+        ]
+        wav_bytes = make_wav(leading_speech + comma_tail_buzz + comma_pause + trailing_speech, sample_rate)
         return web.json_response(
             {
                 "success": True,
@@ -1150,6 +1185,18 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(max(abs(sample) for sample in samples[640:960]), 900)
         self.assertGreater(frame_rms(samples, 0, 640), 0.14)
         self.assertGreater(frame_rms(samples, 960, 1600), 0.13)
+
+    async def test_synthesize_json_wav_suppresses_comma_pause_trailing_buzz(self) -> None:
+        service = self._build_service("/comma_tail_buzz_json_wav")
+
+        result = await service.synthesize("逗号前那一截电音不要留下，后面继续正常说。")
+
+        samples = wav_samples(result.audio_bytes)
+        self.assertLess(frame_rms(samples, 640, 736), 0.0065)
+        self.assertLess(max(abs(sample) for sample in samples[640:736]), 900)
+        self.assertLess(frame_rms(samples, 736, 1056), 0.0035)
+        self.assertGreater(frame_rms(samples, 0, 640), 0.14)
+        self.assertGreater(frame_rms(samples, 1056, 1696), 0.13)
 
     async def test_synthesize_json_wav_suppresses_sentence_gap_buzz_and_next_onset_buzz(self) -> None:
         service = self._build_service("/pause_and_onset_buzz_json_wav")
