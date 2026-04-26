@@ -123,6 +123,45 @@ namespace DesktopAI.Tests.Editor
         }
 
         [Test]
+        public void CreateClipAsync_DoesNotLiftSilentMidPhraseGapWhenBackendAlreadyZeroedIt()
+        {
+            GameObject gameObject = new GameObject("AudioManagerEditorTests_MidPhraseGapPreservation");
+            try
+            {
+                AudioManager audioManager = gameObject.AddComponent<AudioManager>();
+                const int sampleRate = 32000;
+                float[] sourceSamples = CreateSpeechWithSilentMidPhraseGapAndDcBias(sampleRate);
+                byte[] wavBytes = BuildMonoPcm16Wav(sourceSamples, sampleRate);
+
+                AudioClip clip = audioManager.CreateClipAsync(wavBytes).GetAwaiter().GetResult();
+
+                Assert.NotNull(clip);
+
+                float[] samples = new float[clip.samples * clip.channels];
+                bool readSucceeded = clip.GetData(samples, 0);
+                Assert.IsTrue(readSucceeded);
+
+                int leadSpeechSamples = Mathf.RoundToInt(sampleRate * 0.10f);
+                int gapLength = Mathf.RoundToInt(sampleRate * 0.05f);
+                int gapStart = leadSpeechSamples;
+                int onsetStart = gapStart + gapLength;
+
+                Assert.Less(
+                    MaxAbs(samples, gapStart + 96, gapLength - 192),
+                    0.0025f,
+                    "Expected the cleaned mid-phrase silence to stay near zero instead of being lifted by front-end DC neutralization.");
+                Assert.Greater(
+                    Rms(samples, onsetStart, 224),
+                    0.02f,
+                    "Expected the next spoken onset to remain audible after preserving the mid-phrase gap.");
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(gameObject);
+            }
+        }
+
+        [Test]
         public void CreateClipAsync_ParsesDataChunkWhenWavContainsJunkChunk()
         {
             GameObject gameObject = new GameObject("AudioManagerEditorTests_JunkChunk");
@@ -189,6 +228,54 @@ namespace DesktopAI.Tests.Editor
                     MaxAbs(continuationSamples, continuationSamples.Length - 12, 12),
                     0.04f,
                     "Expected continuation chunks to still settle close to silence at the final boundary.");
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(gameObject);
+            }
+        }
+
+        [Test]
+        public void CreateClipAsync_SuppressesDelayedSentenceEndTapsBeforeTrailingPadding()
+        {
+            GameObject gameObject = new GameObject("AudioManagerEditorTests_DelayedSentenceEndTaps");
+            try
+            {
+                AudioManager audioManager = gameObject.AddComponent<AudioManager>();
+                const int sampleRate = 32000;
+                float[] sourceSamples = CreateSentenceEndingSyllableWithDelayedTaps(sampleRate);
+                byte[] wavBytes = BuildMonoPcm16Wav(sourceSamples, sampleRate);
+
+                AudioClip clip = audioManager.CreateClipAsync(
+                    wavBytes,
+                    "audio/wav",
+                    SpeechAudioBoundaryStyle.StreamEnd).GetAwaiter().GetResult();
+
+                Assert.NotNull(clip);
+
+                float[] samples = new float[clip.samples * clip.channels];
+                Assert.True(clip.GetData(samples, 0));
+
+                int speechStart = sampleRate;
+                int releaseLength = 224;
+                int postReleaseGapLength = 1600;
+                int tapLength = 18;
+                int tapGapLength = 18;
+                int tapStart = speechStart + releaseLength + postReleaseGapLength;
+                int tapRegionLength = tapLength + tapGapLength + tapLength;
+
+                Assert.Greater(
+                    Rms(samples, speechStart, releaseLength),
+                    0.02f,
+                    "Expected the actual sentence-ending syllable to remain audible.");
+                Assert.Less(
+                    MaxAbs(samples, tapStart, tapRegionLength),
+                    0.004f,
+                    "Expected delayed post-syllable tap noise to be suppressed before playback.");
+                Assert.Less(
+                    Rms(samples, tapStart, tapRegionLength),
+                    0.001f,
+                    "Expected delayed post-syllable tap noise to stay near silence.");
             }
             finally
             {
@@ -392,6 +479,87 @@ namespace DesktopAI.Tests.Editor
                         0.052f * Mathf.Sin(2f * Mathf.PI * 280f * time) +
                         0.040f * Mathf.Sin(2f * Mathf.PI * 3600f * time) +
                         0.021f * Mathf.Sin(2f * Mathf.PI * 5200f * time));
+            }
+
+            return samples;
+        }
+
+        private static float[] CreateSentenceEndingSyllableWithDelayedTaps(int sampleRate)
+        {
+            int leadSpeechSamples = sampleRate;
+            int releaseSamples = 224;
+            int postReleaseGapSamples = 1600;
+            int tapSamples = 18;
+            int tapGapSamples = 18;
+            int trailingPaddingSamples = 9600;
+            float[] samples = new float[
+                leadSpeechSamples +
+                releaseSamples +
+                postReleaseGapSamples +
+                tapSamples +
+                tapGapSamples +
+                tapSamples +
+                trailingPaddingSamples];
+
+            for (int index = 0; index < leadSpeechSamples; index++)
+            {
+                float time = index / (float)sampleRate;
+                samples[index] =
+                    0.24f * Mathf.Sin(2f * Mathf.PI * 330f * time) +
+                    0.05f * Mathf.Sin(2f * Mathf.PI * 660f * time);
+            }
+
+            int releaseOffset = leadSpeechSamples;
+            for (int index = 0; index < releaseSamples; index++)
+            {
+                float time = index / (float)sampleRate;
+                samples[releaseOffset + index] =
+                    0.029f * Mathf.Sin(2f * Mathf.PI * 260f * time);
+            }
+
+            int firstTapOffset = releaseOffset + releaseSamples + postReleaseGapSamples;
+            for (int index = 0; index < tapSamples; index++)
+            {
+                float time = index / (float)sampleRate;
+                samples[firstTapOffset + index] =
+                    0.043f * Mathf.Sin(2f * Mathf.PI * 6200f * time);
+            }
+
+            int secondTapOffset = firstTapOffset + tapSamples + tapGapSamples;
+            for (int index = 0; index < tapSamples; index++)
+            {
+                float time = index / (float)sampleRate;
+                samples[secondTapOffset + index] =
+                    0.043f * Mathf.Sin(2f * Mathf.PI * 6200f * time);
+            }
+
+            return samples;
+        }
+
+        private static float[] CreateSpeechWithSilentMidPhraseGapAndDcBias(int sampleRate)
+        {
+            int leadSpeechSamples = Mathf.RoundToInt(sampleRate * 0.10f);
+            int gapSamples = Mathf.RoundToInt(sampleRate * 0.05f);
+            int onsetSamples = Mathf.RoundToInt(sampleRate * 0.10f);
+            float[] samples = new float[leadSpeechSamples + gapSamples + onsetSamples];
+
+            for (int index = 0; index < leadSpeechSamples; index++)
+            {
+                float time = index / (float)sampleRate;
+                samples[index] =
+                    0.16f * Mathf.Sin(2f * Mathf.PI * 215f * time) +
+                    0.028f;
+            }
+
+            int onsetOffset = leadSpeechSamples + gapSamples;
+            for (int index = 0; index < onsetSamples; index++)
+            {
+                float time = index / (float)sampleRate;
+                float envelope = Mathf.Clamp01(index / (float)Mathf.Max(1, onsetSamples / 3));
+                samples[onsetOffset + index] =
+                    envelope * (
+                        0.15f * Mathf.Sin(2f * Mathf.PI * 245f * time) +
+                        0.024f);
             }
 
             return samples;

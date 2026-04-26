@@ -256,6 +256,18 @@ WAV_LEADING_SUBFRAME_STATIC_CONTEXT_SECONDS = 0.008
 WAV_LEADING_SUBFRAME_STATIC_MAX_RELATIVE_RMS = 0.18
 WAV_LEADING_SUBFRAME_STATIC_MAX_RELATIVE_PEAK = 0.24
 WAV_LEADING_SUBFRAME_STATIC_STEP_SAMPLES = 4
+WAV_LEADING_LOUD_BUZZ_SCAN_SECONDS = 0.16
+WAV_LEADING_LOUD_BUZZ_MAX_SECONDS = 0.08
+WAV_LEADING_LOUD_BUZZ_CONTEXT_SECONDS = 0.04
+WAV_LEADING_LOUD_BUZZ_MIN_SECONDS = 0.004
+WAV_LEADING_LOUD_BUZZ_STEP_SECONDS = 0.002
+WAV_LEADING_LOUD_BUZZ_MIN_RMS = 0.045
+WAV_LEADING_LOUD_BUZZ_MIN_PEAK = 12000
+WAV_LEADING_LOUD_BUZZ_CLIPPED_PEAK = 30000
+WAV_LEADING_LOUD_BUZZ_CLIPPED_MIN_RMS = 0.08
+WAV_LEADING_LOUD_BUZZ_MIN_ZERO_CROSSING_RATIO = 0.18
+WAV_LEADING_LOUD_BUZZ_MAX_CONTEXT_ZERO_CROSSING_RATIO = 0.18
+WAV_LEADING_LOUD_BUZZ_FADE_SECONDS = 0.004
 WAV_SPEECHLIKE_SPAN_MIN_RMS = 0.006
 WAV_SPEECHLIKE_SPAN_MIN_PEAK = 220
 WAV_SPEECHLIKE_SPAN_MAX_ZERO_CROSSING_RATIO = 0.12
@@ -639,6 +651,7 @@ def _normalize_wav_headroom(audio_bytes: bytes, audio_format: str) -> bytes:
 
     pcm = array("h")
     pcm.frombytes(frames)
+    loud_leading_buzz_changed = _suppress_loud_leading_buzz_pcm(pcm, sample_rate)
     declip_changed = _declip_flat_topped_pcm_runs(pcm)
     dc_changed = _remove_dc_offset_pcm(pcm)
     leading_static_changed = _suppress_leading_static_pcm(pcm, sample_rate)
@@ -659,6 +672,7 @@ def _normalize_wav_headroom(audio_bytes: bytes, audio_format: str) -> bytes:
         dc_changed or
         highpass_changed or
         lowpass_changed or
+        loud_leading_buzz_changed or
         leading_static_changed or
         noise_gate_changed or
         quiet_gap_changed or
@@ -812,6 +826,114 @@ def _should_preserve_speechlike_span(segment: Sequence[int], reference_rms: floa
     span_rms, _span_peak, _span_zero_crossing_ratio = _measure_pcm_span(segment)
     required_rms = max(WAV_SPEECHLIKE_SPAN_MIN_RMS, float(reference_rms) * WAV_SPEECHLIKE_SPAN_MIN_RELATIVE_RMS)
     return span_rms >= required_rms
+
+
+def _suppress_loud_leading_buzz_pcm(pcm: array, sample_rate: int) -> bool:
+    total = len(pcm)
+    if total < WAV_BOUNDARY_BUZZ_MIN_SAMPLES * 3 or sample_rate <= 0:
+        return False
+
+    scan_end = min(total, max(WAV_BOUNDARY_BUZZ_MIN_SAMPLES, int(round(sample_rate * WAV_LEADING_LOUD_BUZZ_SCAN_SECONDS))))
+    active_threshold = max(WAV_ACTIVE_SPEECH_SPAN_SILENCE_THRESHOLD, WAV_DELAYED_TRAILING_ARTIFACT_ACTIVE_THRESHOLD)
+    first_active = -1
+    for sample_index in range(scan_end):
+        if abs(pcm[sample_index]) >= active_threshold:
+            first_active = sample_index
+            break
+
+    if first_active < 0:
+        return False
+
+    window_samples = max(
+        WAV_BOUNDARY_BUZZ_MIN_SAMPLES,
+        int(round(sample_rate * WAV_LEADING_LOUD_BUZZ_MIN_SECONDS)),
+    )
+    max_candidate_samples = max(
+        window_samples,
+        int(round(sample_rate * WAV_LEADING_LOUD_BUZZ_MAX_SECONDS)),
+    )
+    context_samples = max(
+        window_samples,
+        int(round(sample_rate * WAV_LEADING_LOUD_BUZZ_CONTEXT_SECONDS)),
+    )
+    step_samples = max(window_samples, int(round(sample_rate * WAV_LEADING_LOUD_BUZZ_STEP_SECONDS)))
+    scan_limit = min(total, first_active + max_candidate_samples)
+
+    trim_end = -1
+    cursor = first_active
+    while cursor + window_samples <= scan_limit:
+        window_end = cursor + window_samples
+        window = pcm[cursor:window_end]
+        window_rms, window_peak, window_zero_crossing_ratio = _measure_pcm_span(window)
+        window_is_loud_buzz = (
+            (
+                window_rms >= WAV_LEADING_LOUD_BUZZ_MIN_RMS
+                and window_peak >= WAV_LEADING_LOUD_BUZZ_MIN_PEAK
+                and window_zero_crossing_ratio >= WAV_LEADING_LOUD_BUZZ_MIN_ZERO_CROSSING_RATIO
+            )
+            or (
+                window_rms >= WAV_LEADING_LOUD_BUZZ_CLIPPED_MIN_RMS
+                and window_peak >= WAV_LEADING_LOUD_BUZZ_CLIPPED_PEAK
+            )
+        )
+        if window_is_loud_buzz:
+            trim_end = window_end
+            cursor += step_samples
+            continue
+
+        if trim_end >= 0:
+            break
+
+        window_is_normal_speech = (
+            window_rms >= WAV_SPEECHLIKE_SPAN_MIN_RMS
+            and window_peak >= WAV_SPEECHLIKE_SPAN_MIN_PEAK
+            and window_peak < WAV_LEADING_LOUD_BUZZ_CLIPPED_PEAK
+            and window_zero_crossing_ratio <= WAV_SPEECHLIKE_SPAN_MAX_ZERO_CROSSING_RATIO
+        )
+        if window_is_normal_speech:
+            return False
+
+        cursor += step_samples
+
+    if trim_end < 0:
+        return False
+
+    context_end = min(total, trim_end + context_samples)
+    if context_end - trim_end < window_samples:
+        return False
+
+    context_rms, context_peak, context_zero_crossing_ratio = _measure_pcm_span(pcm[trim_end:context_end])
+    if context_rms < WAV_SPEECHLIKE_SPAN_MIN_RMS or context_peak < WAV_SPEECHLIKE_SPAN_MIN_PEAK:
+        return False
+
+    if context_zero_crossing_ratio > WAV_LEADING_LOUD_BUZZ_MAX_CONTEXT_ZERO_CROSSING_RATIO:
+        context_window = pcm[trim_end:trim_end + window_samples]
+        _context_window_rms, context_window_peak, context_window_zero_crossing_ratio = _measure_pcm_span(context_window)
+        if (
+            context_window_peak >= WAV_LEADING_LOUD_BUZZ_MIN_PEAK
+            and context_window_zero_crossing_ratio >= WAV_LEADING_LOUD_BUZZ_MIN_ZERO_CROSSING_RATIO
+        ):
+            return False
+
+    changed = False
+    for sample_index in range(0, trim_end):
+        if pcm[sample_index] != 0:
+            pcm[sample_index] = 0
+            changed = True
+
+    fade_samples = max(12, int(round(sample_rate * WAV_LEADING_LOUD_BUZZ_FADE_SECONDS)))
+    fade_end = min(total, trim_end + fade_samples)
+    fade_length = fade_end - trim_end
+    if fade_length > 0:
+        for offset in range(fade_length):
+            sample_index = trim_end + offset
+            gain = (offset + 1) / float(fade_length)
+            adjusted = int(round(pcm[sample_index] * gain))
+            if adjusted != pcm[sample_index]:
+                pcm[sample_index] = adjusted
+                changed = True
+
+    return changed
 
 
 def _looks_like_boundary_buzz(candidate: Sequence[int], context: Sequence[int]) -> bool:

@@ -22,7 +22,14 @@ namespace DesktopAI
         private const float ContinuationFadeOutSeconds = 0.008f;
         private const int ContinuationFadeInMinFrames = 8;
         private const int ContinuationFadeOutMinFrames = 24;
-        private const float PlaybackDcOffsetNeutralizeThreshold = 0.00005f;
+        private const float DelayedTrailingArtifactActiveThreshold = 180f / 32768f;
+        private const float DelayedTrailingArtifactMinPreGapSeconds = 0.012f;
+        private const float DelayedTrailingArtifactMaxInternalGapSeconds = 0.04f;
+        private const float DelayedTrailingArtifactMinPaddingSeconds = 0.08f;
+        private const float DelayedTrailingArtifactMaxRegionSeconds = 0.12f;
+        private const float DelayedTrailingArtifactMaxActiveSeconds = 0.06f;
+        private const float DelayedTrailingArtifactMinContextRms = 0.018f;
+        private const float DelayedTrailingArtifactMinPeak = 900f / 32768f;
         private const int PlaybackStartProbeDelayMilliseconds = 30;
         private const float PlaybackStartProbeMinimumClipLengthSeconds = 0.05f;
         private AudioSource audioSource;
@@ -434,64 +441,14 @@ namespace DesktopAI
                 return null;
             }
 
-            RemoveDcOffset(parsed.Samples, parsed.Channels);
-            // The backend already normalizes TTS audio. Re-gating here can misclassify
-            // softer phonemes as static and introduce metallic, choppy playback.
+            // The backend already neutralizes DC offset and trims boundary artifacts.
+            // Re-centering again on the frontend can lift zeroed mid-phrase gaps back
+            // above silence and reintroduce audible clicks or buzz at those joins.
+            SuppressDelayedTrailingArtifacts(parsed.Samples, parsed.SampleRate, parsed.Channels);
             ApplyPlaybackEdgeFade(parsed.Samples, parsed.SampleRate, parsed.Channels, boundaryStyle);
             AudioClip clip = AudioClip.Create("TTS_Audio", parsed.FrameCount, parsed.Channels, parsed.SampleRate, false);
             clip.SetData(parsed.Samples, 0);
             return clip;
-        }
-
-        private static void RemoveDcOffset(float[] samples, int channels)
-        {
-            if (samples == null || samples.Length == 0)
-            {
-                return;
-            }
-
-            int safeChannels = Mathf.Max(1, channels);
-            int frameCount = samples.Length / safeChannels;
-            if (frameCount <= 1)
-            {
-                return;
-            }
-
-            double[] sums = new double[safeChannels];
-            for (int frameIndex = 0; frameIndex < frameCount; frameIndex++)
-            {
-                int sampleOffset = frameIndex * safeChannels;
-                for (int channelIndex = 0; channelIndex < safeChannels; channelIndex++)
-                {
-                    sums[channelIndex] += samples[sampleOffset + channelIndex];
-                }
-            }
-
-            float[] offsets = new float[safeChannels];
-            bool needsNeutralize = false;
-            for (int channelIndex = 0; channelIndex < safeChannels; channelIndex++)
-            {
-                offsets[channelIndex] = (float)(sums[channelIndex] / frameCount);
-                if (Mathf.Abs(offsets[channelIndex]) >= PlaybackDcOffsetNeutralizeThreshold)
-                {
-                    needsNeutralize = true;
-                }
-            }
-
-            if (!needsNeutralize)
-            {
-                return;
-            }
-
-            for (int frameIndex = 0; frameIndex < frameCount; frameIndex++)
-            {
-                int sampleOffset = frameIndex * safeChannels;
-                for (int channelIndex = 0; channelIndex < safeChannels; channelIndex++)
-                {
-                    samples[sampleOffset + channelIndex] =
-                        Mathf.Clamp(samples[sampleOffset + channelIndex] - offsets[channelIndex], -1f, 1f);
-                }
-            }
         }
 
         private static bool LooksLikeWavPayload(byte[] wavData)
@@ -536,6 +493,198 @@ namespace DesktopAI
             }
 
             return value;
+        }
+
+        private static bool SuppressDelayedTrailingArtifacts(float[] samples, int sampleRate, int channels)
+        {
+            if (samples == null || samples.Length == 0 || sampleRate <= 0)
+            {
+                return false;
+            }
+
+            int safeChannels = Mathf.Max(1, channels);
+            int frameCount = samples.Length / safeChannels;
+            if (frameCount < 64)
+            {
+                return false;
+            }
+
+            int activeGapFrames = Mathf.Max(1, Mathf.RoundToInt(sampleRate * DelayedTrailingArtifactMinPreGapSeconds));
+            int minActiveFrames = Mathf.Max(1, Mathf.RoundToInt(sampleRate * 0.001f));
+            int[] spanStarts = new int[Mathf.Max(1, frameCount / Mathf.Max(1, minActiveFrames))];
+            int[] spanEnds = new int[spanStarts.Length];
+            int spanCount = 0;
+            int spanStart = -1;
+            int lastActiveFrame = -1;
+
+            for (int frameIndex = 0; frameIndex < frameCount; frameIndex++)
+            {
+                if (FramePeak(samples, frameIndex, safeChannels) >= DelayedTrailingArtifactActiveThreshold)
+                {
+                    if (spanStart < 0)
+                    {
+                        spanStart = frameIndex;
+                    }
+
+                    lastActiveFrame = frameIndex;
+                    continue;
+                }
+
+                if (spanStart >= 0 && frameIndex - lastActiveFrame > activeGapFrames)
+                {
+                    AddActiveSpan(spanStarts, spanEnds, ref spanCount, spanStart, lastActiveFrame + 1, minActiveFrames);
+                    spanStart = -1;
+                    lastActiveFrame = -1;
+                }
+            }
+
+            if (spanStart >= 0)
+            {
+                AddActiveSpan(spanStarts, spanEnds, ref spanCount, spanStart, lastActiveFrame + 1, minActiveFrames);
+            }
+
+            if (spanCount < 2)
+            {
+                return false;
+            }
+
+            int minPaddingFrames = Mathf.Max(1, Mathf.RoundToInt(sampleRate * DelayedTrailingArtifactMinPaddingSeconds));
+            int maxInternalGapFrames = Mathf.Max(1, Mathf.RoundToInt(sampleRate * DelayedTrailingArtifactMaxInternalGapSeconds));
+            int maxRegionFrames = Mathf.Max(1, Mathf.RoundToInt(sampleRate * DelayedTrailingArtifactMaxRegionSeconds));
+            int maxActiveFrames = Mathf.Max(1, Mathf.RoundToInt(sampleRate * DelayedTrailingArtifactMaxActiveSeconds));
+
+            int candidateStart = spanStarts[spanCount - 1];
+            int candidateEnd = spanEnds[spanCount - 1];
+            if (frameCount - candidateEnd < minPaddingFrames)
+            {
+                return false;
+            }
+
+            int candidateActiveFrames = candidateEnd - candidateStart;
+            int previousSpanIndex = spanCount - 2;
+            while (previousSpanIndex >= 0)
+            {
+                int previousStart = spanStarts[previousSpanIndex];
+                int previousEnd = spanEnds[previousSpanIndex];
+                int internalGap = candidateStart - previousEnd;
+                int combinedRegionFrames = candidateEnd - previousStart;
+                int combinedActiveFrames = candidateActiveFrames + (previousEnd - previousStart);
+                if (internalGap > maxInternalGapFrames ||
+                    combinedRegionFrames > maxRegionFrames ||
+                    combinedActiveFrames > maxActiveFrames)
+                {
+                    break;
+                }
+
+                candidateStart = previousStart;
+                candidateActiveFrames = combinedActiveFrames;
+                previousSpanIndex--;
+            }
+
+            if (previousSpanIndex < 0)
+            {
+                return false;
+            }
+
+            int contextStart = spanStarts[previousSpanIndex];
+            int contextEnd = spanEnds[previousSpanIndex];
+            int preCandidateGap = candidateStart - contextEnd;
+            int minPreGapFrames = Mathf.Max(1, Mathf.RoundToInt(sampleRate * DelayedTrailingArtifactMinPreGapSeconds));
+            if (preCandidateGap < minPreGapFrames ||
+                candidateEnd - candidateStart > maxRegionFrames ||
+                candidateActiveFrames > maxActiveFrames)
+            {
+                return false;
+            }
+
+            if (FrameRangeRms(samples, contextStart, contextEnd, safeChannels) < DelayedTrailingArtifactMinContextRms ||
+                FrameRangePeak(samples, candidateStart, candidateEnd, safeChannels) < DelayedTrailingArtifactMinPeak)
+            {
+                return false;
+            }
+
+            bool changed = false;
+            for (int frameIndex = candidateStart; frameIndex < candidateEnd; frameIndex++)
+            {
+                int sampleIndex = frameIndex * safeChannels;
+                for (int channelIndex = 0; channelIndex < safeChannels; channelIndex++)
+                {
+                    int resolvedSampleIndex = sampleIndex + channelIndex;
+                    if (!Mathf.Approximately(samples[resolvedSampleIndex], 0f))
+                    {
+                        samples[resolvedSampleIndex] = 0f;
+                        changed = true;
+                    }
+                }
+            }
+
+            return changed;
+        }
+
+        private static void AddActiveSpan(
+            int[] spanStarts,
+            int[] spanEnds,
+            ref int spanCount,
+            int start,
+            int end,
+            int minActiveFrames)
+        {
+            if (end - start < minActiveFrames)
+            {
+                return;
+            }
+
+            if (spanCount >= spanStarts.Length)
+            {
+                return;
+            }
+
+            spanStarts[spanCount] = start;
+            spanEnds[spanCount] = end;
+            spanCount++;
+        }
+
+        private static float FramePeak(float[] samples, int frameIndex, int channels)
+        {
+            int sampleIndex = frameIndex * channels;
+            float peak = 0f;
+            for (int channelIndex = 0; channelIndex < channels; channelIndex++)
+            {
+                peak = Mathf.Max(peak, Mathf.Abs(samples[sampleIndex + channelIndex]));
+            }
+
+            return peak;
+        }
+
+        private static float FrameRangePeak(float[] samples, int startFrame, int endFrame, int channels)
+        {
+            float peak = 0f;
+            for (int frameIndex = Mathf.Max(0, startFrame); frameIndex < endFrame; frameIndex++)
+            {
+                peak = Mathf.Max(peak, FramePeak(samples, frameIndex, channels));
+            }
+
+            return peak;
+        }
+
+        private static float FrameRangeRms(float[] samples, int startFrame, int endFrame, int channels)
+        {
+            int clampedStart = Mathf.Max(0, startFrame);
+            int clampedEnd = Mathf.Max(clampedStart, endFrame);
+            double sumSquares = 0d;
+            int sampleCount = 0;
+            for (int frameIndex = clampedStart; frameIndex < clampedEnd; frameIndex++)
+            {
+                int sampleIndex = frameIndex * channels;
+                for (int channelIndex = 0; channelIndex < channels; channelIndex++)
+                {
+                    float sample = samples[sampleIndex + channelIndex];
+                    sumSquares += sample * sample;
+                    sampleCount++;
+                }
+            }
+
+            return sampleCount <= 0 ? 0f : Mathf.Sqrt((float)(sumSquares / sampleCount));
         }
 
         private static void ApplyPlaybackEdgeFade(float[] samples, int sampleRate, int channels)

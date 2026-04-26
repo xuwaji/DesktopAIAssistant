@@ -1,3 +1,4 @@
+using System.Collections;
 using System.Linq;
 using System.Reflection;
 using Coffee.UIEffects;
@@ -407,6 +408,42 @@ namespace DesktopAI.Tests.Editor
 
                 Assert.AreEqual(3, labels.Length, "Expected badge, value label, and checkmark label.");
                 Assert.That(labels.Select(label => label.font).All(font => font == fontAsset), Is.True);
+                Assert.Less(labels[0].color.r, 0.4f, "Badge text should stay dark enough to read on the glass chip background.");
+                Assert.Less(labels[1].color.r, 0.4f, "Dropdown option text should stay dark enough to read on the glass button background.");
+                Assert.Less(labels[2].color.r, 0.5f, "The checkmark tint should stay visible without washing out into the pastel background.");
+            }
+            finally
+            {
+                Object.DestroyImmediate(parent);
+                Object.DestroyImmediate(panelObject);
+            }
+        }
+
+        [Test]
+        public void CreatePreferredEditorSelector_UsesDarkReadableTextAndChevron()
+        {
+            MethodInfo method = typeof(ConversationShellPanel).GetMethod(
+                "CreatePreferredEditorSelector",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+
+            Assert.NotNull(method, "Expected ConversationShellPanel.CreatePreferredEditorSelector to exist.");
+
+            GameObject panelObject = new GameObject("ConversationShellPanel", typeof(RectTransform));
+            GameObject parent = new GameObject("EditorCard", typeof(RectTransform));
+            try
+            {
+                ConversationShellPanel panel = panelObject.AddComponent<ConversationShellPanel>();
+
+                object result = method.Invoke(panel, new object[] { parent.transform });
+
+                Assert.IsInstanceOf<Button>(result);
+                Button button = (Button)result;
+                TextMeshProUGUI[] labels = button.GetComponentsInChildren<TextMeshProUGUI>(includeInactive: true);
+
+                Assert.AreEqual(3, labels.Length, "Expected selector badge, value label, and chevron.");
+                Assert.Less(labels[0].color.r, 0.4f, "Selector badge text should stay dark enough to read on the glass chip background.");
+                Assert.Less(labels[1].color.r, 0.4f, "Selector value text should stay dark enough to read on the glass button background.");
+                Assert.Less(labels[2].color.r, 0.5f, "Selector chevron should stay visible instead of fading into the pastel background.");
             }
             finally
             {
@@ -486,6 +523,9 @@ namespace DesktopAI.Tests.Editor
                 Assert.False(label.enableAutoSizing);
                 Assert.False(label.enableWordWrapping);
                 Assert.AreEqual(FontStyles.Normal, label.fontStyle);
+                Assert.Less(label.color.r, 0.4f, "Pastel glass buttons need darker text to stay readable in the narrow detail sidebar.");
+                Assert.Less(label.color.g, 0.3f, "Pastel glass buttons need darker text to stay readable in the narrow detail sidebar.");
+                Assert.Less(label.color.b, 0.3f, "Pastel glass buttons need darker text to stay readable in the narrow detail sidebar.");
             }
             finally
             {
@@ -694,12 +734,12 @@ namespace DesktopAI.Tests.Editor
                 null,
                 new object[] { new Rect(0f, 0f, 960f, 620f), true, 16f });
 
-            Assert.AreEqual(320f, largeCanvasDetail.x, 0.01f);
-            Assert.AreEqual(500f, largeCanvasDetail.y, 0.01f);
-            Assert.Less(narrowCanvasDetail.x, 320f);
-            Assert.Less(narrowCanvasDetail.y, 520f);
-            Assert.GreaterOrEqual(narrowCanvasDetail.x, 272f);
-            Assert.GreaterOrEqual(narrowCanvasDetail.y, 360f);
+            Assert.AreEqual(560f, largeCanvasDetail.x, 0.01f);
+            Assert.AreEqual(864f, largeCanvasDetail.y, 0.01f);
+            Assert.Less(narrowCanvasDetail.x, 560f);
+            Assert.Less(narrowCanvasDetail.y, 864f);
+            Assert.GreaterOrEqual(narrowCanvasDetail.x, 440f);
+            Assert.GreaterOrEqual(narrowCanvasDetail.y, 588f);
         }
 
         [Test]
@@ -713,8 +753,9 @@ namespace DesktopAI.Tests.Editor
 
             Assert.True((bool)method.Invoke(null, new object[] { false, 300f }));
             Assert.True((bool)method.Invoke(null, new object[] { true, 320f }));
-            Assert.True((bool)method.Invoke(null, new object[] { true, 336f }));
-            Assert.False((bool)method.Invoke(null, new object[] { true, 440f }));
+            Assert.True((bool)method.Invoke(null, new object[] { true, 440f }));
+            Assert.True((bool)method.Invoke(null, new object[] { true, 520f }));
+            Assert.False((bool)method.Invoke(null, new object[] { true, 560f }));
         }
 
         [Test]
@@ -802,7 +843,7 @@ namespace DesktopAI.Tests.Editor
                 ConversationShellPanel panel = panelObject.AddComponent<ConversationShellPanel>();
                 targetCanvasField.SetValue(panel, canvas);
 
-                panel.SetStageState(true, false, true, new Vector2(0.52f, 0.5f));
+                panel.SetStageState(true, false, false, new Vector2(0.52f, 0.5f));
 
                 RectTransform panelRoot = panelRootField.GetValue(panel) as RectTransform;
                 RectTransform contentSection = contentSectionField.GetValue(panel) as RectTransform;
@@ -831,7 +872,6 @@ namespace DesktopAI.Tests.Editor
                 LayoutRebuilder.ForceRebuildLayoutImmediate(panelRoot);
 
                 float expectedContentWidth = panelRoot.rect.width - rootLayout.padding.left - rootLayout.padding.right;
-                Assert.False(rootLayout.childForceExpandWidth);
                 Assert.AreEqual(expectedContentWidth, contentLayout.minWidth, 0.01f);
                 Assert.AreEqual(expectedContentWidth, contentLayout.preferredWidth, 0.01f);
                 Assert.AreEqual(0f, contentLayout.flexibleWidth, 0.01f);
@@ -847,6 +887,506 @@ namespace DesktopAI.Tests.Editor
                     composerButtonGrid.constraintCount,
                     2,
                     "The compact composer actions should wrap instead of forcing a three-column row wider than the dock.");
+            }
+            finally
+            {
+                Object.DestroyImmediate(panelObject);
+                Object.DestroyImmediate(canvasObject);
+            }
+        }
+
+        [Test]
+        public void SetStageState_CompactToDetailTransitionKeepsSectionsInsideStageDock()
+        {
+            FieldInfo targetCanvasField = typeof(ConversationShellPanel).GetField(
+                "targetCanvas",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            FieldInfo panelRootField = typeof(ConversationShellPanel).GetField(
+                "panelRoot",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            FieldInfo sidebarSectionField = typeof(ConversationShellPanel).GetField(
+                "sidebarSection",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            FieldInfo contentSectionField = typeof(ConversationShellPanel).GetField(
+                "contentSection",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            FieldInfo composerCardField = typeof(ConversationShellPanel).GetField(
+                "composerCard",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            FieldInfo composerButtonGridField = typeof(ConversationShellPanel).GetField(
+                "composerButtonGrid",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+
+            Assert.NotNull(targetCanvasField, "Expected ConversationShellPanel.targetCanvas to exist.");
+            Assert.NotNull(panelRootField, "Expected ConversationShellPanel.panelRoot to exist.");
+            Assert.NotNull(sidebarSectionField, "Expected ConversationShellPanel.sidebarSection to exist.");
+            Assert.NotNull(contentSectionField, "Expected ConversationShellPanel.contentSection to exist.");
+            Assert.NotNull(composerCardField, "Expected ConversationShellPanel.composerCard to exist.");
+            Assert.NotNull(composerButtonGridField, "Expected ConversationShellPanel.composerButtonGrid to exist.");
+
+            GameObject canvasObject = new GameObject(
+                "StageCanvas",
+                typeof(RectTransform),
+                typeof(Canvas),
+                typeof(CanvasScaler),
+                typeof(GraphicRaycaster));
+            GameObject panelObject = new GameObject("ConversationShellPanelDriver", typeof(RectTransform));
+            try
+            {
+                RectTransform canvasRect = canvasObject.GetComponent<RectTransform>();
+                canvasRect.pivot = new Vector2(0.5f, 0.5f);
+                canvasRect.anchorMin = Vector2.zero;
+                canvasRect.anchorMax = Vector2.zero;
+                canvasRect.sizeDelta = new Vector2(1920f, 1080f);
+
+                Canvas canvas = canvasObject.GetComponent<Canvas>();
+                canvas.renderMode = RenderMode.ScreenSpaceOverlay;
+                CanvasScaler scaler = canvasObject.GetComponent<CanvasScaler>();
+                scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
+                scaler.referenceResolution = new Vector2(1920f, 1080f);
+                scaler.matchWidthOrHeight = 0.5f;
+
+                panelObject.transform.SetParent(canvasObject.transform, false);
+
+                ConversationShellPanel panel = panelObject.AddComponent<ConversationShellPanel>();
+                targetCanvasField.SetValue(panel, canvas);
+
+                panel.SetStageState(true, false, false, new Vector2(0.52f, 0.5f));
+                panel.SetStageState(true, false, true, new Vector2(0.52f, 0.5f));
+                Canvas.ForceUpdateCanvases();
+
+                RectTransform panelRoot = panelRootField.GetValue(panel) as RectTransform;
+                RectTransform sidebarSection = sidebarSectionField.GetValue(panel) as RectTransform;
+                RectTransform contentSection = contentSectionField.GetValue(panel) as RectTransform;
+                RectTransform composerCard = composerCardField.GetValue(panel) as RectTransform;
+                GridLayoutGroup composerButtonGrid = composerButtonGridField.GetValue(panel) as GridLayoutGroup;
+                Assert.NotNull(panelRoot);
+                Assert.NotNull(sidebarSection);
+                Assert.NotNull(contentSection);
+                Assert.NotNull(composerCard);
+                Assert.NotNull(composerButtonGrid);
+
+                LayoutRebuilder.ForceRebuildLayoutImmediate(panelRoot);
+                LayoutRebuilder.ForceRebuildLayoutImmediate(contentSection);
+                LayoutRebuilder.ForceRebuildLayoutImmediate(composerCard);
+
+                Vector3[] rootCorners = new Vector3[4];
+                Vector3[] sidebarCorners = new Vector3[4];
+                Vector3[] contentCorners = new Vector3[4];
+                Vector3[] composerCorners = new Vector3[4];
+                panelRoot.GetWorldCorners(rootCorners);
+                sidebarSection.GetWorldCorners(sidebarCorners);
+                contentSection.GetWorldCorners(contentCorners);
+                composerCard.GetWorldCorners(composerCorners);
+
+                Assert.True(sidebarSection.gameObject.activeSelf, "Detail mode should show the control sidebar.");
+                Assert.GreaterOrEqual(sidebarCorners[0].x, rootCorners[0].x - 0.5f, "Sidebar should stay inside the stage dock after expanding.");
+                Assert.LessOrEqual(sidebarCorners[3].x, rootCorners[3].x + 0.5f, "Sidebar should not extend past the right edge of the stage dock.");
+                Assert.GreaterOrEqual(contentCorners[0].x, rootCorners[0].x - 0.5f, "Content column should stay inside the stage dock.");
+                Assert.LessOrEqual(contentCorners[3].x, rootCorners[3].x + 0.5f, "Content column should stay inside the stage dock.");
+                Assert.GreaterOrEqual(composerCorners[0].x, contentCorners[0].x - 0.5f, "Composer card should not protrude past the content column after detail expansion.");
+                Assert.LessOrEqual(composerCorners[3].x, contentCorners[3].x + 0.5f, "Composer card should not protrude past the content column after detail expansion.");
+                Assert.LessOrEqual(composerButtonGrid.constraintCount, 2, "Detail mode should wrap composer actions instead of forcing a too-wide row.");
+            }
+            finally
+            {
+                Object.DestroyImmediate(panelObject);
+                Object.DestroyImmediate(canvasObject);
+            }
+        }
+
+        [Test]
+        public void SetStageState_CompactToDetailTransitionKeepsSidebarCardsInsideCanvas()
+        {
+            FieldInfo targetCanvasField = typeof(ConversationShellPanel).GetField(
+                "targetCanvas",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            FieldInfo panelRootField = typeof(ConversationShellPanel).GetField(
+                "panelRoot",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            FieldInfo sidebarSectionField = typeof(ConversationShellPanel).GetField(
+                "sidebarSection",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            FieldInfo sidebarContentRootField = typeof(ConversationShellPanel).GetField(
+                "sidebarContentRoot",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            FieldInfo overviewCardField = typeof(ConversationShellPanel).GetField(
+                "overviewCard",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            FieldInfo editorCardField = typeof(ConversationShellPanel).GetField(
+                "editorCard",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            FieldInfo modeCardField = typeof(ConversationShellPanel).GetField(
+                "modeCard",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            FieldInfo actionsCardField = typeof(ConversationShellPanel).GetField(
+                "actionsCard",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            FieldInfo historyCardField = typeof(ConversationShellPanel).GetField(
+                "historyCard",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+
+            Assert.NotNull(targetCanvasField, "Expected ConversationShellPanel.targetCanvas to exist.");
+            Assert.NotNull(panelRootField, "Expected ConversationShellPanel.panelRoot to exist.");
+            Assert.NotNull(sidebarSectionField, "Expected ConversationShellPanel.sidebarSection to exist.");
+            Assert.NotNull(sidebarContentRootField, "Expected ConversationShellPanel.sidebarContentRoot to exist.");
+            Assert.NotNull(overviewCardField, "Expected ConversationShellPanel.overviewCard to exist.");
+            Assert.NotNull(editorCardField, "Expected ConversationShellPanel.editorCard to exist.");
+            Assert.NotNull(modeCardField, "Expected ConversationShellPanel.modeCard to exist.");
+            Assert.NotNull(actionsCardField, "Expected ConversationShellPanel.actionsCard to exist.");
+            Assert.NotNull(historyCardField, "Expected ConversationShellPanel.historyCard to exist.");
+
+            GameObject canvasObject = new GameObject(
+                "StageCanvas",
+                typeof(RectTransform),
+                typeof(Canvas),
+                typeof(CanvasScaler),
+                typeof(GraphicRaycaster));
+            GameObject panelObject = new GameObject("ConversationShellPanelDriver", typeof(RectTransform));
+            try
+            {
+                RectTransform canvasRect = canvasObject.GetComponent<RectTransform>();
+                canvasRect.pivot = new Vector2(0.5f, 0.5f);
+                canvasRect.anchorMin = Vector2.zero;
+                canvasRect.anchorMax = Vector2.zero;
+                canvasRect.sizeDelta = new Vector2(1920f, 1080f);
+
+                Canvas canvas = canvasObject.GetComponent<Canvas>();
+                canvas.renderMode = RenderMode.ScreenSpaceOverlay;
+                CanvasScaler scaler = canvasObject.GetComponent<CanvasScaler>();
+                scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
+                scaler.referenceResolution = new Vector2(1920f, 1080f);
+                scaler.matchWidthOrHeight = 0.5f;
+
+                panelObject.transform.SetParent(canvasObject.transform, false);
+
+                ConversationShellPanel panel = panelObject.AddComponent<ConversationShellPanel>();
+                targetCanvasField.SetValue(panel, canvas);
+
+                Vector2 anchor = new Vector2(0.511979163f, 0.826851845f);
+                panel.SetStageState(true, false, false, anchor);
+                panel.SetStageState(true, false, true, anchor);
+                Canvas.ForceUpdateCanvases();
+
+                RectTransform panelRoot = panelRootField.GetValue(panel) as RectTransform;
+                RectTransform sidebarSection = sidebarSectionField.GetValue(panel) as RectTransform;
+                RectTransform sidebarContentRoot = sidebarContentRootField.GetValue(panel) as RectTransform;
+                RectTransform overviewCard = overviewCardField.GetValue(panel) as RectTransform;
+                RectTransform editorCard = editorCardField.GetValue(panel) as RectTransform;
+                RectTransform modeCard = modeCardField.GetValue(panel) as RectTransform;
+                RectTransform actionsCard = actionsCardField.GetValue(panel) as RectTransform;
+                RectTransform historyCard = historyCardField.GetValue(panel) as RectTransform;
+                Assert.NotNull(panelRoot);
+                Assert.NotNull(sidebarSection);
+                Assert.NotNull(sidebarContentRoot);
+                Assert.NotNull(overviewCard);
+                Assert.NotNull(editorCard);
+                Assert.NotNull(modeCard);
+                Assert.NotNull(actionsCard);
+                Assert.NotNull(historyCard);
+
+                LayoutRebuilder.ForceRebuildLayoutImmediate(panelRoot);
+                LayoutRebuilder.ForceRebuildLayoutImmediate(sidebarSection);
+                LayoutRebuilder.ForceRebuildLayoutImmediate(sidebarContentRoot);
+
+                Vector3[] canvasCorners = new Vector3[4];
+                Vector3[] rootCorners = new Vector3[4];
+                Vector3[] sidebarCorners = new Vector3[4];
+                Vector3[] sidebarContentCorners = new Vector3[4];
+                canvasRect.GetWorldCorners(canvasCorners);
+                panelRoot.GetWorldCorners(rootCorners);
+                sidebarSection.GetWorldCorners(sidebarCorners);
+                sidebarContentRoot.GetWorldCorners(sidebarContentCorners);
+
+                Assert.GreaterOrEqual(rootCorners[0].x, canvasCorners[0].x - 0.5f, "The stage dock should stay inside the left canvas edge after expanding.");
+                Assert.LessOrEqual(rootCorners[3].x, canvasCorners[3].x + 0.5f, "The stage dock should stay inside the right canvas edge after expanding.");
+                Assert.GreaterOrEqual(sidebarContentCorners[0].x, sidebarCorners[0].x - 0.5f, "The sidebar content root should not drift past the sidebar's left edge.");
+                Assert.LessOrEqual(sidebarContentCorners[3].x, sidebarCorners[3].x + 0.5f, "The sidebar content root should stay inside the sidebar's right edge.");
+
+                foreach (RectTransform card in new[] { overviewCard, editorCard, modeCard, actionsCard, historyCard })
+                {
+                    Vector3[] cardCorners = new Vector3[4];
+                    card.GetWorldCorners(cardCorners);
+                    Assert.GreaterOrEqual(cardCorners[0].x, sidebarCorners[0].x - 0.5f, $"{card.name} should not protrude past the sidebar's left edge.");
+                    Assert.LessOrEqual(cardCorners[3].x, sidebarCorners[3].x + 0.5f, $"{card.name} should not protrude past the sidebar's right edge.");
+                }
+            }
+            finally
+            {
+                Object.DestroyImmediate(panelObject);
+                Object.DestroyImmediate(canvasObject);
+            }
+        }
+
+        [Test]
+        public void SetStageState_DetailSidebarKeepsModeSegmentsInsideModeCard()
+        {
+            FieldInfo targetCanvasField = typeof(ConversationShellPanel).GetField(
+                "targetCanvas",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            FieldInfo panelRootField = typeof(ConversationShellPanel).GetField(
+                "panelRoot",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            FieldInfo modeCardField = typeof(ConversationShellPanel).GetField(
+                "modeCard",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            FieldInfo modeSegmentedControlField = typeof(ConversationShellPanel).GetField(
+                "modeSegmentedControl",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+
+            Assert.NotNull(targetCanvasField, "Expected ConversationShellPanel.targetCanvas to exist.");
+            Assert.NotNull(panelRootField, "Expected ConversationShellPanel.panelRoot to exist.");
+            Assert.NotNull(modeCardField, "Expected ConversationShellPanel.modeCard to exist.");
+            Assert.NotNull(modeSegmentedControlField, "Expected ConversationShellPanel.modeSegmentedControl to exist.");
+
+            GameObject canvasObject = new GameObject(
+                "StageCanvas",
+                typeof(RectTransform),
+                typeof(Canvas),
+                typeof(CanvasScaler),
+                typeof(GraphicRaycaster));
+            GameObject panelObject = new GameObject("ConversationShellPanelDriver", typeof(RectTransform));
+            try
+            {
+                RectTransform canvasRect = canvasObject.GetComponent<RectTransform>();
+                canvasRect.pivot = new Vector2(0.5f, 0.5f);
+                canvasRect.anchorMin = Vector2.zero;
+                canvasRect.anchorMax = Vector2.zero;
+                canvasRect.sizeDelta = new Vector2(1920f, 1080f);
+
+                Canvas canvas = canvasObject.GetComponent<Canvas>();
+                canvas.renderMode = RenderMode.ScreenSpaceOverlay;
+                CanvasScaler scaler = canvasObject.GetComponent<CanvasScaler>();
+                scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
+                scaler.referenceResolution = new Vector2(1920f, 1080f);
+                scaler.matchWidthOrHeight = 0.5f;
+
+                panelObject.transform.SetParent(canvasObject.transform, false);
+
+                ConversationShellPanel panel = panelObject.AddComponent<ConversationShellPanel>();
+                targetCanvasField.SetValue(panel, canvas);
+
+                Vector2 anchor = new Vector2(0.511979163f, 0.826851845f);
+                panel.SetStageState(true, false, false, anchor);
+                panel.SetStageState(true, false, true, anchor);
+                Canvas.ForceUpdateCanvases();
+
+                RectTransform panelRoot = panelRootField.GetValue(panel) as RectTransform;
+                RectTransform modeCard = modeCardField.GetValue(panel) as RectTransform;
+                SegmentedControl segmentedControl = modeSegmentedControlField.GetValue(panel) as SegmentedControl;
+                Assert.NotNull(panelRoot);
+                Assert.NotNull(modeCard);
+                Assert.NotNull(segmentedControl);
+
+                LayoutRebuilder.ForceRebuildLayoutImmediate(panelRoot);
+                LayoutRebuilder.ForceRebuildLayoutImmediate(modeCard);
+                segmentedControl.LayoutSegments();
+                Canvas.ForceUpdateCanvases();
+
+                Vector3[] modeCardCorners = new Vector3[4];
+                modeCard.GetWorldCorners(modeCardCorners);
+                Button[] buttons = segmentedControl.GetComponentsInChildren<Button>(true);
+                Assert.AreEqual(3, buttons.Length, "Expected the detail sidebar to keep the three mode segments.");
+
+                foreach (Button button in buttons)
+                {
+                    RectTransform buttonRect = button.transform as RectTransform;
+                    Assert.NotNull(buttonRect);
+                    Vector3[] buttonCorners = new Vector3[4];
+                    buttonRect.GetWorldCorners(buttonCorners);
+                    Assert.GreaterOrEqual(buttonCorners[0].x, modeCardCorners[0].x - 0.5f, $"{button.name} should not protrude past the mode card's left edge.");
+                    Assert.LessOrEqual(buttonCorners[3].x, modeCardCorners[3].x + 0.5f, $"{button.name} should not protrude past the mode card's right edge.");
+                }
+            }
+            finally
+            {
+                Object.DestroyImmediate(panelObject);
+                Object.DestroyImmediate(canvasObject);
+            }
+        }
+
+        [Test]
+        public void SetStageState_DetailTwoColumnKeepsSidebarWideEnoughToRead()
+        {
+            FieldInfo targetCanvasField = typeof(ConversationShellPanel).GetField(
+                "targetCanvas",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            FieldInfo panelRootField = typeof(ConversationShellPanel).GetField(
+                "panelRoot",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            FieldInfo sidebarSectionField = typeof(ConversationShellPanel).GetField(
+                "sidebarSection",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            FieldInfo contentSectionField = typeof(ConversationShellPanel).GetField(
+                "contentSection",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+
+            Assert.NotNull(targetCanvasField, "Expected ConversationShellPanel.targetCanvas to exist.");
+            Assert.NotNull(panelRootField, "Expected ConversationShellPanel.panelRoot to exist.");
+            Assert.NotNull(sidebarSectionField, "Expected ConversationShellPanel.sidebarSection to exist.");
+            Assert.NotNull(contentSectionField, "Expected ConversationShellPanel.contentSection to exist.");
+
+            GameObject canvasObject = new GameObject(
+                "StageCanvas",
+                typeof(RectTransform),
+                typeof(Canvas),
+                typeof(CanvasScaler),
+                typeof(GraphicRaycaster));
+            GameObject panelObject = new GameObject("ConversationShellPanelDriver", typeof(RectTransform));
+            try
+            {
+                RectTransform canvasRect = canvasObject.GetComponent<RectTransform>();
+                canvasRect.pivot = new Vector2(0.5f, 0.5f);
+                canvasRect.anchorMin = Vector2.zero;
+                canvasRect.anchorMax = Vector2.zero;
+                canvasRect.sizeDelta = new Vector2(1920f, 1080f);
+
+                Canvas canvas = canvasObject.GetComponent<Canvas>();
+                canvas.renderMode = RenderMode.ScreenSpaceOverlay;
+                CanvasScaler scaler = canvasObject.GetComponent<CanvasScaler>();
+                scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
+                scaler.referenceResolution = new Vector2(1920f, 1080f);
+                scaler.matchWidthOrHeight = 0.5f;
+
+                panelObject.transform.SetParent(canvasObject.transform, false);
+
+                ConversationShellPanel panel = panelObject.AddComponent<ConversationShellPanel>();
+                targetCanvasField.SetValue(panel, canvas);
+
+                Vector2 anchor = new Vector2(0.511979163f, 0.826851845f);
+                panel.SetStageState(true, false, false, anchor);
+                panel.SetStageState(true, false, true, anchor);
+                Canvas.ForceUpdateCanvases();
+
+                RectTransform panelRoot = panelRootField.GetValue(panel) as RectTransform;
+                RectTransform sidebarSection = sidebarSectionField.GetValue(panel) as RectTransform;
+                RectTransform contentSection = contentSectionField.GetValue(panel) as RectTransform;
+                Assert.NotNull(panelRoot);
+                Assert.NotNull(sidebarSection);
+                Assert.NotNull(contentSection);
+
+                LayoutRebuilder.ForceRebuildLayoutImmediate(panelRoot);
+
+                Assert.True(sidebarSection.gameObject.activeSelf, "Detail mode should show the sidebar.");
+                Assert.True(contentSection.gameObject.activeSelf, "Two-column detail mode should keep the conversation content visible.");
+                Assert.AreEqual(560f, panelRoot.rect.width, 0.01f, "This regression expects the standard detail dock width.");
+                Assert.GreaterOrEqual(
+                    sidebarSection.rect.width,
+                    176f,
+                    "The detail sidebar should stay wide enough to keep card contents readable instead of collapsing into an unreadable sliver.");
+            }
+            finally
+            {
+                Object.DestroyImmediate(panelObject);
+                Object.DestroyImmediate(canvasObject);
+            }
+        }
+
+        [Test]
+        public void RenderSessionButtons_DetailSidebarKeepsSessionButtonsInsideHistoryCard()
+        {
+            FieldInfo targetCanvasField = typeof(ConversationShellPanel).GetField(
+                "targetCanvas",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            FieldInfo panelRootField = typeof(ConversationShellPanel).GetField(
+                "panelRoot",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            FieldInfo historyCardField = typeof(ConversationShellPanel).GetField(
+                "historyCard",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            FieldInfo recentSessionsField = typeof(ConversationShellPanel).GetField(
+                "recentSessions",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            FieldInfo sessionButtonsField = typeof(ConversationShellPanel).GetField(
+                "sessionButtons",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            MethodInfo renderSessionButtonsMethod = typeof(ConversationShellPanel).GetMethod(
+                "RenderSessionButtons",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+
+            Assert.NotNull(targetCanvasField, "Expected ConversationShellPanel.targetCanvas to exist.");
+            Assert.NotNull(panelRootField, "Expected ConversationShellPanel.panelRoot to exist.");
+            Assert.NotNull(historyCardField, "Expected ConversationShellPanel.historyCard to exist.");
+            Assert.NotNull(recentSessionsField, "Expected ConversationShellPanel.recentSessions to exist.");
+            Assert.NotNull(sessionButtonsField, "Expected ConversationShellPanel.sessionButtons to exist.");
+            Assert.NotNull(renderSessionButtonsMethod, "Expected ConversationShellPanel.RenderSessionButtons to exist.");
+
+            GameObject canvasObject = new GameObject(
+                "StageCanvas",
+                typeof(RectTransform),
+                typeof(Canvas),
+                typeof(CanvasScaler),
+                typeof(GraphicRaycaster));
+            GameObject panelObject = new GameObject("ConversationShellPanelDriver", typeof(RectTransform));
+            try
+            {
+                RectTransform canvasRect = canvasObject.GetComponent<RectTransform>();
+                canvasRect.pivot = new Vector2(0.5f, 0.5f);
+                canvasRect.anchorMin = Vector2.zero;
+                canvasRect.anchorMax = Vector2.zero;
+                canvasRect.sizeDelta = new Vector2(1920f, 1080f);
+
+                Canvas canvas = canvasObject.GetComponent<Canvas>();
+                canvas.renderMode = RenderMode.ScreenSpaceOverlay;
+                CanvasScaler scaler = canvasObject.GetComponent<CanvasScaler>();
+                scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
+                scaler.referenceResolution = new Vector2(1920f, 1080f);
+                scaler.matchWidthOrHeight = 0.5f;
+
+                panelObject.transform.SetParent(canvasObject.transform, false);
+
+                ConversationShellPanel panel = panelObject.AddComponent<ConversationShellPanel>();
+                targetCanvasField.SetValue(panel, canvas);
+
+                Vector2 anchor = new Vector2(0.511979163f, 0.826851845f);
+                panel.SetStageState(true, false, false, anchor);
+                panel.SetStageState(true, false, true, anchor);
+
+                recentSessionsField.SetValue(
+                    panel,
+                    new[]
+                    {
+                        new ConversationSessionSummary
+                        {
+                            thread_id = "thread-alpha",
+                            mode = SessionModes.Companion,
+                            display_title = "和爱莉聊今日安排"
+                        },
+                        new ConversationSessionSummary
+                        {
+                            thread_id = "thread-beta",
+                            mode = SessionModes.Coding,
+                            display_title = "修复详情侧栏越界"
+                        }
+                    });
+
+                renderSessionButtonsMethod.Invoke(panel, null);
+                Canvas.ForceUpdateCanvases();
+
+                RectTransform panelRoot = panelRootField.GetValue(panel) as RectTransform;
+                RectTransform historyCard = historyCardField.GetValue(panel) as RectTransform;
+                IList sessionButtons = sessionButtonsField.GetValue(panel) as IList;
+                Assert.NotNull(panelRoot);
+                Assert.NotNull(historyCard);
+                Assert.NotNull(sessionButtons);
+                Assert.GreaterOrEqual(sessionButtons.Count, 2, "Expected fake recent sessions to render at least two sidebar buttons.");
+
+                LayoutRebuilder.ForceRebuildLayoutImmediate(panelRoot);
+                LayoutRebuilder.ForceRebuildLayoutImmediate(historyCard);
+
+                Vector3[] historyCardCorners = new Vector3[4];
+                historyCard.GetWorldCorners(historyCardCorners);
+
+                foreach (Button button in sessionButtons)
+                {
+                    Assert.NotNull(button);
+                    RectTransform buttonRect = button.transform as RectTransform;
+                    Assert.NotNull(buttonRect);
+                    Vector3[] buttonCorners = new Vector3[4];
+                    buttonRect.GetWorldCorners(buttonCorners);
+                    Assert.GreaterOrEqual(buttonCorners[0].x, historyCardCorners[0].x - 0.5f, $"{button.name} should not protrude past the history card's left edge.");
+                    Assert.LessOrEqual(buttonCorners[3].x, historyCardCorners[3].x + 0.5f, $"{button.name} should not protrude past the history card's right edge.");
+                }
             }
             finally
             {
@@ -895,7 +1435,7 @@ namespace DesktopAI.Tests.Editor
                 RectTransform panelRoot = panelRootField.GetValue(panel) as RectTransform;
                 Assert.NotNull(panelRoot);
                 Assert.AreEqual(panelRoot.anchorMin, panelRoot.anchorMax, "Direct show should keep the shell docked to one stage anchor.");
-                Assert.LessOrEqual(panelRoot.sizeDelta.x, 320f, "Direct show should not stretch into the character model area.");
+                Assert.AreEqual(440f, panelRoot.sizeDelta.x, 0.01f, "Direct show should reopen with the enlarged compact dock width instead of the tiny fallback panel.");
             }
             finally
             {
@@ -963,7 +1503,69 @@ namespace DesktopAI.Tests.Editor
                 Canvas.ForceUpdateCanvases();
 
                 Assert.AreEqual(panelRoot.anchorMin, panelRoot.anchorMax);
-                Assert.LessOrEqual(panelRoot.sizeDelta.x, 320f);
+                Assert.AreEqual(560f, panelRoot.sizeDelta.x, 0.01f);
+            }
+            finally
+            {
+                Object.DestroyImmediate(panelObject);
+                Object.DestroyImmediate(canvasObject);
+            }
+        }
+
+        [Test]
+        public void SetVisible_ReopenKeepsComposerInputHeightStable()
+        {
+            FieldInfo targetCanvasField = typeof(ConversationShellPanel).GetField(
+                "targetCanvas",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            FieldInfo inputFieldField = typeof(ConversationShellPanel).GetField(
+                "inputField",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            FieldInfo composerCardField = typeof(ConversationShellPanel).GetField(
+                "composerCard",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+
+            Assert.NotNull(targetCanvasField, "Expected ConversationShellPanel.targetCanvas to exist.");
+            Assert.NotNull(inputFieldField, "Expected ConversationShellPanel.inputField to exist.");
+            Assert.NotNull(composerCardField, "Expected ConversationShellPanel.composerCard to exist.");
+
+            GameObject canvasObject = new GameObject(
+                "StageCanvas",
+                typeof(RectTransform),
+                typeof(Canvas),
+                typeof(CanvasScaler),
+                typeof(GraphicRaycaster));
+            GameObject panelObject = new GameObject("ConversationShellPanelDriver", typeof(RectTransform));
+            try
+            {
+                RectTransform canvasRect = canvasObject.GetComponent<RectTransform>();
+                canvasRect.pivot = new Vector2(0.5f, 0.5f);
+                canvasRect.sizeDelta = new Vector2(1110f, 948f);
+
+                Canvas canvas = canvasObject.GetComponent<Canvas>();
+                canvas.renderMode = RenderMode.ScreenSpaceOverlay;
+                panelObject.transform.SetParent(canvasObject.transform, false);
+
+                ConversationShellPanel panel = panelObject.AddComponent<ConversationShellPanel>();
+                targetCanvasField.SetValue(panel, canvas);
+
+                panel.SetStageState(true, false, false, new Vector2(0.76f, 0.52f));
+                panel.SetStageState(false, false, false, new Vector2(0.76f, 0.52f));
+                panel.SetStageState(true, false, false, new Vector2(0.76f, 0.52f));
+                Canvas.ForceUpdateCanvases();
+
+                TMP_InputField inputField = inputFieldField.GetValue(panel) as TMP_InputField;
+                RectTransform composerCard = composerCardField.GetValue(panel) as RectTransform;
+                Assert.NotNull(inputField);
+                Assert.NotNull(composerCard);
+
+                LayoutElement inputLayout = inputField.GetComponent<LayoutElement>();
+                RectTransform inputRect = inputField.GetComponent<RectTransform>();
+                Assert.NotNull(inputLayout);
+                Assert.NotNull(inputRect);
+                Assert.AreEqual(44f, inputLayout.minHeight, 0.01f);
+                Assert.GreaterOrEqual(inputRect.rect.height, 44f, "Reopening the dock should not collapse the input into a thin strip.");
+                Assert.LessOrEqual(inputRect.rect.width, composerCard.rect.width + 0.01f);
             }
             finally
             {

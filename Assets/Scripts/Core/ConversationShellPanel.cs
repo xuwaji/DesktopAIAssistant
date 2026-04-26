@@ -41,17 +41,20 @@ namespace DesktopAI
         private const int SidebarSessionTitleMaxCharacters = 18;
         private const float UiFontScale = 0.88f;
         private const float UiHeightScale = 0.86f;
-        private const float StageDockSideGap = 260f;
+        private const float StageDockSideGap = 300f;
         private const float StageDockEdgeMargin = 16f;
-        private const float StageDockCompactWidth = 276f;
-        private const float StageDockCompactHeight = 500f;
-        private const float StageDockCompactMinWidth = 252f;
-        private const float StageDockCompactMinHeight = 360f;
-        private const float StageDockDetailWidth = 320f;
-        private const float StageDockDetailHeight = 500f;
-        private const float StageDockDetailMinWidth = 272f;
-        private const float StageDockDetailMinHeight = 360f;
-        private const float StageDockDetailTwoColumnMinWidth = 420f;
+        private const float StageDockCompactWidth = 440f;
+        private const float StageDockCompactHeight = 820f;
+        private const float StageDockCompactMinWidth = 360f;
+        private const float StageDockCompactMinHeight = 620f;
+        private const float StageDockDetailWidth = 560f;
+        private const float StageDockDetailHeight = 900f;
+        private const float StageDockDetailMinWidth = 440f;
+        private const float StageDockDetailMinHeight = 680f;
+        private const float StageDockDetailTwoColumnMinWidth = 540f;
+        private const float StageDockDetailSidebarWidthFraction = 0.34f;
+        private const float StageDockDetailSidebarMinWidth = 176f;
+        private const float StageDockDetailSidebarMaxWidth = 196f;
         private const float StageDockCompactWidthFractionLimit = 0.28f;
         private const float StageDockDetailWidthFractionLimit = 0.30f;
         private const float StageDockHeightFractionLimit = 0.80f;
@@ -68,6 +71,11 @@ namespace DesktopAI
         private static readonly Color GlassButtonSelectedColor = new Color(0.96f, 0.79f, 0.69f, 0.72f);
         private static readonly Color GlassButtonSelectedHoverColor = new Color(0.98f, 0.83f, 0.72f, 0.8f);
         private static readonly Color GlassBadgeColor = new Color(1f, 0.95f, 0.9f, 0.16f);
+        private static readonly Color GlassButtonTextColor = new Color(0.34f, 0.24f, 0.22f, 0.98f);
+        private static readonly Color GlassButtonMutedTextColor = new Color(0.42f, 0.31f, 0.28f, 0.88f);
+        private static readonly Color GlassButtonSelectedTextColor = new Color(0.18f, 0.12f, 0.09f, 1f);
+        private static readonly Color GlassButtonSelectedIndicatorColor = new Color(0.22f, 0.14f, 0.1f, 1f);
+        private static readonly Color GlassButtonDisabledTextColor = new Color(0.44f, 0.35f, 0.32f, 0.62f);
         private static readonly Color TextPrimaryColor = new Color(0.98f, 0.97f, 0.95f, 1f);
         private static readonly Color TextSecondaryColor = new Color(0.95f, 0.93f, 0.9f, 0.82f);
         private static readonly Color ConversationSurfaceColor = new Color(1f, 1f, 1f, 0.58f);
@@ -207,7 +215,7 @@ namespace DesktopAI
                 ApplyStageGeometry();
                 if (panelRoot != null)
                 {
-                    RequestPanelLayoutRebuild();
+                    RequestPanelLayoutRebuild(immediate: true);
                 }
             }
 
@@ -239,7 +247,7 @@ namespace DesktopAI
             ApplyStageGeometry();
             if (layoutStateChanged && panelRoot != null)
             {
-                RequestPanelLayoutRebuild();
+                RequestPanelLayoutRebuild(immediate: visible);
             }
 
             if (layoutStateChanged || anchorChanged)
@@ -274,7 +282,7 @@ namespace DesktopAI
             ApplyStageGeometry();
             if (panelRoot != null)
             {
-                RequestPanelLayoutRebuild();
+                RequestPanelLayoutRebuild(immediate: true);
             }
 
             inlineFocusCardKey = resolvedCardKey;
@@ -659,7 +667,10 @@ namespace DesktopAI
             }
             else
             {
-                SetFixedWidth(sidebarSection, 150f);
+                float availablePanelWidth = Mathf.Max(
+                    240f,
+                    panelSize.x - (layout != null ? layout.padding.left + layout.padding.right : 24f));
+                SetFixedWidth(sidebarSection, ResolveStageDockDetailSidebarWidth(availablePanelWidth));
                 SetMinimumWidth(contentSection, 236f);
             }
 
@@ -1140,7 +1151,7 @@ namespace DesktopAI
             CreateLabel(composerCard, "输入与操作", 18f, FontStyles.Bold);
             inputField = CreateInputField(composerCard, "和爱莉聊聊，或说“打开历史 / 切到编程模式”");
 
-            RectTransform buttonRow = CreateGridButtonRow(composerCard, "InputButtons", 3, 116f, 38f, 1);
+            RectTransform buttonRow = CreateGridButtonRow(composerCard, "InputButtons", 3, 132f, 42f, 1);
             composerButtonGrid = buttonRow.GetComponent<GridLayoutGroup>();
             recordButton = CreateActionButton(buttonRow, "开始录音", async () => await controller.ToggleRecordingFromShellAsync());
             // faSongJieMian: 发送按钮界面包装类，隐藏 Button/TextMeshProUGUI 等难懂类型细节。
@@ -1152,7 +1163,7 @@ namespace DesktopAI
                 new Color(1f, 0.78f, 0.87f, 0.24f),
                 new Color(1f, 0.82f, 0.9f, 0.34f),
                 new Color(1f, 0.7f, 0.84f, 0.46f),
-                TextPrimaryColor,
+                GlassButtonTextColor,
                 ShellStrokeColor,
                 async () =>
             {
@@ -1346,7 +1357,7 @@ namespace DesktopAI
                 button.colors = colors;
                 if (label != null)
                 {
-                    label.color = selected ? new Color(0.16f, 0.12f, 0.1f, 1f) : TextPrimaryColor;
+                    label.color = selected ? GlassButtonSelectedTextColor : GlassButtonTextColor;
                 }
             }
 
@@ -1391,15 +1402,15 @@ namespace DesktopAI
                 if (label != null)
                 {
                     label.color = selected
-                        ? new Color(0.18f, 0.12f, 0.09f, 1f)
-                        : TextPrimaryColor;
+                        ? GlassButtonSelectedTextColor
+                        : GlassButtonTextColor;
                 }
 
                 if (checkmark != null)
                 {
                     checkmark.color = selected
-                        ? new Color(0.22f, 0.14f, 0.1f, 1f)
-                        : TextSecondaryColor;
+                        ? GlassButtonSelectedIndicatorColor
+                        : GlassButtonMutedTextColor;
                 }
             }
 
@@ -1795,7 +1806,7 @@ namespace DesktopAI
             label.alignment = TextAlignmentOptions.Center;
             label.fontSize = 12f;
             label.fontStyle = FontStyles.Bold;
-            label.color = TextPrimaryColor;
+            label.color = GlassButtonTextColor;
             label.raycastTarget = false;
             label.text = "A";
             ApplyConfiguredFontToLabel(label);
@@ -1818,7 +1829,7 @@ namespace DesktopAI
             TextMeshProUGUI label = root.GetComponent<TextMeshProUGUI>();
             label.text = text;
             label.fontSize = 14f;
-            label.color = TextPrimaryColor;
+            label.color = GlassButtonTextColor;
             label.alignment = TextAlignmentOptions.MidlineLeft;
             label.enableWordWrapping = false;
             label.overflowMode = TextOverflowModes.Ellipsis;
@@ -1843,7 +1854,7 @@ namespace DesktopAI
             TextMeshProUGUI label = root.GetComponent<TextMeshProUGUI>();
             label.text = "▾";
             label.fontSize = 18f;
-            label.color = TextSecondaryColor;
+            label.color = GlassButtonMutedTextColor;
             label.alignment = TextAlignmentOptions.Center;
             label.enableWordWrapping = false;
             label.raycastTarget = false;
@@ -1953,7 +1964,7 @@ namespace DesktopAI
             label.enableAutoSizing = false;
             label.enableWordWrapping = false;
             label.overflowMode = TextOverflowModes.Ellipsis;
-            label.color = TextPrimaryColor;
+            label.color = GlassButtonTextColor;
             label.raycastTarget = false;
             ApplyConfiguredFontToLabel(label);
             return button;
@@ -1999,8 +2010,8 @@ namespace DesktopAI
             {
                 label.text = text;
                 label.color = interactive
-                    ? (selected ? new Color(0.18f, 0.12f, 0.09f, 1f) : TextPrimaryColor)
-                    : new Color(TextSecondaryColor.r, TextSecondaryColor.g, TextSecondaryColor.b, 0.68f);
+                    ? (selected ? GlassButtonSelectedTextColor : GlassButtonTextColor)
+                    : GlassButtonDisabledTextColor;
             }
         }
 
@@ -2332,7 +2343,7 @@ namespace DesktopAI
             }
         }
 
-        private void RequestPanelLayoutRebuild()
+        private void RequestPanelLayoutRebuild(bool immediate = false)
         {
             if (panelRoot == null)
             {
@@ -2340,6 +2351,31 @@ namespace DesktopAI
             }
 
             LayoutRebuilder.MarkLayoutForRebuild(panelRoot);
+            if (!immediate)
+            {
+                return;
+            }
+
+            Canvas.ForceUpdateCanvases();
+            ApplyResponsiveLayout();
+            LayoutRebuilder.ForceRebuildLayoutImmediate(panelRoot);
+
+            if (contentSection != null)
+            {
+                LayoutRebuilder.ForceRebuildLayoutImmediate(contentSection);
+            }
+
+            if (composerCard != null)
+            {
+                LayoutRebuilder.ForceRebuildLayoutImmediate(composerCard);
+            }
+
+            if (inputField != null && inputField.transform is RectTransform inputRect)
+            {
+                LayoutRebuilder.ForceRebuildLayoutImmediate(inputRect);
+            }
+
+            Canvas.ForceUpdateCanvases();
         }
 
         private IEnumerable<CodeEditorOptionData> GetAvailableCodeEditorOptions()
@@ -2427,7 +2463,7 @@ namespace DesktopAI
             label.alignment = TextAlignmentOptions.Center;
             label.fontSize = 10f;
             label.fontStyle = FontStyles.Bold;
-            label.color = TextPrimaryColor;
+            label.color = GlassButtonTextColor;
             label.raycastTarget = false;
             label.text = text;
             return label;
@@ -2449,7 +2485,7 @@ namespace DesktopAI
             TextMeshProUGUI label = root.GetComponent<TextMeshProUGUI>();
             label.text = text;
             label.fontSize = 14f;
-            label.color = TextPrimaryColor;
+            label.color = GlassButtonTextColor;
             label.alignment = TextAlignmentOptions.MidlineLeft;
             label.enableWordWrapping = false;
             label.overflowMode = TextOverflowModes.Ellipsis;
@@ -2474,7 +2510,7 @@ namespace DesktopAI
             label.text = "✓";
             label.fontSize = 14f;
             label.fontStyle = FontStyles.Normal;
-            label.color = TextSecondaryColor;
+            label.color = GlassButtonMutedTextColor;
             label.alignment = TextAlignmentOptions.Center;
             label.enableWordWrapping = false;
             label.raycastTarget = false;
@@ -2887,6 +2923,7 @@ namespace DesktopAI
             conversationScrollRect.scrollSensitivity = 24f;
             conversationScrollRect.verticalNormalizedPosition = 0f;
             conversationScrollRect.onValueChanged.AddListener(HandleConversationScrollChanged);
+            conversationText = label;
 
             return label;
         }
@@ -3204,7 +3241,7 @@ namespace DesktopAI
             float sidebarWidth = stageDockEnabled
                 ? (singleColumnStageLayout
                     ? (singleColumnDetailSidebarLayout ? availablePanelWidth : 0f)
-                    : Mathf.Clamp(Mathf.Floor(availablePanelWidth * 0.34f), 132f, 150f))
+                    : ResolveStageDockDetailSidebarWidth(availablePanelWidth))
                 : Mathf.Clamp(availablePanelWidth * 0.285f, 228f, 320f);
             float contentWidth = Mathf.Max(
                 0f,
@@ -3233,7 +3270,7 @@ namespace DesktopAI
             if (overlap > 0.5f)
             {
                 float resolvedSidebarWidth = stageDockEnabled
-                    ? Mathf.Max(132f, sidebarWidth - overlap - 6f)
+                    ? Mathf.Max(StageDockDetailSidebarMinWidth, sidebarWidth - overlap - 6f)
                     : Mathf.Max(220f, sidebarWidth - overlap - 6f);
                 changed |= SetFixedWidth(sidebarSection, resolvedSidebarWidth);
                 float resolvedContentWidth = Mathf.Max(
@@ -3254,10 +3291,10 @@ namespace DesktopAI
                 composerButtonGrid,
                 composerCard,
                 singleColumnStageLayout ? 2 : 3,
-                38f,
-                88f,
-                152f,
-                singleColumnStageLayout ? GetChildInnerWidthWithinParent(composerCard, contentSection) : -1f);
+                42f,
+                108f,
+                196f,
+                stageDockEnabled ? GetChildInnerWidthWithinParent(composerCard, contentSection) : -1f);
 
             changed |= ApplyResponsiveHeights();
 
@@ -3295,6 +3332,15 @@ namespace DesktopAI
             layout.childForceExpandWidth = childForceExpandWidth;
             layout.padding = padding;
             return changed;
+        }
+
+        private static float ResolveStageDockDetailSidebarWidth(float availablePanelWidth)
+        {
+            float desiredWidth = Mathf.Floor(availablePanelWidth * StageDockDetailSidebarWidthFraction);
+            return Mathf.Clamp(
+                desiredWidth,
+                StageDockDetailSidebarMinWidth,
+                StageDockDetailSidebarMaxWidth);
         }
 
         private bool ApplyResponsiveHeights()
@@ -3749,6 +3795,7 @@ namespace DesktopAI
         private static Button CreateSessionButton(Transform parent, string text)
         {
             Button button = CreateSimpleButton(parent, text, 180f, 48f);
+            SetMinimumWidth(button.transform as RectTransform, 0f);
             TextMeshProUGUI label = button.GetComponentInChildren<TextMeshProUGUI>();
             if (label != null)
             {
@@ -3814,7 +3861,7 @@ namespace DesktopAI
             label.alignment = TextAlignmentOptions.Center;
             label.fontSize = 14f;
             label.enableAutoSizing = false;
-            label.color = TextPrimaryColor;
+            label.color = GlassButtonTextColor;
             label.fontStyle = FontStyles.Normal;
             label.enableWordWrapping = false;
             label.overflowMode = TextOverflowModes.Ellipsis;

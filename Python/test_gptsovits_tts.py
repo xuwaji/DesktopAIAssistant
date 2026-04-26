@@ -1320,6 +1320,47 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(frame_rms(samples, 12, 320), 0.16)
         self.assertGreater(max(abs(sample) for sample in samples[12:320]), 1200)
 
+    async def test_normalize_wav_headroom_trims_loud_start_buzz_after_short_blank(self) -> None:
+        sample_rate = 32000
+        leading_blank = [0 for _ in range(1600)]
+        leading_buzz = [
+            int(round(18000 * math.sin(2.0 * math.pi * 9800.0 * index / sample_rate)))
+            for index in range(960)
+        ]
+        strong_speech = [
+            int(round(9000 * math.sin(2.0 * math.pi * 320.0 * index / sample_rate)))
+            for index in range(1600)
+        ]
+        wav_bytes = make_wav(leading_blank + leading_buzz + strong_speech, sample_rate)
+
+        normalized = _normalize_wav_headroom(wav_bytes, "wav")
+
+        samples = wav_samples(normalized)
+        speech_start = len(leading_blank) + len(leading_buzz)
+        self.assertLess(frame_rms(samples, 0, speech_start), 0.0065)
+        self.assertLess(max(abs(sample) for sample in samples[0:speech_start]), 420)
+        self.assertGreater(frame_rms(samples, speech_start, speech_start + 640), 0.13)
+
+    async def test_normalize_wav_headroom_trims_immediate_loud_start_buzz(self) -> None:
+        sample_rate = 32000
+        leading_buzz = [
+            int(round(18000 * math.sin(2.0 * math.pi * 9800.0 * index / sample_rate)))
+            for index in range(960)
+        ]
+        strong_speech = [
+            int(round(9000 * math.sin(2.0 * math.pi * 320.0 * index / sample_rate)))
+            for index in range(1600)
+        ]
+        wav_bytes = make_wav(leading_buzz + strong_speech, sample_rate)
+
+        normalized = _normalize_wav_headroom(wav_bytes, "wav")
+
+        samples = wav_samples(normalized)
+        speech_start = len(leading_buzz)
+        self.assertLess(frame_rms(samples, 0, speech_start), 0.0065)
+        self.assertLess(max(abs(sample) for sample in samples[0:speech_start]), 420)
+        self.assertGreater(frame_rms(samples, speech_start, speech_start + 640), 0.13)
+
     async def test_synthesize_json_wav_preserves_low_energy_voiced_bridge(self) -> None:
         service = self._build_service("/soft_bridge_json_wav")
 
