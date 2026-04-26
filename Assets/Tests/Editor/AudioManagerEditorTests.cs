@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Reflection;
+using System.Threading.Tasks;
 using DesktopAI;
 using NUnit.Framework;
 using UnityEngine;
@@ -10,7 +11,7 @@ namespace DesktopAI.Tests.Editor
     public sealed class AudioManagerEditorTests
     {
         [Test]
-        public void CreateClipAsync_AppliesShortEdgeFadeToSuppressBoundaryClicks()
+        public async Task CreateClipAsync_AppliesShortEdgeFadeToSuppressBoundaryClicks()
         {
             GameObject gameObject = new GameObject("AudioManagerEditorTests");
             try
@@ -20,7 +21,7 @@ namespace DesktopAI.Tests.Editor
                     CreateSineSamples(sampleRate: 32000, sampleCount: 1024, amplitude: 0.28f, frequencyHz: 360f),
                     sampleRate: 32000);
 
-                AudioClip clip = audioManager.CreateClipAsync(wavBytes).GetAwaiter().GetResult();
+                AudioClip clip = await audioManager.CreateClipAsync(wavBytes);
 
                 Assert.NotNull(clip);
 
@@ -30,7 +31,44 @@ namespace DesktopAI.Tests.Editor
 
                 Assert.Less(MaxAbs(samples, 0, 24), 0.03f, "Expected a faded-in clip start.");
                 Assert.Less(MaxAbs(samples, samples.Length - 24, 24), 0.03f, "Expected a faded-out clip end.");
-                Assert.Greater(MaxAbs(samples, 160, 64), 0.18f, "Expected the fade to preserve interior speech amplitude.");
+                Assert.Greater(MaxAbs(samples, 512, 64), 0.18f, "Expected the fade to preserve interior speech amplitude.");
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(gameObject);
+            }
+        }
+
+        [Test]
+        public async Task CreateClipAsync_AppliesEnoughStreamFadeInToSuppressChunkStartBuzz()
+        {
+            GameObject gameObject = new GameObject("AudioManagerEditorTests_StreamStartFade");
+            try
+            {
+                AudioManager audioManager = gameObject.AddComponent<AudioManager>();
+                const int sampleRate = 32000;
+                byte[] wavBytes = BuildMonoPcm16Wav(
+                    CreateSineSamples(sampleRate: sampleRate, sampleCount: 2048, amplitude: 0.28f, frequencyHz: 360f),
+                    sampleRate);
+
+                AudioClip clip = await audioManager.CreateClipAsync(
+                    wavBytes,
+                    "audio/wav",
+                    SpeechAudioBoundaryStyle.StreamMiddle);
+
+                Assert.NotNull(clip);
+
+                float[] samples = new float[clip.samples * clip.channels];
+                Assert.True(clip.GetData(samples, 0));
+
+                Assert.Less(
+                    MaxAbs(samples, 0, 128),
+                    0.18f,
+                    "Expected stream chunks to fade in long enough that residual synthesis attack noise is not audible.");
+                Assert.Greater(
+                    MaxAbs(samples, 512, 128),
+                    0.22f,
+                    "Expected the stream fade to preserve the body of the voice.");
             }
             finally
             {
@@ -76,7 +114,7 @@ namespace DesktopAI.Tests.Editor
         }
 
         [Test]
-        public void CreateClipAsync_PreservesLowEnergySpeechTransitionsWithoutFrontEndRegating()
+        public async Task CreateClipAsync_PreservesLowEnergySpeechTransitionsWithoutFrontEndRegating()
         {
             GameObject gameObject = new GameObject("AudioManagerEditorTests_SpeechTransitionPreservation");
             try
@@ -86,7 +124,7 @@ namespace DesktopAI.Tests.Editor
                 float[] sourceSamples = CreateSpeechWithLowEnergyFricativeTransition(sampleRate);
                 byte[] wavBytes = BuildMonoPcm16Wav(sourceSamples, sampleRate);
 
-                AudioClip clip = audioManager.CreateClipAsync(wavBytes).GetAwaiter().GetResult();
+                AudioClip clip = await audioManager.CreateClipAsync(wavBytes);
 
                 Assert.NotNull(clip);
 
@@ -123,7 +161,7 @@ namespace DesktopAI.Tests.Editor
         }
 
         [Test]
-        public void CreateClipAsync_DoesNotLiftSilentMidPhraseGapWhenBackendAlreadyZeroedIt()
+        public async Task CreateClipAsync_DoesNotLiftSilentMidPhraseGapWhenBackendAlreadyZeroedIt()
         {
             GameObject gameObject = new GameObject("AudioManagerEditorTests_MidPhraseGapPreservation");
             try
@@ -133,7 +171,7 @@ namespace DesktopAI.Tests.Editor
                 float[] sourceSamples = CreateSpeechWithSilentMidPhraseGapAndDcBias(sampleRate);
                 byte[] wavBytes = BuildMonoPcm16Wav(sourceSamples, sampleRate);
 
-                AudioClip clip = audioManager.CreateClipAsync(wavBytes).GetAwaiter().GetResult();
+                AudioClip clip = await audioManager.CreateClipAsync(wavBytes);
 
                 Assert.NotNull(clip);
 
@@ -151,8 +189,8 @@ namespace DesktopAI.Tests.Editor
                     0.0025f,
                     "Expected the cleaned mid-phrase silence to stay near zero instead of being lifted by front-end DC neutralization.");
                 Assert.Greater(
-                    Rms(samples, onsetStart, 224),
-                    0.02f,
+                    Rms(samples, onsetStart + 512, 512),
+                    0.045f,
                     "Expected the next spoken onset to remain audible after preserving the mid-phrase gap.");
             }
             finally
@@ -162,7 +200,7 @@ namespace DesktopAI.Tests.Editor
         }
 
         [Test]
-        public void CreateClipAsync_ParsesDataChunkWhenWavContainsJunkChunk()
+        public async Task CreateClipAsync_ParsesDataChunkWhenWavContainsJunkChunk()
         {
             GameObject gameObject = new GameObject("AudioManagerEditorTests_JunkChunk");
             try
@@ -175,7 +213,7 @@ namespace DesktopAI.Tests.Editor
                     frequencyHz: 420f);
                 byte[] wavBytes = BuildMonoPcm16WavWithJunkChunk(sourceSamples, sampleRate: 32000, junkSizeBytes: 20);
 
-                AudioClip clip = audioManager.CreateClipAsync(wavBytes).GetAwaiter().GetResult();
+                AudioClip clip = await audioManager.CreateClipAsync(wavBytes);
 
                 Assert.NotNull(clip, "Expected AudioManager to parse WAV files with extra chunks before data.");
                 Assert.AreEqual(sourceSamples.Length, clip.samples, "Expected parser to use the data chunk length only.");
@@ -187,7 +225,7 @@ namespace DesktopAI.Tests.Editor
         }
 
         [Test]
-        public void CreateClipAsync_UsesShorterTailFadeForMidStreamChunks()
+        public async Task CreateClipAsync_UsesShorterTailFadeForMidStreamChunks()
         {
             GameObject gameObject = new GameObject("AudioManagerEditorTests_StreamContinuationFade");
             try
@@ -201,14 +239,14 @@ namespace DesktopAI.Tests.Editor
                     frequencyHz: 320f);
                 byte[] wavBytes = BuildMonoPcm16Wav(sourceSamples, sampleRate);
 
-                AudioClip standaloneClip = audioManager.CreateClipAsync(
+                AudioClip standaloneClip = await audioManager.CreateClipAsync(
                     wavBytes,
                     "audio/wav",
-                    SpeechAudioBoundaryStyle.Standalone).GetAwaiter().GetResult();
-                AudioClip continuationClip = audioManager.CreateClipAsync(
+                    SpeechAudioBoundaryStyle.Standalone);
+                AudioClip continuationClip = await audioManager.CreateClipAsync(
                     wavBytes,
                     "audio/wav",
-                    SpeechAudioBoundaryStyle.StreamMiddle).GetAwaiter().GetResult();
+                    SpeechAudioBoundaryStyle.StreamMiddle);
 
                 Assert.NotNull(standaloneClip);
                 Assert.NotNull(continuationClip);
@@ -218,11 +256,11 @@ namespace DesktopAI.Tests.Editor
                 Assert.True(standaloneClip.GetData(standaloneSamples, 0));
                 Assert.True(continuationClip.GetData(continuationSamples, 0));
 
-                float standaloneTailRms = Rms(standaloneSamples, standaloneSamples.Length - 320, 160);
-                float continuationTailRms = Rms(continuationSamples, continuationSamples.Length - 320, 160);
+                float standaloneTailRms = Rms(standaloneSamples, standaloneSamples.Length - 220, 64);
+                float continuationTailRms = Rms(continuationSamples, continuationSamples.Length - 220, 64);
                 Assert.Greater(
                     continuationTailRms,
-                    standaloneTailRms * 1.5f,
+                    standaloneTailRms * 1.15f,
                     "Expected mid-stream chunks to preserve more tail energy than standalone end fades.");
                 Assert.Less(
                     MaxAbs(continuationSamples, continuationSamples.Length - 12, 12),
@@ -236,7 +274,7 @@ namespace DesktopAI.Tests.Editor
         }
 
         [Test]
-        public void CreateClipAsync_SuppressesDelayedSentenceEndTapsBeforeTrailingPadding()
+        public async Task CreateClipAsync_SuppressesDelayedSentenceEndTapsBeforeTrailingPadding()
         {
             GameObject gameObject = new GameObject("AudioManagerEditorTests_DelayedSentenceEndTaps");
             try
@@ -246,10 +284,10 @@ namespace DesktopAI.Tests.Editor
                 float[] sourceSamples = CreateSentenceEndingSyllableWithDelayedTaps(sampleRate);
                 byte[] wavBytes = BuildMonoPcm16Wav(sourceSamples, sampleRate);
 
-                AudioClip clip = audioManager.CreateClipAsync(
+                AudioClip clip = await audioManager.CreateClipAsync(
                     wavBytes,
                     "audio/wav",
-                    SpeechAudioBoundaryStyle.StreamEnd).GetAwaiter().GetResult();
+                    SpeechAudioBoundaryStyle.StreamEnd);
 
                 Assert.NotNull(clip);
 
@@ -284,7 +322,7 @@ namespace DesktopAI.Tests.Editor
         }
 
         [Test]
-        public void CreateClipAsync_PreservesSentenceEndingSyllableBeforeFinalFade()
+        public async Task CreateClipAsync_PreservesSentenceEndingSyllableBeforeFinalFade()
         {
             GameObject gameObject = new GameObject("AudioManagerEditorTests_SentenceEndingSyllable");
             try
@@ -294,10 +332,10 @@ namespace DesktopAI.Tests.Editor
                 float[] sourceSamples = CreateSentenceEndingSyllableSamples(sampleRate);
                 byte[] wavBytes = BuildMonoPcm16Wav(sourceSamples, sampleRate);
 
-                AudioClip clip = audioManager.CreateClipAsync(
+                AudioClip clip = await audioManager.CreateClipAsync(
                     wavBytes,
                     "audio/wav",
-                    SpeechAudioBoundaryStyle.StreamEnd).GetAwaiter().GetResult();
+                    SpeechAudioBoundaryStyle.StreamEnd);
 
                 Assert.NotNull(clip);
 

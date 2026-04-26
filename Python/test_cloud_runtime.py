@@ -150,23 +150,25 @@ class GptSoVitsRuntimeServiceTests(unittest.TestCase):
             self.assertEqual(payload["speed"], 1.0)
             self.assertEqual(payload["top_k"], 15)
 
-    def test_split_text_for_streaming_packs_adjacent_sentences_until_max_length(self) -> None:
+    def test_split_text_for_streaming_preserves_sentence_breaks_until_max_length(self) -> None:
         text = (
             "第一句先出来。第二句也要保留！"
             "第三句比较长，需要继续补充很多很多的细节，来模拟一整段回复超过流式上限时的情况。"
-            "为了避免每句话都重启一次合成，我们希望前面几个短句先并到一起，"
+            "为了避免标点符号被合成为电噪，我们希望每个句末标点只做断句，"
             "真正超过上限之后再往后拆。"
             "这里再追加一段补充说明，让这一整段文本稳定超过流式上限，"
-            "这样测试才能覆盖到先合并再拆分的行为。"
+            "这样测试才能覆盖到按句断开后继续按长度拆分的行为。"
         )
 
         segments = split_text_for_streaming(text)
 
-        self.assertGreaterEqual(len(segments), 2)
-        self.assertTrue(segments[0].startswith("第一句先出来。第二句也要保留！"))
-        self.assertIn("第三句比较长", segments[0])
+        self.assertGreaterEqual(len(segments), 5)
+        self.assertEqual(segments[0], "第一句先出来。")
+        self.assertEqual(segments[1], "第二句也要保留！")
+        self.assertTrue(segments[2].startswith("第三句比较长"))
         self.assertEqual(sum(len(segment) for segment in segments), len(text))
         self.assertTrue(all(segment.strip() for segment in segments))
+        self.assertTrue(all(len(segment) <= 140 for segment in segments))
 
     def test_split_text_for_streaming_avoids_comma_breaks_within_single_sentence(self) -> None:
         text = (
@@ -183,15 +185,29 @@ class GptSoVitsRuntimeServiceTests(unittest.TestCase):
             "Expected a single sentence with commas to stay in one stream segment so playback does not restart at each comma.",
         )
 
-    def test_split_text_for_streaming_keeps_short_adjacent_sentences_in_one_chunk(self) -> None:
-        text = "第一句先说完。第二句紧接着继续，不要在中间重新起一个带电噪的音频块。"
+    def test_split_text_for_streaming_keeps_sentence_end_breaks_for_short_replies(self) -> None:
+        text = "第一句先说完。第二句紧接着继续，不要把句号合成成声音。第三句也要自然断开！"
 
         segments = split_text_for_streaming(text)
 
         self.assertEqual(
             segments,
-            [text],
-            "Expected short adjacent sentences to stay in one stream segment so playback does not restart at each sentence boundary.",
+            [
+                "第一句先说完。",
+                "第二句紧接着继续，不要把句号合成成声音。",
+                "第三句也要自然断开！",
+            ],
+        )
+
+    def test_split_text_for_streaming_keeps_short_adjacent_sentences_as_sentence_chunks(self) -> None:
+        text = "第一句先说完。第二句紧接着继续，不要在中间合成标点电噪。"
+
+        segments = split_text_for_streaming(text)
+
+        self.assertEqual(
+            segments,
+            ["第一句先说完。", "第二句紧接着继续，不要在中间合成标点电噪。"],
+            "Expected sentence punctuation to remain a stream boundary while punctuation is stripped before synthesis.",
         )
 
 

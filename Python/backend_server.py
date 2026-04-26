@@ -78,7 +78,7 @@ from role_skills import (
 )
 from runtime_context import DesktopRuntimeContext
 from starlette.datastructures import FormData, UploadFile
-from tts_service import TTSServiceUnavailableError, split_text_for_streaming
+from tts_service import TTSServiceUnavailableError, append_wav_silence_to_result, split_text_for_streaming
 import uvicorn  # 导入模块 uvicorn
 
 
@@ -239,6 +239,8 @@ FOLLOW_UP_CONTEXT_REGEX = re.compile(
 # STT 错误码：供路由层区分 400（可重录）与 500（硬错误）
 STT_NO_SPEECH_CODE = "stt_no_speech"
 STT_RETRYABLE_AUDIO_CODE = "stt_retryable_audio"
+TTS_STREAM_SENTENCE_PAUSE_SECONDS = 0.18
+TTS_STREAM_SENTENCE_PAUSE_SUFFIXES = tuple("。！？!?；;")
 WAKE_FOLLOWUP_PURPOSE = "wake_followup"
 WAKEWORD_SUMMON_SUFFIXES = ("在吗", "你在吗", "在不在", "你好", "你好呀")
 WAKEWORD_LEAD_IN_TOKENS = ("喂", "欸", "诶", "哎", "嗯", "那个", "请问")
@@ -2533,12 +2535,16 @@ async def generate_tts_stream_events(
             )
             break
 
+        is_final_chunk = index == len(stream_segments) - 1
+        if not is_final_chunk and segment.rstrip().endswith(TTS_STREAM_SENTENCE_PAUSE_SUFFIXES):
+            result = append_wav_silence_to_result(result, TTS_STREAM_SENTENCE_PAUSE_SECONDS)
+
         yield encode_stream_event(
             {
                 "type": "tts_chunk",
                 "chunk_index": index,
                 "chunk_total": len(stream_segments),
-                "is_final": index == len(stream_segments) - 1,
+                "is_final": is_final_chunk,
                 "text": segment,
                 "tts": result.to_payload(),
             }

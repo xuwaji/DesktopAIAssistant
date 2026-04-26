@@ -10,7 +10,7 @@ import re
 import unicodedata
 import wave
 from array import array
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -160,6 +160,56 @@ def _normalize_output_format(value: Optional[str], fallback: str = "wav") -> str
     return fallback
 
 
+def append_wav_silence_to_result(result: TTSResult, silence_seconds: float) -> TTSResult:
+    if result is None or silence_seconds <= 0.0 or _normalize_output_format(result.audio_format) != "wav":
+        return result
+
+    appended_audio, added_duration, total_duration = _append_wav_silence(result.audio_bytes, silence_seconds)
+    if appended_audio is result.audio_bytes:
+        return result
+
+    duration_seconds = result.duration_seconds
+    if duration_seconds is not None:
+        duration_seconds += added_duration
+    elif total_duration > 0.0:
+        duration_seconds = total_duration
+
+    return replace(result, audio_bytes=appended_audio, duration_seconds=duration_seconds)
+
+
+def _append_wav_silence(audio_bytes: bytes, silence_seconds: float) -> Tuple[bytes, float, float]:
+    if not audio_bytes or silence_seconds <= 0.0:
+        return audio_bytes, 0.0, 0.0
+
+    try:
+        with wave.open(io.BytesIO(audio_bytes), "rb") as source:
+            params = source.getparams()
+            sample_rate = source.getframerate()
+            channels = source.getnchannels()
+            sample_width = source.getsampwidth()
+            if sample_rate <= 0 or channels <= 0 or sample_width <= 0 or source.getcomptype() != "NONE":
+                return audio_bytes, 0.0, 0.0
+            source_frames = source.getnframes()
+            frames = source.readframes(source_frames)
+    except Exception:
+        return audio_bytes, 0.0, 0.0
+
+    silence_frames = max(1, int(round(sample_rate * silence_seconds)))
+    silence_bytes = b"\x00" * silence_frames * channels * sample_width
+    output = io.BytesIO()
+    try:
+        with wave.open(output, "wb") as target:
+            target.setparams(params)
+            target.writeframes(frames)
+            target.writeframes(silence_bytes)
+    except Exception:
+        return audio_bytes, 0.0, 0.0
+
+    added_duration = silence_frames / float(sample_rate)
+    total_duration = (source_frames + silence_frames) / float(sample_rate)
+    return output.getvalue(), added_duration, total_duration
+
+
 def _is_cjk_character(value: str) -> bool:
     if not value:
         return False
@@ -217,7 +267,8 @@ def _normalize_text_for_tts_provider(text: str) -> str:
 
 PRIMARY_STREAM_SEGMENT_PATTERN = re.compile(r'.+?(?:[。！？!?；;]+["”’」』）)\]]*|[\r\n]+|$)', re.S)
 # Clause-level punctuation is a poor streaming boundary because each chunk is synthesized
-# and played as a fresh clip, which makes per-chunk attack noise audible at commas.
+# and played as a fresh clip. Sentence-ending punctuation remains a boundary, but the
+# punctuation itself is stripped before provider synthesis.
 MAX_STREAM_SEGMENT_CHARACTERS = 140
 TTS_AUDIO_HEADROOM_PEAK = 0.92
 WAV_DECLIP_THRESHOLD = 0.999
@@ -256,8 +307,8 @@ WAV_LEADING_SUBFRAME_STATIC_CONTEXT_SECONDS = 0.008
 WAV_LEADING_SUBFRAME_STATIC_MAX_RELATIVE_RMS = 0.18
 WAV_LEADING_SUBFRAME_STATIC_MAX_RELATIVE_PEAK = 0.24
 WAV_LEADING_SUBFRAME_STATIC_STEP_SAMPLES = 4
-WAV_LEADING_LOUD_BUZZ_SCAN_SECONDS = 0.16
-WAV_LEADING_LOUD_BUZZ_MAX_SECONDS = 0.08
+WAV_LEADING_LOUD_BUZZ_SCAN_SECONDS = 0.34
+WAV_LEADING_LOUD_BUZZ_MAX_SECONDS = 0.12
 WAV_LEADING_LOUD_BUZZ_CONTEXT_SECONDS = 0.04
 WAV_LEADING_LOUD_BUZZ_MIN_SECONDS = 0.004
 WAV_LEADING_LOUD_BUZZ_STEP_SECONDS = 0.002
@@ -321,8 +372,7 @@ def split_text_for_streaming(text: str) -> List[str]:
         if not primary_segments:
             primary_segments = [paragraph]
 
-        packed_segments = _pack_short_stream_segments(primary_segments, MAX_STREAM_SEGMENT_CHARACTERS)
-        for segment in packed_segments:
+        for segment in primary_segments:
             if len(segment) <= MAX_STREAM_SEGMENT_CHARACTERS:
                 resolved_segments.append(segment)
                 continue

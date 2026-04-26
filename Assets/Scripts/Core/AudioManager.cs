@@ -11,16 +11,16 @@ namespace DesktopAI
     public class AudioManager : MonoBehaviour
     {
         private const float MinimumAudibleVolume = 0.0001f;
-        private const float PlaybackFadeInSeconds = 0.006f;
+        private const float PlaybackFadeInSeconds = 0.012f;
         // The backend already strips true sentence-end buzz, so the frontend only needs
         // a short click-suppression taper here. A long tail fade audibly eats the final
         // syllable and makes sentence-ending characters sound buzzy or over-accented.
         private const float PlaybackFadeOutSeconds = 0.015f;
         private const int PlaybackFadeInMinFrames = 16;
         private const int PlaybackFadeOutMinFrames = 24;
-        private const float ContinuationFadeInSeconds = 0.002f;
+        private const float ContinuationFadeInSeconds = 0.008f;
         private const float ContinuationFadeOutSeconds = 0.008f;
-        private const int ContinuationFadeInMinFrames = 8;
+        private const int ContinuationFadeInMinFrames = 32;
         private const int ContinuationFadeOutMinFrames = 24;
         private const float DelayedTrailingArtifactActiveThreshold = 180f / 32768f;
         private const float DelayedTrailingArtifactMinPreGapSeconds = 0.012f;
