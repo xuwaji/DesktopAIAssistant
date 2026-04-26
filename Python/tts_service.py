@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import re
+import unicodedata
 import wave
 from array import array
 from dataclasses import dataclass, field
@@ -192,6 +193,26 @@ def _resolve_text_lang_for_input(text: str, configured_text_lang: str) -> str:
         return "en"
 
     return normalized_configured_lang
+
+
+def _normalize_text_for_tts_provider(text: str) -> str:
+    normalized = str(text or "").strip()
+    if not normalized:
+        return ""
+
+    pieces: List[str] = []
+    previous_was_space = False
+    for character in normalized:
+        if character.isspace() or unicodedata.category(character).startswith("P"):
+            if not previous_was_space:
+                pieces.append(" ")
+                previous_was_space = True
+            continue
+
+        pieces.append(character)
+        previous_was_space = False
+
+    return "".join(pieces).strip()
 
 
 PRIMARY_STREAM_SEGMENT_PATTERN = re.compile(r'.+?(?:[。！？!?；;]+["”’」』）)\]]*|[\r\n]+|$)', re.S)
@@ -1860,13 +1881,23 @@ class GptSoVitsService:
         normalized_text = str(text or "").strip()
         if not normalized_text:
             raise TTSServiceUnavailableError("text is required")
+        provider_text = _normalize_text_for_tts_provider(normalized_text)
+        if not provider_text:
+            raise TTSServiceUnavailableError("text has no speakable content")
 
         if not self.api_key or _looks_like_placeholder(self.api_key):
             raise TTSServiceUnavailableError("GPT-SoVITS API key is not configured.")
 
         voice_profile = self._resolve_voice_profile(voice)
         request_options = dict(options or {})
-        payload = self._build_payload(normalized_text, voice_profile, thread_id, user_id, request_options)
+        payload = self._build_payload(
+            provider_text,
+            voice_profile,
+            thread_id,
+            user_id,
+            request_options,
+            reference_text=normalized_text,
+        )
         headers = self._build_headers()
 
         timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
@@ -2012,6 +2043,7 @@ class GptSoVitsService:
         thread_id: Optional[str],
         user_id: Optional[str],
         options: Dict[str, Any],
+        reference_text: Optional[str] = None,
     ) -> Dict[str, Any]:
         requested_speed = _coerce_float(options.get("speed"))
         requested_format = _normalize_output_format(
@@ -2060,7 +2092,7 @@ class GptSoVitsService:
             options.get("reference_profile") or options.get("reference_profile_id") or ""
         ).strip()
         selected_reference_key = _select_reference_profile_key(
-            text,
+            str(reference_text or text),
             voice_profile.reference_profiles,
             requested_reference_profile,
         )

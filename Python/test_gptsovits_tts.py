@@ -1030,7 +1030,7 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.duration_seconds, 1.25)
         self.assertEqual(self.requests[0]["authorization"], "Bearer shared-secret")
         payload = self.requests[0]["payload"]
-        self.assertEqual(payload["text"], "你好，我是爱莉希雅。")
+        self.assertEqual(payload["text"], "你好 我是爱莉希雅")
         self.assertEqual(payload["voice"], "aili-main")
         self.assertEqual(payload["output_format"], "wav")
         self.assertEqual(payload["text_lang"], "zh")
@@ -1039,6 +1039,15 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["top_k"], 15)
         self.assertEqual(payload["metadata"]["thread_id"], "thread-1")
         self.assertEqual(payload["metadata"]["user_id"], "user-1")
+
+    async def test_synthesize_json_payload_removes_punctuation_from_provider_text(self) -> None:
+        service = self._build_service()
+
+        result = await service.synthesize("你好，我是爱莉希雅！今天：继续测试；标点……好吗？")
+
+        payload = self.requests[0]["payload"]
+        self.assertEqual(payload["text"], "你好 我是爱莉希雅 今天 继续测试 标点 好吗")
+        self.assertEqual(result.text, "你好，我是爱莉希雅！今天：继续测试；标点……好吗？")
 
     async def test_synthesize_json_payload_switches_pure_english_text_to_en_language(self) -> None:
         service = self._build_service()
@@ -1131,6 +1140,10 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(payload["ref_audio_path"], expected_ref_audio_path)
             self.assertEqual(payload["prompt_text"], expected_prompt_text)
             self.assertNotIn("reference_profiles", payload)
+
+        question_payload = self.requests[0]["payload"]
+        self.assertEqual(question_payload["text"], "你还在听吗")
+        self.assertEqual(question_payload["ref_audio_path"], "/workspace/voices/aili/aili_question.wav")
 
     async def test_synthesize_accepts_binary_audio_response(self) -> None:
         service = self._build_service("/binary")
