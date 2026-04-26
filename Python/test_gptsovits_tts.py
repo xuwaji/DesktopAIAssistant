@@ -1384,6 +1384,37 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(frame_rms(samples, onset_start, onset_start + 160), 0.015)
         self.assertGreater(max(abs(sample) for sample in samples[onset_start:onset_start + 160]), 900)
 
+    async def test_normalize_wav_headroom_trims_delayed_sentence_end_double_tap_before_padding(self) -> None:
+        sample_rate = 32000
+        leading_speech = [
+            int(round(9000 * math.sin(2.0 * math.pi * 330.0 * index / sample_rate)))
+            for index in range(960)
+        ]
+        soft_release = [
+            int(round(950 * math.sin(2.0 * math.pi * 260.0 * index / sample_rate)))
+            for index in range(224)
+        ]
+        post_release_gap = [0 for _ in range(1600)]
+        tap_buzz = [
+            int(round(1400 * math.sin(2.0 * math.pi * 6200.0 * index / sample_rate)))
+            for index in range(18)
+        ]
+        tap_gap = [0 for _ in range(18)]
+        trailing_padding = [0 for _ in range(9600)]
+        wav_bytes = make_wav(
+            leading_speech + soft_release + post_release_gap + tap_buzz + tap_gap + tap_buzz + trailing_padding,
+            sample_rate,
+        )
+
+        normalized = _normalize_wav_headroom(wav_bytes, "wav")
+        samples = wav_samples(normalized)
+        tap_start = len(leading_speech) + len(soft_release) + len(post_release_gap)
+        tap_end = tap_start + len(tap_buzz) + len(tap_gap) + len(tap_buzz)
+
+        self.assertGreater(frame_rms(samples, 960, 1184), 0.02)
+        self.assertLess(frame_rms(samples, tap_start, tap_end), 0.0035)
+        self.assertLess(max(abs(sample) for sample in samples[tap_start:tap_end]), 180)
+
     async def test_synthesize_json_wav_smooths_flat_topped_clipping_runs(self) -> None:
         service = self._build_service("/flat_top_json_wav")
 
