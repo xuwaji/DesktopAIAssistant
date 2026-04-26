@@ -19,6 +19,43 @@
       "seed": 3562752253,
       "ref_audio_path": "/workspace/voices/aili/aili_002753_happy.wav",
       "prompt_text": "你竟然没有去问更专业的梅比乌斯。而是直接来找我了，真令人开心。"
+    },
+    "reference_profiles": {
+      "normal": {
+        "ref_audio_path": "/workspace/voices/aili/aili_002579_normal.wav",
+        "prompt_text": "毕竟，芽衣可是美貌智慧力量都与我相当的完美女孩呢",
+        "prompt_lang": "zh"
+      },
+      "question": {
+        "ref_audio_path": "/workspace/voices/aili/aili_001972_question.wav",
+        "prompt_text": "不过明知危险还是勇于尝试，不也是人类会去做的事吗？",
+        "prompt_lang": "zh"
+      },
+      "exclaim": {
+        "ref_audio_path": "/workspace/voices/aili/aili_001511_exclaim.wav",
+        "prompt_text": "除了梅以外，我还没见过哪个人能在凯文心里留下这么沉甸甸的分量呢！",
+        "prompt_lang": "zh"
+      },
+      "happy": {
+        "ref_audio_path": "/workspace/voices/aili/aili_001746_happy.wav",
+        "prompt_text": "其实能像这样和芽衣一起玩。我就已经很满足了。",
+        "prompt_lang": "zh"
+      },
+      "long": {
+        "ref_audio_path": "/workspace/voices/aili/aili_002766_long.wav",
+        "prompt_text": "就连毗湿奴也是也是在发生一些事后追认为末法级的呢",
+        "prompt_lang": "zh"
+      },
+      "soft_tail": {
+        "ref_audio_path": "/workspace/voices/aili/aili_002641_soft_tail.wav",
+        "prompt_text": "毕竟你也说过这个时代的律者。连权能的表现形式都发生了些许变化呢。",
+        "prompt_lang": "zh"
+      },
+      "soft_start": {
+        "ref_audio_path": "/workspace/voices/aili/aili_002779_soft_start.wav",
+        "prompt_text": "怎么样，来嘛来嘛，肯定不让你失望的。",
+        "prompt_lang": "zh"
+      }
     }
   }
 }

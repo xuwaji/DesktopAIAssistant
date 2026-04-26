@@ -39,6 +39,35 @@ PROMPT_AUDIO_PROFILE_FIELDS = (
     "reference_audio",
 )
 PROMPT_TEXT_PROFILE_FIELDS = ("prompt_text",)
+REFERENCE_PROFILES_FIELD = "reference_profiles"
+REFERENCE_PROFILE_AUDIO_FIELDS = (
+    "ref_audio_path",
+    "reference_audio_path",
+    "prompt_audio_path",
+    "speaker_audio_path",
+    "remote_path",
+)
+REFERENCE_PROFILE_PROMPT_TEXT_FIELDS = ("prompt_text", "text")
+REFERENCE_PROFILE_KEY_ALIASES = {
+    "正常陈述": "normal",
+    "普通": "normal",
+    "疑问": "question",
+    "问句": "question",
+    "感叹": "exclaim",
+    "开心": "happy",
+    "长句说明": "long",
+    "长句": "long",
+    "轻声收尾": "soft_tail",
+    "收尾": "soft_tail",
+    "弱起音": "soft_start",
+    "起音": "soft_start",
+}
+REFERENCE_SELECTOR_LONG_CJK_CHARACTERS = 28
+REFERENCE_SELECTOR_LONG_TOTAL_CHARACTERS = 44
+REFERENCE_SELECTOR_QUESTION_SUFFIXES = ("吗", "嘛", "么", "是不是", "对吗", "好吗")
+REFERENCE_SELECTOR_SOFT_START_PREFIXES = ("嗯", "唔", "啊", "哎呀", "那个", "这个", "来嘛", "怎么样")
+REFERENCE_SELECTOR_SOFT_TAIL_SUFFIXES = ("呢", "哦", "呀", "啦", "哟", "喔", "嘛")
+REFERENCE_SELECTOR_HAPPY_MARKERS = ("开心", "高兴", "喜欢", "满足", "可爱", "太好了", "好耶", "真好")
 
 
 class TTSServiceUnavailableError(RuntimeError):
@@ -78,6 +107,7 @@ class VoiceProfile:
     text_lang: str = ""
     prompt_lang: str = ""
     extra_body: Dict[str, Any] = field(default_factory=dict)
+    reference_profiles: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -92,6 +122,7 @@ class VoiceProfile:
             "text_lang": self.text_lang,
             "prompt_lang": self.prompt_lang,
             "extra_body": dict(self.extra_body),
+            "reference_profiles": {key: dict(value) for key, value in self.reference_profiles.items()},
         }
 
 
@@ -228,6 +259,7 @@ WAV_BOUNDARY_IMPULSE_MIN_RELATIVE_PEAK = 1.35
 WAV_BOUNDARY_IMPULSE_MAX_ZERO_CROSSING_RATIO = 0.12
 WAV_ACTIVE_SPEECH_SPAN_MIN_SAMPLES = 32
 WAV_ACTIVE_SPEECH_SPAN_GAP_SAMPLES = 12
+WAV_ACTIVE_SPEECH_SPAN_SILENCE_THRESHOLD = 48
 WAV_ACTIVE_SPEECH_SPAN_MIN_RMS = 0.01
 WAV_HIGHPASS_ACTIVE_SPAN_MIN_SECONDS = 0.012
 
@@ -394,6 +426,146 @@ def _find_first_field(payload: Any, field_names: Iterable[str]) -> Any:
     return None
 
 
+def _normalize_reference_profile_key(value: Any) -> str:
+    normalized = str(value or "").strip()
+    if not normalized:
+        return ""
+    return REFERENCE_PROFILE_KEY_ALIASES.get(normalized, normalized.lower().replace("-", "_").replace(" ", "_"))
+
+
+def _normalize_reference_profile_entry(value: Any) -> Dict[str, Any]:
+    if not isinstance(value, dict):
+        return {}
+
+    normalized_entry: Dict[str, Any] = {}
+    for raw_key, raw_value in value.items():
+        normalized_key = str(raw_key or "").strip()
+        if not normalized_key or raw_value is None:
+            continue
+        if isinstance(raw_value, str):
+            normalized_value = raw_value.strip()
+            if normalized_value:
+                normalized_entry[normalized_key] = normalized_value
+        else:
+            normalized_entry[normalized_key] = raw_value
+
+    return normalized_entry
+
+
+def _normalize_reference_profiles(value: Any) -> Dict[str, Dict[str, Any]]:
+    if not isinstance(value, dict):
+        return {}
+
+    reference_profiles: Dict[str, Dict[str, Any]] = {}
+    for raw_key, raw_entry in value.items():
+        normalized_key = _normalize_reference_profile_key(raw_key)
+        if not normalized_key:
+            continue
+        normalized_entry = _normalize_reference_profile_entry(raw_entry)
+        if normalized_entry:
+            reference_profiles[normalized_key] = normalized_entry
+    return reference_profiles
+
+
+def _cjk_character_count(text: str) -> int:
+    return sum(1 for character in text if _is_cjk_character(character))
+
+
+def _sentence_boundary_count(text: str) -> int:
+    return sum(1 for character in text if character in "。！？!?；;")
+
+
+def _trim_sentence_end_punctuation(text: str) -> str:
+    return str(text or "").strip().rstrip("。！？!?；;，,、. ")
+
+
+def _pick_available_reference_profile(
+    reference_profiles: Dict[str, Dict[str, Any]],
+    *candidates: str,
+) -> str:
+    for candidate in candidates:
+        normalized_candidate = _normalize_reference_profile_key(candidate)
+        if normalized_candidate in reference_profiles:
+            return normalized_candidate
+    return ""
+
+
+def _select_reference_profile_key(
+    text: str,
+    reference_profiles: Dict[str, Dict[str, Any]],
+    requested_profile: str = "",
+) -> str:
+    if not reference_profiles:
+        return ""
+
+    forced_profile = _normalize_reference_profile_key(requested_profile)
+    if forced_profile in reference_profiles:
+        return forced_profile
+
+    normalized_text = str(text or "").strip()
+    text_without_punctuation = _trim_sentence_end_punctuation(normalized_text)
+    if not normalized_text:
+        return _pick_available_reference_profile(reference_profiles, "normal")
+
+    if "？" in normalized_text or "?" in normalized_text:
+        return _pick_available_reference_profile(reference_profiles, "question", "normal")
+
+    if any(text_without_punctuation.endswith(suffix) for suffix in REFERENCE_SELECTOR_QUESTION_SUFFIXES):
+        return _pick_available_reference_profile(reference_profiles, "question", "normal")
+
+    if "！" in normalized_text or "!" in normalized_text:
+        return _pick_available_reference_profile(reference_profiles, "exclaim", "happy", "normal")
+
+    if any(normalized_text.startswith(prefix) for prefix in REFERENCE_SELECTOR_SOFT_START_PREFIXES):
+        return _pick_available_reference_profile(reference_profiles, "soft_start", "soft_tail", "normal")
+
+    if (
+        _cjk_character_count(normalized_text) >= REFERENCE_SELECTOR_LONG_CJK_CHARACTERS
+        or len(normalized_text) >= REFERENCE_SELECTOR_LONG_TOTAL_CHARACTERS
+        or _sentence_boundary_count(normalized_text) >= 2
+    ):
+        return _pick_available_reference_profile(reference_profiles, "long", "normal")
+
+    if any(text_without_punctuation.endswith(suffix) for suffix in REFERENCE_SELECTOR_SOFT_TAIL_SUFFIXES):
+        return _pick_available_reference_profile(reference_profiles, "soft_tail", "soft_start", "normal")
+
+    if any(marker in normalized_text for marker in REFERENCE_SELECTOR_HAPPY_MARKERS):
+        return _pick_available_reference_profile(reference_profiles, "happy", "exclaim", "normal")
+
+    return _pick_available_reference_profile(
+        reference_profiles,
+        "normal",
+        "happy",
+        "long",
+        "question",
+        "exclaim",
+        "soft_tail",
+        "soft_start",
+    )
+
+
+def _find_reference_profile_value(entry: Dict[str, Any], field_names: Iterable[str]) -> Any:
+    normalized_names = {str(name).strip().lower() for name in field_names if str(name).strip()}
+    for raw_key, raw_value in entry.items():
+        if str(raw_key or "").strip().lower() in normalized_names and raw_value not in {None, ""}:
+            return raw_value
+    return None
+
+
+def _apply_reference_profile_to_payload(payload: Dict[str, Any], reference_profile: Dict[str, Any]) -> None:
+    ref_audio_path = _find_reference_profile_value(reference_profile, REFERENCE_PROFILE_AUDIO_FIELDS)
+    if ref_audio_path:
+        payload["ref_audio_path"] = ref_audio_path
+
+    prompt_text = _find_reference_profile_value(reference_profile, REFERENCE_PROFILE_PROMPT_TEXT_FIELDS)
+    if prompt_text:
+        payload["prompt_text"] = prompt_text
+
+    prompt_lang = reference_profile.get("prompt_lang")
+    if isinstance(prompt_lang, str) and prompt_lang.strip():
+        payload["prompt_lang"] = prompt_lang.strip()
+
+
 def _decode_data_uri(value: str) -> Tuple[bytes, str]:
     header, encoded = value.split(",", 1)
     media_type = header.split(":", 1)[1].split(";", 1)[0].strip().lower() if ":" in header else ""
@@ -478,12 +650,18 @@ def _remove_dc_offset_pcm(pcm: array) -> bool:
     if total <= 0:
         return False
 
-    dc_offset = int(round(sum(pcm) / float(total)))
+    active_samples = [sample for sample in pcm if abs(sample) > WAV_ACTIVE_SPEECH_SPAN_SILENCE_THRESHOLD]
+    if not active_samples:
+        return False
+
+    dc_offset = int(round(sum(active_samples) / float(len(active_samples))))
     if abs(dc_offset) <= 1:
         return False
 
     changed = False
     for index, sample in enumerate(pcm):
+        if abs(sample) <= WAV_ACTIVE_SPEECH_SPAN_SILENCE_THRESHOLD:
+            continue
         corrected = max(-32768, min(32767, sample - dc_offset))
         if corrected != sample:
             pcm[index] = corrected
@@ -912,7 +1090,7 @@ def _lowpass_active_speech_spans_pcm(pcm: array, sample_rate: int, cutoff_hz: fl
     changed = False
     index = 0
     while index < total:
-        while index < total and pcm[index] == 0:
+        while index < total and abs(pcm[index]) <= WAV_ACTIVE_SPEECH_SPAN_SILENCE_THRESHOLD:
             index += 1
 
         if index >= total:
@@ -921,7 +1099,7 @@ def _lowpass_active_speech_spans_pcm(pcm: array, sample_rate: int, cutoff_hz: fl
         span_start = index
         zero_run = 0
         while index < total:
-            if pcm[index] == 0:
+            if abs(pcm[index]) <= WAV_ACTIVE_SPEECH_SPAN_SILENCE_THRESHOLD:
                 zero_run += 1
                 if zero_run >= WAV_ACTIVE_SPEECH_SPAN_GAP_SAMPLES:
                     index -= zero_run
@@ -959,7 +1137,7 @@ def _highpass_active_speech_spans_pcm(pcm: array, sample_rate: int, cutoff_hz: f
     changed = False
     index = 0
     while index < total:
-        while index < total and pcm[index] == 0:
+        while index < total and abs(pcm[index]) <= WAV_ACTIVE_SPEECH_SPAN_SILENCE_THRESHOLD:
             index += 1
 
         if index >= total:
@@ -968,7 +1146,7 @@ def _highpass_active_speech_spans_pcm(pcm: array, sample_rate: int, cutoff_hz: f
         span_start = index
         zero_run = 0
         while index < total:
-            if pcm[index] == 0:
+            if abs(pcm[index]) <= WAV_ACTIVE_SPEECH_SPAN_SILENCE_THRESHOLD:
                 zero_run += 1
                 if zero_run >= WAV_ACTIVE_SPEECH_SPAN_GAP_SAMPLES:
                     index -= zero_run
@@ -1608,6 +1786,8 @@ class GptSoVitsService:
 
             extra_body = raw_profile.get("extra_body")
             normalized_extra_body = dict(extra_body) if isinstance(extra_body, dict) else {}
+            normalized_extra_body.pop(REFERENCE_PROFILES_FIELD, None)
+            reference_profiles = _normalize_reference_profiles(raw_profile.get(REFERENCE_PROFILES_FIELD))
             for field_name in PROMPT_AUDIO_PROFILE_FIELDS + PROMPT_TEXT_PROFILE_FIELDS:
                 raw_value = raw_profile.get(field_name)
                 if raw_value is None:
@@ -1631,6 +1811,7 @@ class GptSoVitsService:
                 text_lang=str(raw_profile.get("text_lang", "zh") or "zh").strip() or "zh",
                 prompt_lang=str(raw_profile.get("prompt_lang", "zh") or "zh").strip() or "zh",
                 extra_body=normalized_extra_body,
+                reference_profiles=reference_profiles,
             )
         return profiles
 
@@ -1709,8 +1890,21 @@ class GptSoVitsService:
             payload["speaker_id"] = voice_profile.speaker_id
 
         for key, value in voice_profile.extra_body.items():
+            if key == REFERENCE_PROFILES_FIELD:
+                continue
             if key not in payload and value is not None:
                 payload[key] = value
+
+        requested_reference_profile = str(
+            options.get("reference_profile") or options.get("reference_profile_id") or ""
+        ).strip()
+        selected_reference_key = _select_reference_profile_key(
+            text,
+            voice_profile.reference_profiles,
+            requested_reference_profile,
+        )
+        if selected_reference_key:
+            _apply_reference_profile_to_payload(payload, voice_profile.reference_profiles[selected_reference_key])
 
         return payload
 

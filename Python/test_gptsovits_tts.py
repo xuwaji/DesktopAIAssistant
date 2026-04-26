@@ -16,7 +16,7 @@ from aiohttp import web
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from tts_service import TTSServiceUnavailableError, build_tts_service
+from tts_service import TTSServiceUnavailableError, _normalize_wav_headroom, build_tts_service
 
 
 def make_wav(samples: List[int], sample_rate: int = 32000) -> bytes:
@@ -1046,6 +1046,57 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["prompt_text"], "晚安,不要不要偷看女孩子的睡颜啊.")
         self.assertEqual(payload["reference_audio_path"], "/opt/desktop-ai/voices/aili.wav")
 
+    async def test_synthesize_json_payload_selects_reference_profile_for_text_shape(self) -> None:
+        service = self._build_service(
+            profile_overrides={
+                "reference_profiles": {
+                    "normal": {
+                        "ref_audio_path": "/workspace/voices/aili/aili_normal.wav",
+                        "prompt_text": "普通参考。",
+                    },
+                    "question": {
+                        "ref_audio_path": "/workspace/voices/aili/aili_question.wav",
+                        "prompt_text": "疑问参考？",
+                    },
+                    "exclaim": {
+                        "ref_audio_path": "/workspace/voices/aili/aili_exclaim.wav",
+                        "prompt_text": "感叹参考！",
+                    },
+                    "soft_tail": {
+                        "ref_audio_path": "/workspace/voices/aili/aili_soft_tail.wav",
+                        "prompt_text": "轻声收尾参考呢。",
+                    },
+                    "soft_start": {
+                        "ref_audio_path": "/workspace/voices/aili/aili_soft_start.wav",
+                        "prompt_text": "弱起音参考。",
+                    },
+                    "long": {
+                        "ref_audio_path": "/workspace/voices/aili/aili_long.wav",
+                        "prompt_text": "长句说明参考。",
+                    },
+                }
+            }
+        )
+        cases = [
+            ("你还在听吗？", "/workspace/voices/aili/aili_question.wav", "疑问参考？"),
+            ("太好了！", "/workspace/voices/aili/aili_exclaim.wav", "感叹参考！"),
+            ("来嘛来嘛，肯定不会让你失望的。", "/workspace/voices/aili/aili_soft_start.wav", "弱起音参考。"),
+            ("我会一直陪着你的呢。", "/workspace/voices/aili/aili_soft_tail.wav", "轻声收尾参考呢。"),
+            (
+                "这是一段明显更长的说明文字，需要稳定一点的参考音频来减少中间断句和句尾的电噪。",
+                "/workspace/voices/aili/aili_long.wav",
+                "长句说明参考。",
+            ),
+            ("测试一下新的参考音频。", "/workspace/voices/aili/aili_normal.wav", "普通参考。"),
+        ]
+
+        for text, expected_ref_audio_path, expected_prompt_text in cases:
+            await service.synthesize(text)
+            payload = self.requests[-1]["payload"]
+            self.assertEqual(payload["ref_audio_path"], expected_ref_audio_path)
+            self.assertEqual(payload["prompt_text"], expected_prompt_text)
+            self.assertNotIn("reference_profiles", payload)
+
     async def test_synthesize_accepts_binary_audio_response(self) -> None:
         service = self._build_service("/binary")
 
@@ -1301,6 +1352,37 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(max(abs(sample) for sample in samples[960:1184]), 600)
         self.assertLess(frame_rms(samples, total - 72, total), 0.0035)
         self.assertLess(max(abs(sample) for sample in samples[total - 72:total]), 180)
+
+    async def test_normalize_wav_headroom_keeps_near_silent_sentence_gap_quiet_before_clipped_onset(self) -> None:
+        sample_rate = 32000
+        lead_speech = [
+            int(round(9000 * math.sin(2.0 * math.pi * 220.0 * index / sample_rate)))
+            for index in range(960)
+        ]
+        near_silent_gap = ([12, 14, 15, 17, 16, 17, 17, 14, 12, 10, 7, 5, 5, 6, 5, 7, 10, 11, 12, 14, 15, 15, 15, 16] * 7)
+        clipped_onset = [
+            int(round(1800 * math.sin(2.0 * math.pi * 240.0 * index / sample_rate)))
+            for index in range(224)
+        ]
+        for impulse_index in (2, 17, 26, 40):
+            if impulse_index < len(clipped_onset):
+                clipped_onset[impulse_index] = -32767 if impulse_index % 2 == 0 else 32767
+        trailing_speech = [
+            int(round(10000 * math.sin(2.0 * math.pi * 240.0 * index / sample_rate)))
+            for index in range(960)
+        ]
+
+        wav_bytes = make_wav(lead_speech + near_silent_gap + clipped_onset + trailing_speech, sample_rate)
+
+        normalized = _normalize_wav_headroom(wav_bytes, "wav")
+        samples = wav_samples(normalized)
+        gap_start = len(lead_speech)
+        onset_start = gap_start + len(near_silent_gap)
+
+        self.assertLess(frame_rms(samples, gap_start, gap_start + 160), 0.0045)
+        self.assertLess(max(abs(sample) for sample in samples[gap_start:gap_start + 160]), 320)
+        self.assertGreater(frame_rms(samples, onset_start, onset_start + 160), 0.015)
+        self.assertGreater(max(abs(sample) for sample in samples[onset_start:onset_start + 160]), 900)
 
     async def test_synthesize_json_wav_smooths_flat_topped_clipping_runs(self) -> None:
         service = self._build_service("/flat_top_json_wav")
