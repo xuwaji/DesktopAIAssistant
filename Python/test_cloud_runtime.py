@@ -154,7 +154,7 @@ class GptSoVitsRuntimeServiceTests(unittest.TestCase):
         text = (
             "第一句先出来。第二句也要保留！"
             "第三句比较长，需要继续补充很多很多的细节，来模拟一整段回复超过流式上限时的情况。"
-            "为了避免标点符号被合成为电噪，我们希望每个句末标点只做断句，"
+            "为了避免每个短暂停顿都重启音频，我们希望每个句末标点只做断句，"
             "真正超过上限之后再往后拆。"
             "这里再追加一段补充说明，让这一整段文本稳定超过流式上限，"
             "这样测试才能覆盖到按句断开后继续按长度拆分的行为。"
@@ -207,7 +207,7 @@ class GptSoVitsRuntimeServiceTests(unittest.TestCase):
         self.assertEqual(
             segments,
             ["第一句先说完。", "第二句紧接着继续，不要在中间合成标点电噪。"],
-            "Expected sentence punctuation to remain a stream boundary while punctuation is stripped before synthesis.",
+            "Expected sentence punctuation to remain a stream boundary while provider text can keep natural punctuation.",
         )
 
 

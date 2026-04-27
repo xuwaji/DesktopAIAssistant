@@ -44,6 +44,12 @@ namespace DesktopAI.Editor
             QueueRepair();
         }
 
+        [MenuItem("Tools/Desktop AI/Open Main Scene")]
+        public static void OpenMainScene()
+        {
+            OpenCanonicalScene("manual menu command");
+        }
+
         private static void QueueRepair()
         {
             if (ShouldSkipSceneRepairWork())
@@ -73,6 +79,7 @@ namespace DesktopAI.Editor
             PruneStaleBackupScenes();
             EnsureLegacySceneAssetSanitized();
             RestoreCanonicalSceneIfBackupLoaded();
+            EnsureCanonicalSceneOpenForEmptyEditorScene();
             TrySanitizeActiveScene();
         }
 
@@ -394,6 +401,112 @@ namespace DesktopAI.Editor
                     $"[DesktopAI] Closed recovered backup scene '{backupPath}' and restored '{LegacyScenePath}'.");
                 TryDeleteBackupSceneFile(backupPath);
             }
+        }
+
+        private static void EnsureCanonicalSceneOpenForEmptyEditorScene()
+        {
+            SceneAsset legacySceneAsset = AssetDatabase.LoadAssetAtPath<SceneAsset>(LegacyScenePath);
+            bool canonicalSceneAssetExists = legacySceneAsset != null;
+            Scene canonicalScene = FindLoadedScene(LegacyScenePath);
+            bool canonicalSceneLoaded = canonicalScene.IsValid() && canonicalScene.isLoaded;
+            Scene activeScene = SceneManager.GetActiveScene();
+            bool activeSceneCanBeReplaced = CanReplaceActiveUntitledScene(activeScene);
+
+            if (!ShouldOpenCanonicalSceneInEditor(
+                    activeScene.path ?? string.Empty,
+                    activeScene.name ?? string.Empty,
+                    activeScene.isDirty,
+                    activeSceneCanBeReplaced,
+                    canonicalSceneLoaded,
+                    canonicalSceneAssetExists))
+            {
+                return;
+            }
+
+            try
+            {
+                OpenCanonicalScene("the editor was on an empty Untitled scene");
+            }
+            catch (Exception exception)
+            {
+                Debug.LogWarning($"[DesktopAI] Failed to open canonical scene '{LegacyScenePath}'. {exception.Message}");
+            }
+        }
+
+        private static void OpenCanonicalScene(string reason)
+        {
+            SceneAsset legacySceneAsset = AssetDatabase.LoadAssetAtPath<SceneAsset>(LegacyScenePath);
+            if (legacySceneAsset == null)
+            {
+                Debug.LogWarning($"[DesktopAI] Cannot open canonical scene because '{LegacyScenePath}' does not exist.");
+                return;
+            }
+
+            Scene openedScene = EditorSceneManager.OpenScene(LegacyScenePath, OpenSceneMode.Single);
+            if (openedScene.IsValid() && openedScene.isLoaded)
+            {
+                SceneManager.SetActiveScene(openedScene);
+                Debug.Log($"[DesktopAI] Opened canonical scene '{LegacyScenePath}' because {reason}.");
+            }
+        }
+
+        private static bool ShouldOpenCanonicalSceneInEditor(
+            string activeScenePath,
+            string activeSceneName,
+            bool activeSceneIsDirty,
+            bool activeSceneCanBeReplaced,
+            bool canonicalSceneLoaded,
+            bool canonicalSceneAssetExists)
+        {
+            if (!canonicalSceneAssetExists || canonicalSceneLoaded)
+            {
+                return false;
+            }
+
+            if (!string.IsNullOrWhiteSpace(activeScenePath) ||
+                !string.Equals(activeSceneName, "Untitled", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            return !activeSceneIsDirty || activeSceneCanBeReplaced;
+        }
+
+        private static bool CanReplaceActiveUntitledScene(Scene scene)
+        {
+            if (!scene.IsValid() || !scene.isLoaded)
+            {
+                return false;
+            }
+
+            if (!string.IsNullOrWhiteSpace(scene.path) ||
+                !string.Equals(scene.name, "Untitled", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            GameObject[] rootObjects = scene.GetRootGameObjects();
+            if (rootObjects.Length == 0)
+            {
+                return true;
+            }
+
+            foreach (GameObject rootObject in rootObjects)
+            {
+                if (rootObject == null)
+                {
+                    continue;
+                }
+
+                string rootName = rootObject.name ?? string.Empty;
+                if (!string.Equals(rootName, "Main Camera", StringComparison.Ordinal) &&
+                    !string.Equals(rootName, "Directional Light", StringComparison.Ordinal))
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         private static int GetMainControllerScore(MainSceneController controller)

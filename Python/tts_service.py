@@ -7,7 +7,6 @@ import json
 import logging
 import math
 import re
-import unicodedata
 import wave
 from array import array
 from dataclasses import dataclass, field, replace
@@ -265,7 +264,7 @@ def _normalize_text_for_tts_provider(text: str) -> str:
     pieces: List[str] = []
     previous_was_space = False
     for character in normalized:
-        if character.isspace() or unicodedata.category(character).startswith("P"):
+        if character.isspace():
             if not previous_was_space:
                 pieces.append(" ")
                 previous_was_space = True
@@ -279,8 +278,8 @@ def _normalize_text_for_tts_provider(text: str) -> str:
 
 PRIMARY_STREAM_SEGMENT_PATTERN = re.compile(r'.+?(?:[。！？!?；;]+["”’」』）)\]]*|[\r\n]+|$)', re.S)
 # Clause-level punctuation is a poor streaming boundary because each chunk is synthesized
-# and played as a fresh clip. Sentence-ending punctuation remains a boundary, but the
-# punctuation itself is stripped before provider synthesis.
+# and played as a fresh clip. Sentence-ending punctuation remains a boundary, while
+# provider text keeps punctuation so the model can retain natural pacing and emphasis.
 MAX_STREAM_SEGMENT_CHARACTERS = 140
 TTS_AUDIO_HEADROOM_PEAK = 0.92
 WAV_DECLIP_THRESHOLD = 0.999
@@ -666,7 +665,7 @@ def _select_reference_profile_key(
 
 def _should_use_default_reference_profile(requested_profile: str) -> bool:
     normalized = str(requested_profile or "").strip().lower().replace("-", "_").replace(" ", "_")
-    return normalized in DEFAULT_REFERENCE_PROFILE_ALIASES
+    return not normalized or normalized in DEFAULT_REFERENCE_PROFILE_ALIASES
 
 
 def _find_reference_profile_value(entry: Dict[str, Any], field_names: Iterable[str]) -> Any:

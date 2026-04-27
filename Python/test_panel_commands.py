@@ -128,7 +128,7 @@ class TtsStreamingOptionsTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertLess(max(abs(sample) for sample in samples[artifact_start:artifact_end]), 180)
 
-    async def test_streaming_tts_leaves_reference_profile_unset_for_chunk_level_matching(self) -> None:
+    async def test_streaming_tts_defers_reference_profile_to_service_default_when_unset(self) -> None:
         class FakeTtsService:
             default_voice = "aili-main"
 
