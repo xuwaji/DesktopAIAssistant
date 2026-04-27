@@ -322,6 +322,105 @@ namespace DesktopAI.Tests.Editor
         }
 
         [Test]
+        public async Task CreateClipAsync_SuppressesSparseLateTailSpikesBeforeTrailingPadding()
+        {
+            GameObject gameObject = new GameObject("AudioManagerEditorTests_SparseLateTailSpikes");
+            try
+            {
+                AudioManager audioManager = gameObject.AddComponent<AudioManager>();
+                const int sampleRate = 32000;
+                float[] sourceSamples = CreateSparseLateTailSpikeSamples(sampleRate);
+                byte[] wavBytes = BuildMonoPcm16Wav(sourceSamples, sampleRate);
+
+                AudioClip clip = await audioManager.CreateClipAsync(
+                    wavBytes,
+                    "audio/wav",
+                    SpeechAudioBoundaryStyle.StreamEnd);
+
+                Assert.NotNull(clip);
+
+                float[] samples = new float[clip.samples * clip.channels];
+                Assert.True(clip.GetData(samples, 0));
+
+                int leadingSpeechLength = sampleRate;
+                int softTailLength = 3200;
+                int residueGapLength = 640;
+                int tinyTailResidueLength = 5;
+                int quietGapLength = 3200;
+                int spikeStart = leadingSpeechLength + softTailLength + residueGapLength + tinyTailResidueLength + quietGapLength;
+                int spikeLength = 1600;
+
+                Assert.Greater(
+                    Rms(samples, 0, leadingSpeechLength),
+                    0.14f,
+                    "Expected the real spoken body to remain intact.");
+                Assert.Less(
+                    MaxAbs(samples, spikeStart, spikeLength),
+                    0.006f,
+                    "Expected sparse late sentence-tail spikes to be suppressed before playback.");
+                Assert.Less(
+                    Rms(samples, spikeStart, spikeLength),
+                    0.001f,
+                    "Expected sparse late sentence-tail spikes to stay near silence.");
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(gameObject);
+            }
+        }
+
+        [Test]
+        public async Task CreateClipAsync_SuppressesClusteredHighFrequencyTailBuzzAfterPause()
+        {
+            GameObject gameObject = new GameObject("AudioManagerEditorTests_ClusteredTailBuzz");
+            try
+            {
+                AudioManager audioManager = gameObject.AddComponent<AudioManager>();
+                const int sampleRate = 32000;
+                float[] sourceSamples = CreateClusteredTailBuzzSamples(sampleRate);
+                byte[] wavBytes = BuildMonoPcm16Wav(sourceSamples, sampleRate);
+
+                AudioClip clip = await audioManager.CreateClipAsync(
+                    wavBytes,
+                    "audio/wav",
+                    SpeechAudioBoundaryStyle.StreamEnd);
+
+                Assert.NotNull(clip);
+
+                float[] samples = new float[clip.samples * clip.channels];
+                Assert.True(clip.GetData(samples, 0));
+
+                int realContextLength = 16000;
+                int gapAfterContextLength = 2000;
+                int precursorSpikeLength = 2;
+                int gapBeforeClusterLength = 2000;
+                int clusterALength = 596;
+                int internalGapLength = 448;
+                int clusterBLength = 2151;
+                int clusterStart = realContextLength + gapAfterContextLength;
+                int clusterLength =
+                    precursorSpikeLength +
+                    gapBeforeClusterLength +
+                    clusterALength +
+                    internalGapLength +
+                    clusterBLength;
+
+                Assert.Greater(
+                    Rms(samples, 0, realContextLength),
+                    0.10f,
+                    "Expected the spoken body to remain intact.");
+                Assert.Less(
+                    MaxAbs(samples, clusterStart, clusterLength),
+                    0.006f,
+                    "Expected clustered high-frequency sentence-tail buzz to be suppressed.");
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(gameObject);
+            }
+        }
+
+        [Test]
         public async Task CreateClipAsync_PreservesSentenceEndingSyllableBeforeFinalFade()
         {
             GameObject gameObject = new GameObject("AudioManagerEditorTests_SentenceEndingSyllable");
@@ -569,6 +668,105 @@ namespace DesktopAI.Tests.Editor
                 float time = index / (float)sampleRate;
                 samples[secondTapOffset + index] =
                     0.043f * Mathf.Sin(2f * Mathf.PI * 6200f * time);
+            }
+
+            return samples;
+        }
+
+        private static float[] CreateSparseLateTailSpikeSamples(int sampleRate)
+        {
+            int leadingSpeechSamples = sampleRate;
+            int softTailSamples = 3200;
+            int residueGapSamples = 640;
+            int tinyTailResidueSamples = 5;
+            int quietGapSamples = 3200;
+            int sparseSpikeSamples = 1600;
+            int trailingPaddingSamples = 9600;
+            float[] samples = new float[
+                leadingSpeechSamples +
+                softTailSamples +
+                residueGapSamples +
+                tinyTailResidueSamples +
+                quietGapSamples +
+                sparseSpikeSamples +
+                trailingPaddingSamples];
+
+            for (int index = 0; index < leadingSpeechSamples; index++)
+            {
+                float time = index / (float)sampleRate;
+                samples[index] =
+                    0.24f * Mathf.Sin(2f * Mathf.PI * 330f * time) +
+                    0.05f * Mathf.Sin(2f * Mathf.PI * 660f * time);
+            }
+
+            int softTailOffset = leadingSpeechSamples;
+            for (int index = 0; index < softTailSamples; index++)
+            {
+                float time = index / (float)sampleRate;
+                float envelope = 1f - (index / (float)softTailSamples);
+                samples[softTailOffset + index] =
+                    envelope * 0.073f * Mathf.Sin(2f * Mathf.PI * 520f * time);
+            }
+
+            int tinyTailResidueOffset = leadingSpeechSamples + softTailSamples + residueGapSamples;
+            float[] tinyTailResidue = { 0.0073f, -0.0067f, 0.0064f, -0.0062f, 0.0058f };
+            for (int index = 0; index < tinyTailResidue.Length; index++)
+            {
+                samples[tinyTailResidueOffset + index] = tinyTailResidue[index];
+            }
+
+            int sparseSpikeOffset = leadingSpeechSamples + softTailSamples + residueGapSamples + tinyTailResidueSamples + quietGapSamples;
+            foreach (int spikeIndex in new[] { 220, 900, 1280 })
+            {
+                samples[sparseSpikeOffset + spikeIndex] = 0.5f;
+                samples[sparseSpikeOffset + spikeIndex + 1] = -0.5f;
+            }
+
+            return samples;
+        }
+
+        private static float[] CreateClusteredTailBuzzSamples(int sampleRate)
+        {
+            int realContextSamples = 16000;
+            int gapAfterContextSamples = 2000;
+            int precursorSpikeSamples = 2;
+            int gapBeforeClusterSamples = 2000;
+            int clusterASamples = 596;
+            int internalGapSamples = 448;
+            int clusterBSamples = 2151;
+            int trailingPaddingSamples = 8000;
+            float[] samples = new float[
+                realContextSamples +
+                gapAfterContextSamples +
+                precursorSpikeSamples +
+                gapBeforeClusterSamples +
+                clusterASamples +
+                internalGapSamples +
+                clusterBSamples +
+                trailingPaddingSamples];
+
+            for (int index = 0; index < realContextSamples; index++)
+            {
+                float time = index / (float)sampleRate;
+                samples[index] = 0.18f * Mathf.Sin(2f * Mathf.PI * 330f * time);
+            }
+
+            int precursorOffset = realContextSamples + gapAfterContextSamples;
+            samples[precursorOffset] = 0.5f;
+            samples[precursorOffset + 1] = -0.5f;
+
+            int clusterAOffset = precursorOffset + precursorSpikeSamples + gapBeforeClusterSamples;
+            for (int index = 0; index < clusterASamples; index++)
+            {
+                float envelope = 1f - (0.25f * index / clusterASamples);
+                samples[clusterAOffset + index] = (index % 2 == 0 ? 0.36f : -0.36f) * envelope;
+            }
+
+            int clusterBOffset = clusterAOffset + clusterASamples + internalGapSamples;
+            for (int index = 0; index < clusterBSamples; index++)
+            {
+                float envelope = 1f - (0.35f * index / clusterBSamples);
+                samples[clusterBOffset + index] = (index % 2 == 0 ? 0.54f : -0.54f) * envelope;
             }
 
             return samples;

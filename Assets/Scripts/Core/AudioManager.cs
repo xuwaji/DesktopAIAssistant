@@ -28,8 +28,12 @@ namespace DesktopAI
         private const float DelayedTrailingArtifactMinPaddingSeconds = 0.08f;
         private const float DelayedTrailingArtifactMaxRegionSeconds = 0.12f;
         private const float DelayedTrailingArtifactMaxActiveSeconds = 0.06f;
+        private const float DelayedTrailingArtifactMaxExtendedActiveSeconds = 0.10f;
         private const float DelayedTrailingArtifactMinContextRms = 0.018f;
         private const float DelayedTrailingArtifactMinPeak = 900f / 32768f;
+        private const float DelayedTrailingArtifactMinDifferenceEnergyRatio = 0.30f;
+        private const float DelayedTrailingArtifactMaxIgnoredContextResidueSeconds = 0.002f;
+        private const int DelayedTrailingArtifactMinIgnoredContextResidueFrames = 24;
         private const int PlaybackStartProbeDelayMilliseconds = 30;
         private const float PlaybackStartProbeMinimumClipLengthSeconds = 0.05f;
         private AudioSource audioSource;
@@ -444,7 +448,14 @@ namespace DesktopAI
             // The backend already neutralizes DC offset and trims boundary artifacts.
             // Re-centering again on the frontend can lift zeroed mid-phrase gaps back
             // above silence and reintroduce audible clicks or buzz at those joins.
-            SuppressDelayedTrailingArtifacts(parsed.Samples, parsed.SampleRate, parsed.Channels);
+            for (int passIndex = 0; passIndex < 4; passIndex++)
+            {
+                if (!SuppressDelayedTrailingArtifacts(parsed.Samples, parsed.SampleRate, parsed.Channels))
+                {
+                    break;
+                }
+            }
+
             ApplyPlaybackEdgeFade(parsed.Samples, parsed.SampleRate, parsed.Channels, boundaryStyle);
             AudioClip clip = AudioClip.Create("TTS_Audio", parsed.FrameCount, parsed.Channels, parsed.SampleRate, false);
             clip.SetData(parsed.Samples, 0);
@@ -510,7 +521,7 @@ namespace DesktopAI
             }
 
             int activeGapFrames = Mathf.Max(1, Mathf.RoundToInt(sampleRate * DelayedTrailingArtifactMinPreGapSeconds));
-            int minActiveFrames = Mathf.Max(1, Mathf.RoundToInt(sampleRate * 0.001f));
+            int minActiveFrames = 1;
             int[] spanStarts = new int[Mathf.Max(1, frameCount / Mathf.Max(1, minActiveFrames))];
             int[] spanEnds = new int[spanStarts.Length];
             int spanCount = 0;
@@ -552,6 +563,9 @@ namespace DesktopAI
             int maxInternalGapFrames = Mathf.Max(1, Mathf.RoundToInt(sampleRate * DelayedTrailingArtifactMaxInternalGapSeconds));
             int maxRegionFrames = Mathf.Max(1, Mathf.RoundToInt(sampleRate * DelayedTrailingArtifactMaxRegionSeconds));
             int maxActiveFrames = Mathf.Max(1, Mathf.RoundToInt(sampleRate * DelayedTrailingArtifactMaxActiveSeconds));
+            int maxExtendedActiveFrames = Mathf.Max(
+                maxActiveFrames,
+                Mathf.RoundToInt(sampleRate * DelayedTrailingArtifactMaxExtendedActiveSeconds));
 
             int candidateStart = spanStarts[spanCount - 1];
             int candidateEnd = spanEnds[spanCount - 1];
@@ -571,7 +585,7 @@ namespace DesktopAI
                 int combinedActiveFrames = candidateActiveFrames + (previousEnd - previousStart);
                 if (internalGap > maxInternalGapFrames ||
                     combinedRegionFrames > maxRegionFrames ||
-                    combinedActiveFrames > maxActiveFrames)
+                    combinedActiveFrames > maxExtendedActiveFrames)
                 {
                     break;
                 }
@@ -586,19 +600,48 @@ namespace DesktopAI
                 return false;
             }
 
-            int contextStart = spanStarts[previousSpanIndex];
-            int contextEnd = spanEnds[previousSpanIndex];
-            int preCandidateGap = candidateStart - contextEnd;
             int minPreGapFrames = Mathf.Max(1, Mathf.RoundToInt(sampleRate * DelayedTrailingArtifactMinPreGapSeconds));
-            if (preCandidateGap < minPreGapFrames ||
-                candidateEnd - candidateStart > maxRegionFrames ||
-                candidateActiveFrames > maxActiveFrames)
+            if (candidateEnd - candidateStart > maxRegionFrames ||
+                candidateActiveFrames > maxExtendedActiveFrames)
             {
                 return false;
             }
 
-            if (FrameRangeRms(samples, contextStart, contextEnd, safeChannels) < DelayedTrailingArtifactMinContextRms ||
+            int maxIgnoredContextResidueFrames = Mathf.Max(
+                DelayedTrailingArtifactMinIgnoredContextResidueFrames,
+                Mathf.RoundToInt(sampleRate * DelayedTrailingArtifactMaxIgnoredContextResidueSeconds));
+            int contextSpanIndex = previousSpanIndex;
+            while (contextSpanIndex >= 0)
+            {
+                int contextStart = spanStarts[contextSpanIndex];
+                int contextEnd = spanEnds[contextSpanIndex];
+                int preCandidateGap = candidateStart - contextEnd;
+                if (preCandidateGap < minPreGapFrames)
+                {
+                    return false;
+                }
+
+                if (FrameRangeRms(samples, contextStart, contextEnd, safeChannels) >= DelayedTrailingArtifactMinContextRms)
+                {
+                    break;
+                }
+
+                if (contextEnd - contextStart > maxIgnoredContextResidueFrames)
+                {
+                    return false;
+                }
+
+                contextSpanIndex--;
+            }
+
+            if (contextSpanIndex < 0 ||
                 FrameRangePeak(samples, candidateStart, candidateEnd, safeChannels) < DelayedTrailingArtifactMinPeak)
+            {
+                return false;
+            }
+
+            if (candidateActiveFrames > maxActiveFrames &&
+                FrameRangeDifferenceEnergyRatio(samples, candidateStart, candidateEnd, safeChannels) < DelayedTrailingArtifactMinDifferenceEnergyRatio)
             {
                 return false;
             }
@@ -685,6 +728,40 @@ namespace DesktopAI
             }
 
             return sampleCount <= 0 ? 0f : Mathf.Sqrt((float)(sumSquares / sampleCount));
+        }
+
+        private static float FrameRangeDifferenceEnergyRatio(float[] samples, int startFrame, int endFrame, int channels)
+        {
+            int clampedStart = Mathf.Max(0, startFrame);
+            int clampedEnd = Mathf.Max(clampedStart, endFrame);
+            if (clampedEnd - clampedStart < 2)
+            {
+                return 0f;
+            }
+
+            double energy = 0d;
+            double differenceEnergy = 0d;
+            bool hasPrevious = false;
+            float previousSample = 0f;
+            for (int frameIndex = clampedStart; frameIndex < clampedEnd; frameIndex++)
+            {
+                int sampleIndex = frameIndex * channels;
+                for (int channelIndex = 0; channelIndex < channels; channelIndex++)
+                {
+                    float sample = samples[sampleIndex + channelIndex];
+                    energy += sample * sample;
+                    if (hasPrevious)
+                    {
+                        float difference = sample - previousSample;
+                        differenceEnergy += difference * difference;
+                    }
+
+                    previousSample = sample;
+                    hasPrevious = true;
+                }
+            }
+
+            return energy <= 0d ? 0f : (float)(differenceEnergy / energy);
         }
 
         private static void ApplyPlaybackEdgeFade(float[] samples, int sampleRate, int channels)

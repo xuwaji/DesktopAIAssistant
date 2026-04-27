@@ -78,7 +78,7 @@ from role_skills import (
 )
 from runtime_context import DesktopRuntimeContext
 from starlette.datastructures import FormData, UploadFile
-from tts_service import TTSServiceUnavailableError, append_wav_silence_to_result, split_text_for_streaming
+from tts_service import TTSServiceUnavailableError, append_wav_silence_to_result, normalize_tts_audio_result, split_text_for_streaming
 import uvicorn  # 导入模块 uvicorn
 
 
@@ -2391,6 +2391,16 @@ def parse_tts_request_options(payload: Optional[Dict[str, Any]]) -> Tuple[Option
     if audio_format:
         options["audio_format"] = audio_format
 
+    reference_profile = str(
+        data.get(
+            "referenceProfile",
+            data.get("reference_profile", data.get("referenceProfileId", data.get("reference_profile_id", ""))),
+        )
+        or ""
+    ).strip()
+    if reference_profile:
+        options["reference_profile"] = reference_profile
+
     return voice, include_tts, response_mode, options
 
 
@@ -2457,6 +2467,7 @@ async def synthesize_optional_tts(
             user_id=user_id,
             options=options,
         )
+        result = normalize_tts_audio_result(result)
         return result.to_payload(), None
     except TTSServiceUnavailableError as exception:
         logging.warning("[TTS] Optional synthesis skipped: %s", exception)
@@ -2538,6 +2549,7 @@ async def generate_tts_stream_events(
         is_final_chunk = index == len(stream_segments) - 1
         if not is_final_chunk and segment.rstrip().endswith(TTS_STREAM_SENTENCE_PAUSE_SUFFIXES):
             result = append_wav_silence_to_result(result, TTS_STREAM_SENTENCE_PAUSE_SECONDS)
+        result = normalize_tts_audio_result(result)
 
         yield encode_stream_event(
             {
@@ -7505,6 +7517,7 @@ async def tts_route(request: RequestAdapter) -> Response:
             user_id=user_id,
             options=tts_options,
         )
+        result = normalize_tts_audio_result(result)
     except TTSServiceUnavailableError as exception:
         return json_error(str(exception), status=501, code="tts_not_configured")
     except Exception as exception:

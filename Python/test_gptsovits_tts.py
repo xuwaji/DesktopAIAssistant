@@ -20,6 +20,7 @@ from tts_service import (
     TTSResult,
     TTSServiceUnavailableError,
     _normalize_wav_headroom,
+    _suppress_delayed_trailing_artifacts_pcm,
     append_wav_silence_to_result,
     build_tts_service,
 )
@@ -1151,6 +1152,29 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(question_payload["text"], "你还在听吗")
         self.assertEqual(question_payload["ref_audio_path"], "/workspace/voices/aili/aili_question.wav")
 
+    async def test_synthesize_json_payload_can_keep_default_reference_for_stable_stream_voice(self) -> None:
+        service = self._build_service(
+            profile_overrides={
+                "extra_body": {
+                    "ref_audio_path": "/workspace/voices/aili/aili_default.wav",
+                    "prompt_text": "默认参考。",
+                },
+                "reference_profiles": {
+                    "question": {
+                        "ref_audio_path": "/workspace/voices/aili/aili_question.wav",
+                        "prompt_text": "疑问参考？",
+                    },
+                },
+            }
+        )
+
+        await service.synthesize("你还在听吗？", options={"reference_profile": "default"})
+
+        payload = self.requests[0]["payload"]
+        self.assertEqual(payload["text"], "你还在听吗")
+        self.assertEqual(payload["ref_audio_path"], "/workspace/voices/aili/aili_default.wav")
+        self.assertEqual(payload["prompt_text"], "默认参考。")
+
     async def test_synthesize_accepts_binary_audio_response(self) -> None:
         service = self._build_service("/binary")
 
@@ -1563,6 +1587,104 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(frame_rms(samples, 960, 1184), 0.02)
         self.assertLess(frame_rms(samples, tap_start, tap_end), 0.0035)
         self.assertLess(max(abs(sample) for sample in samples[tap_start:tap_end]), 180)
+
+    async def test_normalize_wav_headroom_trims_sparse_late_tail_spikes_before_padding(self) -> None:
+        sample_rate = 32000
+        leading_speech = [
+            int(round(9000 * math.sin(2.0 * math.pi * 330.0 * index / sample_rate)))
+            for index in range(32000)
+        ]
+        soft_tail = [
+            int(round((2400 * (1.0 - index / 3200.0)) * math.sin(2.0 * math.pi * 520.0 * index / sample_rate)))
+            for index in range(3200)
+        ]
+        quiet_gap = [0 for _ in range(3200)]
+        sparse_spikes = [0 for _ in range(1600)]
+        for spike_index in (220, 900, 1280):
+            sparse_spikes[spike_index] = 16384
+            sparse_spikes[spike_index + 1] = -16384
+        trailing_padding = [0 for _ in range(9600)]
+        wav_bytes = make_wav(leading_speech + soft_tail + quiet_gap + sparse_spikes + trailing_padding, sample_rate)
+
+        normalized = _normalize_wav_headroom(wav_bytes, "wav")
+        samples = wav_samples(normalized)
+        spike_start = len(leading_speech) + len(soft_tail) + len(quiet_gap)
+        spike_end = spike_start + len(sparse_spikes)
+
+        self.assertGreater(frame_rms(samples, 0, len(leading_speech)), 0.14)
+        self.assertLess(frame_rms(samples, spike_start, spike_end), 0.001)
+        self.assertLess(max(abs(sample) for sample in samples[spike_start:spike_end]), 180)
+
+    async def test_delayed_trailing_artifact_uses_real_context_before_tiny_tail_residue(self) -> None:
+        sample_rate = 32000
+        real_context = [
+            int(round(6000 * math.sin(2.0 * math.pi * 330.0 * index / sample_rate)))
+            for index in range(16000)
+        ]
+        gap_after_context = [0 for _ in range(640)]
+        tiny_tail_residue = [240, -220, 210, -205, 190]
+        gap_before_artifact = [0 for _ in range(3840)]
+        artifact = [0 for _ in range(1600)]
+        for spike_index in (0, 680, 1300):
+            artifact[spike_index] = 16384
+            artifact[spike_index + 1] = -16384
+        trailing_padding = [0 for _ in range(4000)]
+        samples = array.array(
+            "h",
+            real_context
+            + gap_after_context
+            + tiny_tail_residue
+            + gap_before_artifact
+            + artifact
+            + trailing_padding,
+        )
+        artifact_start = len(real_context) + len(gap_after_context) + len(tiny_tail_residue) + len(gap_before_artifact)
+        artifact_end = artifact_start + len(artifact)
+
+        changed = _suppress_delayed_trailing_artifacts_pcm(samples, sample_rate)
+
+        self.assertTrue(changed)
+        self.assertLess(max(abs(sample) for sample in samples[artifact_start:artifact_end]), 180)
+
+    async def test_normalize_wav_headroom_trims_clustered_high_frequency_tail_buzz_after_pause(self) -> None:
+        sample_rate = 32000
+        real_context = [
+            int(round(6000 * math.sin(2.0 * math.pi * 330.0 * index / sample_rate)))
+            for index in range(16000)
+        ]
+        gap_after_context = [0 for _ in range(2000)]
+        precursor_spike = [16384, -16384]
+        gap_before_cluster = [0 for _ in range(2000)]
+        cluster_a = [int(round((12000 if index % 2 == 0 else -12000) * (1.0 - 0.25 * index / 596.0))) for index in range(596)]
+        internal_gap = [0 for _ in range(448)]
+        cluster_b = [int(round((18000 if index % 2 == 0 else -18000) * (1.0 - 0.35 * index / 2151.0))) for index in range(2151)]
+        trailing_padding = [0 for _ in range(8000)]
+        wav_bytes = make_wav(
+            real_context
+            + gap_after_context
+            + precursor_spike
+            + gap_before_cluster
+            + cluster_a
+            + internal_gap
+            + cluster_b
+            + trailing_padding,
+            sample_rate,
+        )
+        cluster_start = len(real_context) + len(gap_after_context)
+        cluster_end = (
+            cluster_start
+            + len(precursor_spike)
+            + len(gap_before_cluster)
+            + len(cluster_a)
+            + len(internal_gap)
+            + len(cluster_b)
+        )
+
+        normalized = _normalize_wav_headroom(wav_bytes, "wav")
+        samples = wav_samples(normalized)
+
+        self.assertGreater(frame_rms(samples, 0, len(real_context)), 0.10)
+        self.assertLess(max(abs(sample) for sample in samples[cluster_start:cluster_end]), 180)
 
     async def test_synthesize_json_wav_smooths_flat_topped_clipping_runs(self) -> None:
         service = self._build_service("/flat_top_json_wav")

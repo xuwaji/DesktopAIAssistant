@@ -69,6 +69,7 @@ REFERENCE_SELECTOR_QUESTION_SUFFIXES = ("吗", "嘛", "么", "是不是", "对�
 REFERENCE_SELECTOR_SOFT_START_PREFIXES = ("嗯", "唔", "啊", "哎呀", "那个", "这个", "来嘛", "怎么样")
 REFERENCE_SELECTOR_SOFT_TAIL_SUFFIXES = ("呢", "哦", "呀", "啦", "哟", "喔", "嘛")
 REFERENCE_SELECTOR_HAPPY_MARKERS = ("开心", "高兴", "喜欢", "满足", "可爱", "太好了", "好耶", "真好")
+DEFAULT_REFERENCE_PROFILE_ALIASES = {"default", "voice_default", "profile_default", "base"}
 
 
 class TTSServiceUnavailableError(RuntimeError):
@@ -158,6 +159,17 @@ def _normalize_output_format(value: Optional[str], fallback: str = "wav") -> str
     if normalized in {"wav", "mp3", "ogg", "aac", "flac"}:
         return normalized
     return fallback
+
+
+def normalize_tts_audio_result(result: Optional[TTSResult]) -> Optional[TTSResult]:
+    if result is None or _normalize_output_format(result.audio_format) != "wav":
+        return result
+
+    normalized_audio = _normalize_wav_headroom(result.audio_bytes, result.audio_format)
+    if normalized_audio == result.audio_bytes:
+        return result
+
+    return replace(result, audio_bytes=normalized_audio)
 
 
 def append_wav_silence_to_result(result: TTSResult, silence_seconds: float) -> TTSResult:
@@ -348,8 +360,10 @@ WAV_DELAYED_TRAILING_ARTIFACT_MAX_INTERNAL_GAP_SECONDS = 0.04
 WAV_DELAYED_TRAILING_ARTIFACT_MIN_PADDING_SECONDS = 0.08
 WAV_DELAYED_TRAILING_ARTIFACT_MAX_REGION_SECONDS = 0.12
 WAV_DELAYED_TRAILING_ARTIFACT_MAX_ACTIVE_SECONDS = 0.06
+WAV_DELAYED_TRAILING_ARTIFACT_MAX_EXTENDED_ACTIVE_SECONDS = 0.10
 WAV_DELAYED_TRAILING_ARTIFACT_MIN_CONTEXT_RMS = 0.018
 WAV_DELAYED_TRAILING_ARTIFACT_MIN_PEAK = 900
+WAV_DELAYED_TRAILING_ARTIFACT_MIN_DIFF_ENERGY_RATIO = 0.30
 WAV_ACTIVE_SPEECH_SPAN_MIN_SAMPLES = 32
 WAV_ACTIVE_SPEECH_SPAN_GAP_SAMPLES = 12
 WAV_ACTIVE_SPEECH_SPAN_SILENCE_THRESHOLD = 48
@@ -636,6 +650,11 @@ def _select_reference_profile_key(
     )
 
 
+def _should_use_default_reference_profile(requested_profile: str) -> bool:
+    normalized = str(requested_profile or "").strip().lower().replace("-", "_").replace(" ", "_")
+    return normalized in DEFAULT_REFERENCE_PROFILE_ALIASES
+
+
 def _find_reference_profile_value(entry: Dict[str, Any], field_names: Iterable[str]) -> Any:
     normalized_names = {str(name).strip().lower() for name in field_names if str(name).strip()}
     for raw_key, raw_value in entry.items():
@@ -708,7 +727,11 @@ def _normalize_wav_headroom(audio_bytes: bytes, audio_format: str) -> bytes:
     noise_gate_changed = _suppress_noise_floor_pcm(pcm, sample_rate)
     quiet_gap_changed = _suppress_quiet_gap_artifacts_pcm(pcm, sample_rate)
     pre_pause_tail_buzz_changed = _suppress_pre_pause_tail_buzz_pcm(pcm, sample_rate)
-    delayed_trailing_artifact_changed = _suppress_delayed_trailing_artifacts_pcm(pcm, sample_rate)
+    delayed_trailing_artifact_changed = False
+    for _ in range(4):
+        if not _suppress_delayed_trailing_artifacts_pcm(pcm, sample_rate):
+            break
+        delayed_trailing_artifact_changed = True
     trailing_buzz_changed = _suppress_short_trailing_buzz_pcm(pcm, sample_rate)
     highpass_changed = _highpass_active_speech_spans_pcm(pcm, sample_rate, WAV_HIGHPASS_CUTOFF_HZ)
     lowpass_changed = _lowpass_active_speech_spans_pcm(pcm, sample_rate, WAV_DEBUZZ_LOWPASS_CUTOFF_HZ)
@@ -859,6 +882,28 @@ def _measure_pcm_span(segment: Sequence[int]) -> Tuple[float, int, float]:
     rms = (energy / float(segment_length)) ** 0.5
     zero_crossing_ratio = zero_crossings / float(max(1, segment_length - 1))
     return rms, peak, zero_crossing_ratio
+
+
+def _measure_pcm_difference_energy_ratio(segment: Sequence[int]) -> float:
+    segment_length = len(segment)
+    if segment_length < 2:
+        return 0.0
+
+    energy = 0.0
+    difference_energy = 0.0
+    previous = segment[0] / 32768.0
+    energy += previous * previous
+    for sample in segment[1:]:
+        normalized = sample / 32768.0
+        energy += normalized * normalized
+        difference = normalized - previous
+        difference_energy += difference * difference
+        previous = normalized
+
+    if energy <= 0.0:
+        return 0.0
+
+    return difference_energy / energy
 
 
 def _looks_like_speechlike_low_energy_span(segment: Sequence[int]) -> bool:
@@ -1705,7 +1750,7 @@ def _suppress_delayed_trailing_artifacts_pcm(pcm: array, sample_rate: int) -> bo
 
     active_threshold = max(1, WAV_DELAYED_TRAILING_ARTIFACT_ACTIVE_THRESHOLD)
     active_gap_samples = max(1, int(round(sample_rate * WAV_DELAYED_TRAILING_ARTIFACT_MIN_PRE_GAP_SECONDS)))
-    min_active_samples = max(1, int(round(sample_rate * 0.001)))
+    min_active_samples = 1
     active_spans: List[Tuple[int, int]] = []
     span_start = -1
     last_active = -1
@@ -1733,6 +1778,10 @@ def _suppress_delayed_trailing_artifacts_pcm(pcm: array, sample_rate: int) -> bo
     max_internal_gap_samples = max(1, int(round(sample_rate * WAV_DELAYED_TRAILING_ARTIFACT_MAX_INTERNAL_GAP_SECONDS)))
     max_region_samples = max(1, int(round(sample_rate * WAV_DELAYED_TRAILING_ARTIFACT_MAX_REGION_SECONDS)))
     max_active_samples = max(1, int(round(sample_rate * WAV_DELAYED_TRAILING_ARTIFACT_MAX_ACTIVE_SECONDS)))
+    max_extended_active_samples = max(
+        max_active_samples,
+        int(round(sample_rate * WAV_DELAYED_TRAILING_ARTIFACT_MAX_EXTENDED_ACTIVE_SECONDS)),
+    )
 
     candidate_start, candidate_end = active_spans[-1]
     if total - candidate_end < min_padding_samples:
@@ -1748,7 +1797,7 @@ def _suppress_delayed_trailing_artifacts_pcm(pcm: array, sample_rate: int) -> bo
         if (
             internal_gap > max_internal_gap_samples
             or combined_region_samples > max_region_samples
-            or combined_active_samples > max_active_samples
+            or combined_active_samples > max_extended_active_samples
         ):
             break
 
@@ -1759,23 +1808,43 @@ def _suppress_delayed_trailing_artifacts_pcm(pcm: array, sample_rate: int) -> bo
     if previous_span_index < 0:
         return False
 
-    previous_start, previous_end = active_spans[previous_span_index]
-    pre_candidate_gap = candidate_start - previous_end
     min_pre_gap_samples = max(1, int(round(sample_rate * WAV_DELAYED_TRAILING_ARTIFACT_MIN_PRE_GAP_SECONDS)))
-    if pre_candidate_gap < min_pre_gap_samples:
+    if candidate_end - candidate_start > max_region_samples or candidate_active_samples > max_extended_active_samples:
         return False
 
-    if candidate_end - candidate_start > max_region_samples or candidate_active_samples > max_active_samples:
-        return False
+    max_ignored_context_residue_samples = max(
+        WAV_BOUNDARY_BUZZ_MIN_SAMPLES,
+        int(round(sample_rate * 0.002)),
+    )
+    context_span_index = previous_span_index
+    context_rms = 0.0
+    while context_span_index >= 0:
+        context_start, context_end = active_spans[context_span_index]
+        pre_candidate_gap = candidate_start - context_end
+        if pre_candidate_gap < min_pre_gap_samples:
+            return False
 
-    context = pcm[previous_start:previous_end]
-    context_rms, _context_peak, _context_zero_crossing_ratio = _measure_pcm_span(context)
-    if context_rms < WAV_DELAYED_TRAILING_ARTIFACT_MIN_CONTEXT_RMS:
+        context = pcm[context_start:context_end]
+        context_rms, _context_peak, _context_zero_crossing_ratio = _measure_pcm_span(context)
+        if context_rms >= WAV_DELAYED_TRAILING_ARTIFACT_MIN_CONTEXT_RMS:
+            break
+
+        if context_end - context_start > max_ignored_context_residue_samples:
+            return False
+
+        context_span_index -= 1
+
+    if context_span_index < 0:
         return False
 
     candidate = pcm[candidate_start:candidate_end]
     _candidate_rms, candidate_peak, _candidate_zero_crossing_ratio = _measure_pcm_span(candidate)
     if candidate_peak < WAV_DELAYED_TRAILING_ARTIFACT_MIN_PEAK:
+        return False
+    if (
+        candidate_active_samples > max_active_samples
+        and _measure_pcm_difference_energy_ratio(candidate) < WAV_DELAYED_TRAILING_ARTIFACT_MIN_DIFF_ENERGY_RATIO
+    ):
         return False
 
     changed = False
@@ -2263,13 +2332,14 @@ class GptSoVitsService:
         requested_reference_profile = str(
             options.get("reference_profile") or options.get("reference_profile_id") or ""
         ).strip()
-        selected_reference_key = _select_reference_profile_key(
-            str(reference_text or text),
-            voice_profile.reference_profiles,
-            requested_reference_profile,
-        )
-        if selected_reference_key:
-            _apply_reference_profile_to_payload(payload, voice_profile.reference_profiles[selected_reference_key])
+        if not _should_use_default_reference_profile(requested_reference_profile):
+            selected_reference_key = _select_reference_profile_key(
+                str(reference_text or text),
+                voice_profile.reference_profiles,
+                requested_reference_profile,
+            )
+            if selected_reference_key:
+                _apply_reference_profile_to_payload(payload, voice_profile.reference_profiles[selected_reference_key])
 
         return payload
 
