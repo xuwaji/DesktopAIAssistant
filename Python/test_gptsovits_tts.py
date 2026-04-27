@@ -1686,6 +1686,83 @@ class GptSoVitsServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(frame_rms(samples, 0, len(real_context)), 0.10)
         self.assertLess(max(abs(sample) for sample in samples[cluster_start:cluster_end]), 180)
 
+    async def test_normalize_wav_headroom_trims_short_internal_boundary_artifact_cluster(self) -> None:
+        sample_rate = 32000
+        leading_speech = [
+            int(round(7000 * math.sin(2.0 * math.pi * 330.0 * index / sample_rate)))
+            for index in range(24000)
+        ]
+        first_gap = [0 for _ in range(720)]
+        boundary_cluster = [
+            int(round((11000 if index % 2 == 0 else -11000) * (1.0 - 0.15 * index / 240.0)))
+            for index in range(240)
+        ]
+        second_gap = [0 for _ in range(640)]
+        trailing_speech = [
+            int(round(7200 * math.sin(2.0 * math.pi * 300.0 * index / sample_rate)))
+            for index in range(22000)
+        ]
+        wav_bytes = make_wav(
+            leading_speech +
+            first_gap +
+            boundary_cluster +
+            second_gap +
+            trailing_speech,
+            sample_rate,
+        )
+        cluster_start = len(leading_speech) + len(first_gap)
+        cluster_end = cluster_start + len(boundary_cluster)
+
+        normalized = _normalize_wav_headroom(wav_bytes, "wav")
+        samples = wav_samples(normalized)
+
+        trailing_start = cluster_end + len(second_gap)
+        trailing_end = trailing_start + len(trailing_speech)
+
+        self.assertGreater(frame_rms(samples, 0, len(leading_speech)), 0.10)
+        self.assertGreater(frame_rms(samples, trailing_start, trailing_end), 0.10)
+        self.assertLess(max(abs(sample) for sample in samples[cluster_start:cluster_end]), 180)
+
+    async def test_normalize_wav_headroom_trims_multi_span_internal_boundary_artifact_cluster(self) -> None:
+        sample_rate = 32000
+        leading_speech = [
+            int(round(7200 * math.sin(2.0 * math.pi * 330.0 * index / sample_rate)))
+            for index in range(24000)
+        ]
+        first_gap = [0 for _ in range(832)]
+        boundary_impulse = [10924, -10924]
+        middle_gap = [0 for _ in range(768)]
+        boundary_cluster = [
+            int(round((10900 if index % 2 == 0 else -10900) * (1.0 - 0.18 * index / 240.0)))
+            for index in range(240)
+        ]
+        second_gap = [0 for _ in range(576)]
+        trailing_speech = [
+            int(round(7400 * math.sin(2.0 * math.pi * 300.0 * index / sample_rate)))
+            for index in range(22000)
+        ]
+        wav_bytes = make_wav(
+            leading_speech +
+            first_gap +
+            boundary_impulse +
+            middle_gap +
+            boundary_cluster +
+            second_gap +
+            trailing_speech,
+            sample_rate,
+        )
+        cluster_start = len(leading_speech) + len(first_gap)
+        cluster_end = cluster_start + len(boundary_impulse) + len(middle_gap) + len(boundary_cluster)
+        trailing_start = cluster_end + len(second_gap)
+        trailing_end = trailing_start + len(trailing_speech)
+
+        normalized = _normalize_wav_headroom(wav_bytes, "wav")
+        samples = wav_samples(normalized)
+
+        self.assertGreater(frame_rms(samples, 0, len(leading_speech)), 0.10)
+        self.assertGreater(frame_rms(samples, trailing_start, trailing_end), 0.10)
+        self.assertLess(max(abs(sample) for sample in samples[cluster_start:cluster_end]), 180)
+
     async def test_synthesize_json_wav_smooths_flat_topped_clipping_runs(self) -> None:
         service = self._build_service("/flat_top_json_wav")
 
